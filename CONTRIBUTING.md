@@ -76,6 +76,9 @@ Slider tooltips and feature summaries are one short sentence about what visibly 
 
 ## Pull requests
 
+- Open a pull request against `main` and link the relevant issue.
 - Keep one change per pull request, and describe what it changes visually and what it costs.
 - Include before/after screenshots from the same camera position for any visual change.
 - Make sure `dotnet build -c Release` passes with no warnings.
+- Resolve all review conversations before merging. Approvals are optional, and new commits dismiss any earlier approvals.
+- Squash merge after review.
