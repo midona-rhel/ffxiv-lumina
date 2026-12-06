@@ -44,6 +44,16 @@ Turn each line into an issue once the repo is on GitHub.
 - Stale status text: `MotionBlurFeature.cs:416`, `SsgiFeature.cs:403`.
 - `DepthOfFieldFeature.cs:805`: a failed RTV is never retried.
 
+## Shaders
+- `Water/Caustics/caustics.hlsli:91,107`: fxc moves the ddx/ddy into the early-out branch, so shoreline quads get a garbage footprint (wrong mip). Make the early-out `[flatten]`.
+- `Water/foam.hlsli:155`: fwidth inside a `[branch]`.
+- `Bloom/bloom.hlsl:50`: `max(Gather, 0)` lets +inf through, and inf×0 gives NaN, which spreads to every blur level.
+- `Water/water_surface.hlsl:343`: variants without LightSpecular read the sun mask by pixel, which is wrong if the translucent target is half size.
+- `Water/water_surface.hlsl:305`: the refraction tilt blows up when Nw.y ≤ 0.
+- `Wetness/wetness.hlsl:358`: the runner phase isn't periodic in the 3600 s clock wrap, so drops jump once an hour.
+- `Rain/rain.hlsl:867`: `SkyRadiance(0,0,0)` is NaN when the ground mean is empty.
+- `Water/Reflections/ssr.hlsli:145`: `invD` loses its sign for tiny negative components.
+
 ## Main-thread stalls
 - `TopDownCapture.cs:428,507`: a synchronous 16 MB cache read and texture upload on each territory change.
 - `UpscalingFeature.cs:272`: ScanText in OnEnable.
