@@ -25,6 +25,7 @@ Everything is work in progress. Each feature is switched on and tuned on its own
 | [Rain](docs/features/weather.md#rain) | Drops that refract their surroundings and fall in the game's rain direction; no rain under roofs. |
 | [Wetness](docs/features/weather.md#wetness) | Add drops and puddles on top of the game's wet look, following the game's wetness. |
 | [Atmosphere](docs/features/weather.md#fog) | Distance haze coloured by the sky, sun shafts and lamp glow. |
+| Clustered Lighting | Group point and spot lights for opaque shading. Inspect cluster boundaries and light counts with the grid view. |
 | Sky map | A map of the live sky for water, haze and rain to reflect. |
 | [Sky reflections](docs/features/sky-reflections.md) | Glossy surfaces reflect the live sky instead of a flat ambient colour. |
 | [SSGI](docs/features/gi.md#ssgi) | Light bounced off nearby surfaces, on top of the game's ambient occlusion. |

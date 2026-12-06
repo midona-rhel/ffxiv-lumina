@@ -59,7 +59,7 @@ internal static unsafe class D3D11
     }
 
     // D3D11_BLEND / D3D11_BLEND_OP
-    public const int BlendZero = 1, BlendOne = 2, BlendOpAdd = 1;
+    public const int BlendZero = 1, BlendOne = 2, BlendSrcAlpha = 5, BlendInvSrcAlpha = 6, BlendOpAdd = 1;
 
     /// <summary>D3D11_DEPTH_STENCIL_DESC (52 bytes).</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -128,6 +128,18 @@ internal static unsafe class D3D11
         return hr < 0 ? 0 : buffer;
     }
 
+    public static nint CreateStructuredBuffer(nint device, uint count, uint stride, uint bindFlags, out int hr)
+    {
+        var desc = new BufferDesc
+        {
+            ByteWidth = checked(count * stride), StructureByteStride = stride,
+            BindFlags = bindFlags, MiscFlags = 0x40, // BUFFER_STRUCTURED
+        };
+        nint buffer = 0;
+        hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)Vtbl(device)[3])(device, &desc, null, &buffer);
+        return hr < 0 ? 0 : buffer;
+    }
+
     /// <summary>CreateComputeShader (18), CreateVertexShader (12), CreatePixelShader (15): same signature
     /// (bytecode, length, class linkage, out shader).</summary>
     public static nint CreateShader(nint device, int vtableIndex, byte[] bytecode, out int hr)
@@ -191,4 +203,11 @@ internal static unsafe class D3D11
     public static void UpdateSubresource(nint ctx, nint resource, void* data) =>
         ((delegate* unmanaged<nint, nint, uint, void*, void*, uint, uint, void>)Vtbl(ctx)[48])(
             ctx, resource, 0, null, data, 0, 0);
+
+    public static void UpdateBufferPrefix(nint ctx, nint resource, void* data, uint bytes)
+    {
+        var box = stackalloc uint[6] { 0, 0, 0, bytes, 1, 1 };
+        ((delegate* unmanaged<nint, nint, uint, uint*, void*, uint, uint, void>)Vtbl(ctx)[48])(
+            ctx, resource, 0, box, data, 0, 0);
+    }
 }

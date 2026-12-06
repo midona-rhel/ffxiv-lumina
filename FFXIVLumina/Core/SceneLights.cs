@@ -48,7 +48,8 @@ internal static unsafe class SceneLights
     private static readonly HashSet<int> near = new();
     private static readonly List<int> drop = new();
     private static readonly Light[] list = new Light[Max];
-    private static int count, chunk, seen, known;
+    private static Light[]? all;
+    private static int count, allCount, chunk, seen, known;
     private static long frame = -1;
 
     /// <summary>Light slots in the table (the last full pass over it), the near ones, and those listed this frame.</summary>
@@ -70,6 +71,20 @@ internal static unsafe class SceneLights
         return new ReadOnlySpan<Light>(list, 0, count);
     }
 
+    /// <summary>All active point and spot lights within Reach, in scan order, from the same frame's inventory.</summary>
+    public static ReadOnlySpan<Light> GetAll(Vector3 camera)
+    {
+        if (all == null)
+        {
+            all = new Light[Entries];
+            frame = -1;
+        }
+        Get(camera);
+        return all.AsSpan(0, allCount);
+    }
+
+    public static void StopFullCapture() => all = null;
+
     private static long FrameId()
     {
         var f = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework.Instance();
@@ -78,7 +93,7 @@ internal static unsafe class SceneLights
 
     private static void Scan(Vector3 camera)
     {
-        count = 0;
+        count = allCount = 0;
         var cm = CullingManager.Instance();
         if (cm == null)
             return;
@@ -152,6 +167,8 @@ internal static unsafe class SceneLights
                 InvFalloff = light->FalloffFactor > 1e-4f ? 1f / light->FalloffFactor : 1f,
                 Axis = axis, CosInner = cosInner, CosOuter = cosOuter, Distance = distance,
             };
+            if (all != null)
+                all[allCount++] = l;
             // insertion into the sorted list, keeping the nearest Max
             if (count == Max && !(l.Distance < list[Max - 1].Distance))
                 continue;
