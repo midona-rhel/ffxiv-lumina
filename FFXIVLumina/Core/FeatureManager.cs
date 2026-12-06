@@ -1,0 +1,573 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Dalamud.Plugin.Services;
+using FFXIVLumina.Shaders;
+
+namespace FFXIVLumina.Core;
+
+/// <summary>
+/// Owns the features: their order, on/off, their tunables (read from their shader files, changed values kept in the
+/// configuration per feature), the defines every replacement shader is compiled with, and the per-frame calls.
+/// Main thread only.
+/// </summary>
+internal sealed class FeatureManager : IDisposable
+{
+    private readonly Configuration config;
+    private readonly Action save;
+    private readonly IPluginLog log;
+    private readonly List<Feature> features = new();
+    private readonly Dictionary<Feature, List<ShaderTunables.Tunable>> tunables = new();
+    private readonly Dictionary<Feature, string> loadErrors = new();
+    private Dictionary<string, float> values = new();
+    private Dictionary<string, int> paramLayout = new();
+
+    public FeatureManager(Configuration config, Action save, string shaderDirectory, IPluginLog log)
+    {
+        this.config = config;
+        this.save = save;
+        this.log = log;
+        Profiler.Warn = message => log.Warning(message);
+        ShaderDirectory = shaderDirectory;
+        Plugin.GameConfig.SystemChanged += OnSystemConfigChanged;
+    }
+
+    // graphics settings can unload and reload the game's .shcd shaders: their cached lookup walks the graph again
+    private static void OnSystemConfigChanged(object? sender, Dalamud.Game.Config.ConfigChangeEvent e) => Native.ShcdShaders.Invalidate();
+
+    /// <summary>The plugin's Shaders folder (output directory): what is compiled, re-read on reload.</summary>
+    public string ShaderDirectory { get; }
+
+    public IReadOnlyList<Feature> Features => features;
+
+    /// <summary>The compile-time tunables (whole numbers: toggles, counts) changed from their defaults, for compiling.</summary>
+    public IReadOnlyDictionary<string, float> Values => values;
+
+    /// <summary>The runtime tunables (floats): name → index in cbuffer LuminaParams. Changing one never recompiles.</summary>
+    public IReadOnlyDictionary<string, int> ParamLayout => paramLayout;
+
+    /// <summary>The runtime tunables' values; a feature binds it around its draws.</summary>
+    public ParamBuffer Params { get; } = new();
+
+    /// <summary>GPU time per stage and per feature range (debug bridge /perf, the window).</summary>
+    public GpuProfiler Profiler { get; } = new();
+
+    /// <summary>The master switch (saved): off, every feature is off and the game renders as vanilla.</summary>
+    public bool LuminaOn => config.LuminaOn;
+
+    public string SetLuminaOn(bool on)
+    {
+        if (on == config.LuminaOn)
+            return $"Lumina already {(on ? "on" : "off")}";
+        config.LuminaOn = on;
+        save();
+        var changed = false;
+        foreach (var f in features)
+        {
+            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (on && Wanted(f) && !f.Enabled && !faulted.Contains(f))
+            {
+                changed |= f.SetEnabled(true) != null && f.Enabled;
+                LogSlow(f, "on", Ms(t0));
+            }
+            else if (!on && f.Enabled)
+            {
+                f.SetEnabled(false);
+                LogSlow(f, "off", Ms(t0));
+                changed = true;
+            }
+        }
+        if (changed)
+            ShadersChanged();
+        return on ? "Lumina on: " + string.Join(", ", features.Where(f => f.Enabled).Select(f => f.Id))
+                  : "Lumina off: the game's own rendering";
+    }
+
+    /// <summary>FEATURE_&lt;ID&gt; 1/0 for every feature, and the texture slots.</summary>
+    public IReadOnlyList<(string Name, string Value)> Defines =>
+        features.Select(f => ($"FEATURE_{f.Id.ToUpperInvariant()}", f.Enabled ? "1" : "0"))
+                .Concat(TextureSlots.Defines).ToList();
+
+    public string ShaderPath(string relative) => Path.Combine(ShaderDirectory, relative);
+
+    /// <summary>Adds the features in display order, reads their tunables, then switches on those on by default.</summary>
+    public void Add(params Feature[] added)
+    {
+        features.AddRange(added);
+        LoadTunables();
+        var dropped = false;
+        foreach (var f in added)
+            if (config.Settings.TryGetValue(f.Id, out var saved))
+                foreach (var (name, value) in saved.ToList())
+                {
+                    if (f.IsDebugSetting(name))
+                    {
+                        log.Information($"{f.Id}: saved debug setting {name}={value} dropped (debug settings are not kept)");
+                        dropped |= saved.Remove(name);
+                    }
+                    else if (f.SetSetting(name, value) is { } error)
+                    {
+                        // kept in the config, unused: the feature may know it again after a change (as tunables)
+                        log.Warning($"{f.Id}: saved setting {name}={value} kept, not applied: {error}");
+                    }
+                }
+        if (dropped)
+            save();
+        foreach (var f in added)
+            if (config.LuminaOn && Wanted(f))
+                TryEnable(f);
+    }
+
+    /// <summary>On as the player left it (saved), else the feature's default.</summary>
+    private bool Wanted(Feature f) => config.Enabled.TryGetValue(f.Id, out var on) ? on : f.DefaultOn;
+
+    // a wanted feature that could not start yet (its package not resident, …) is retried every RetryFrames
+    private const int RetryFrames = 120;
+    private int retryFrame;
+
+    // switched off by a render-thread fault (NativeGuard) for this session only: not retried, not saved
+    private readonly HashSet<Feature> faulted = new();
+    private readonly HashSet<string> faultsLogged = new();
+
+    // a wanted feature whose start failed on a shader compile: the newest write time of the shader files then. It is
+    // retried only once a shader file is newer (or after /lumina reload), not every RetryFrames
+    private readonly Dictionary<Feature, DateTime> shaderFailed = new();
+
+    private void TryEnable(Feature f)
+    {
+        var was = f.Enabled;
+        var compileFailures = Native.D3DCompiler.FailedCompiles;
+        var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var result = f.SetEnabled(true);
+        LogSlow(f, "on", Ms(t0));
+        if (f.Enabled != was)
+        {
+            shaderFailed.Remove(f);
+            log.Information(result);
+            ShadersChanged($"{f.Id} started");
+        }
+        else if (!f.Enabled && Native.D3DCompiler.FailedCompiles != compileFailures)
+        {
+            shaderFailed[f] = ShaderFilesStamp();
+            log.Error($"{result}\n(not retried until a shader file changes)");
+        }
+    }
+
+    /// <summary>The newest write time of the files in the Shaders folder (main thread, only while a feature waits on it).</summary>
+    private DateTime ShaderFilesStamp()
+    {
+        try
+        {
+            var newest = DateTime.MinValue;
+            foreach (var file in new DirectoryInfo(ShaderDirectory).EnumerateFiles("*", SearchOption.AllDirectories))
+                if (file.LastWriteTimeUtc > newest)
+                    newest = file.LastWriteTimeUtc;
+            return newest;
+        }
+        catch (Exception)
+        {
+            return DateTime.MinValue;
+        }
+    }
+
+    public Feature? Find(string id) => features.FirstOrDefault(f => f.Id == id);
+
+    // ---- tunables ----
+
+    public IReadOnlyList<ShaderTunables.Tunable> Tunables(Feature f) =>
+        tunables.TryGetValue(f, out var list) ? list : [];
+
+    public string? LoadError(Feature f) => loadErrors.GetValueOrDefault(f);
+
+    public float Value(Feature f, ShaderTunables.Tunable t) =>
+        config.Tunables.TryGetValue(f.Id, out var set) && set.TryGetValue(t.Name, out var v) ? v : t.Default;
+
+    /// <summary>
+    /// Sets one value (the default removes it). A runtime one takes effect on the next frame; <paramref name="commit"/>
+    /// saves, and recompiles if it is a compile-time one.
+    /// </summary>
+    public void Set(Feature f, ShaderTunables.Tunable t, float value, bool commit, string source = "window")
+    {
+        var before = Value(f, t);
+        if (before != value)
+            pendingChanges.TryAdd((f, t.Name), (before, source));   // logged by the next Commit (a drag: once)
+        if (!config.Tunables.TryGetValue(f.Id, out var set))
+            config.Tunables[f.Id] = set = new Dictionary<string, float>();
+        if (value == t.Default)
+            set.Remove(t.Name);
+        else
+            set[t.Name] = value;
+        if (paramLayout.TryGetValue(t.Name, out var index))
+            Params.Set(index, value);
+        if (commit)
+            Commit(recompile: !paramLayout.ContainsKey(t.Name));
+    }
+
+    /// <summary>Sets tunables of any feature by name (clamped to their range) and recompiles once; returns unknown names.</summary>
+    public List<string> SetValues(IEnumerable<(string Name, float Value)> changes, string source = "bridge set")
+    {
+        var unknown = new List<string>();
+        var recompile = false;
+        foreach (var (name, value) in changes)
+        {
+            var owner = tunables.SelectMany(p => p.Value.Select(t => (Feature: p.Key, Tunable: t)))
+                                .FirstOrDefault(p => p.Tunable.Name == name);
+            if (owner.Tunable == null)
+                unknown.Add(name);
+            else
+            {
+                Set(owner.Feature, owner.Tunable, Math.Clamp(value, owner.Tunable.Min, owner.Tunable.Max), commit: false, source);
+                recompile |= !paramLayout.ContainsKey(name);
+            }
+        }
+        Commit(recompile);
+        return unknown;
+    }
+
+    /// <summary>All of one feature's tunables (or every feature's) back to their defaults; the values dropped are logged.</summary>
+    public void Reset(Feature? f = null, string source = "window")
+    {
+        foreach (var (id, set) in config.Tunables)
+            if ((f == null || id == f.Id) && set.Count > 0)
+                log.Information($"tunables of {id} reset to defaults ({source}); dropped: " +
+                                string.Join(", ", set.Select(p => $"{p.Key}={Format(p.Value)}")));
+        foreach (var key in pendingChanges.Keys.Where(k => f == null || k.Feature == f).ToList())
+            pendingChanges.Remove(key);   // the reset line above covers them
+        if (f == null)
+            config.Tunables.Clear();
+        else
+            config.Tunables.Remove(f.Id);
+        Commit();
+    }
+
+    // explicit changes of tunable values since the last Commit: the value before and who changed it
+    private readonly Dictionary<(Feature Feature, string Name), (float From, string Source)> pendingChanges = new();
+
+    /// <summary>Saves; with <paramref name="recompile"/> also recompiles everything with the current values.</summary>
+    public void Commit(bool recompile = true)
+    {
+        foreach (var ((feature, name), (from, source)) in pendingChanges)
+        {
+            var t = tunables.GetValueOrDefault(feature)?.Find(x => x.Name == name);
+            var to = t == null ? from : Value(feature, t);
+            if (t != null && to != from)
+                log.Information($"tunable {feature.Id}.{name}: {Format(from)} -> {Format(to)}" +
+                                (to == t.Default ? " (the default: saved value removed)" : "") + $" ({source})");
+        }
+        pendingChanges.Clear();
+        save();
+        RebuildValues();
+        if (recompile)
+            ShadersChanged();
+    }
+
+    /// <summary>
+    /// Reads every feature's tunables from its files. Saved values are never dropped here: one whose tunable the files
+    /// do not list right now (a file that could not be read, a define being reworked) is kept, unused, until it is back.
+    /// Only an explicit change (window, bridge set/reset) removes a saved value, and each one is logged.
+    /// </summary>
+    public void LoadTunables()
+    {
+        foreach (var f in features)
+        {
+            var list = new List<ShaderTunables.Tunable>();
+            loadErrors.Remove(f);
+            foreach (var file in f.TunableFiles)
+            {
+                try
+                {
+                    list.AddRange(ShaderTunables.Parse(ReadShaderFile(ShaderPath(file))).Items);
+                }
+                catch (Exception e)
+                {
+                    loadErrors[f] = $"{file}: {e.Message}";
+                    log.Error($"{f.Id}: cannot read the tunables in {file}: {e.Message} (saved values kept)");
+                }
+            }
+            tunables[f] = list;
+            if (!config.Tunables.TryGetValue(f.Id, out var set))
+                continue;
+            foreach (var (name, value) in set)
+            {
+                var key = f.Id + "." + name;
+                if (list.Exists(i => i.Name == name))
+                    keptWarned.Remove(key);
+                else if (keptWarned.Add(key))   // once until the tunable is back
+                    log.Warning($"{f.Id}: saved {name}={Format(value)} kept, but its shader files have no such tunable now");
+            }
+        }
+        // every float tunable becomes a runtime parameter, in order, as far as the buffer goes
+        paramLayout = new Dictionary<string, int>();
+        foreach (var t in features.SelectMany(f => tunables[f]).Where(t => !t.Whole))
+        {
+            if (paramLayout.Count == ParamBuffer.SwitchIndex)
+            {
+                log.Warning($"LuminaParams full: {t.Name} stays a compile-time tunable");
+                continue;
+            }
+            paramLayout.TryAdd(t.Name, paramLayout.Count);
+        }
+        RebuildValues();
+    }
+
+    private readonly HashSet<string> keptWarned = new();   // "feature.NAME" saved without a tunable, already logged
+
+    /// <summary>A shader file's text; one that cannot be opened right now (a build or a sync tool writing it) is tried
+    /// again for about 100 ms.</summary>
+    private static string ReadShaderFile(string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (IOException e) when (attempt < 4 && e is not FileNotFoundException and not DirectoryNotFoundException)
+            {
+                System.Threading.Thread.Sleep(25);
+            }
+        }
+    }
+
+    private static string Format(float value) => value.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>The compile-time values, and every runtime parameter's current value into the buffer.</summary>
+    private void RebuildValues()
+    {
+        values = new Dictionary<string, float>();
+        foreach (var f in features)
+        {
+            config.Tunables.TryGetValue(f.Id, out var set);
+            foreach (var t in tunables.GetValueOrDefault(f) ?? [])
+            {
+                var changed = set != null && set.TryGetValue(t.Name, out var v);
+                var value = changed ? set![t.Name] : t.Default;
+                if (paramLayout.TryGetValue(t.Name, out var index))
+                    Params.Set(index, value);
+                else if (changed)
+                    values[t.Name] = value;
+            }
+        }
+    }
+
+    private void ShadersChanged([System.Runtime.CompilerServices.CallerMemberName] string reason = "")
+    {
+        log.Information($"shaders changed ({reason}): recompiling what differs");
+        foreach (var f in features)
+        {
+            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                f.ShadersChanged();
+            }
+            catch (Exception e)
+            {
+                log.Error(e, $"{f.Id}: recompile failed");
+            }
+            LogSlow(f, $"recompile ({reason})", Ms(t0));
+        }
+    }
+
+    /// <summary>Applies a non-shader setting and saves it (a debug one is applied only); null when done, else why not.</summary>
+    public string? ApplySetting(Feature f, string name, string value)
+    {
+        var error = f.SetSetting(name, value);
+        if (error != null)
+            return error;
+        if (f.IsDebugSetting(name))
+            return null;
+        if (!config.Settings.TryGetValue(f.Id, out var set))
+            config.Settings[f.Id] = set = new Dictionary<string, string>();
+        set[name] = value;
+        save();
+        return null;
+    }
+
+    // ---- switching, commands ----
+
+    /// <summary>Switches a feature; the others recompile, since FEATURE_&lt;ID&gt; changed.</summary>
+    public string SetEnabled(Feature f, bool on)
+    {
+        config.Enabled[f.Id] = on;
+        save();
+        if (!config.LuminaOn)
+            return $"{f.Id} will be {(on ? "on" : "off")} when Lumina is switched on";
+        var was = f.Enabled;
+        var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var result = f.SetEnabled(on);
+        LogSlow(f, on ? "on" : "off", Ms(t0));
+        if (f.Enabled != was)
+            ShadersChanged($"{f.Id} {(on ? "on" : "off")}");
+        return result;
+    }
+
+    /// <summary>Re-reads every shader file (tunables and source) and recompiles.</summary>
+    public string Reload()
+    {
+        shaderFailed.Clear();   // the next retry tries them again
+        LoadTunables();
+        ShadersChanged();
+        var errors = features.Where(f => loadErrors.ContainsKey(f)).Select(f => loadErrors[f]).ToList();
+        return errors.Count == 0 ? "shader files re-read; recompiling" : "re-read with errors:\n" + string.Join("\n", errors);
+    }
+
+    public string StatusText() => string.Join("\n", features.Select(f => $"{f.Id}: {f.Status}"));
+
+    /// <summary>"&lt;id&gt; on|off|status", "reload", "status"; null if the words are not a feature command.</summary>
+    public string? Execute(string[] words)
+    {
+        if (words.Length == 0)
+            return null;
+        if (words is ["reload"])
+            return Reload();
+        if (words is ["status"])
+            return StatusText();
+        var f = Find(words[0]);
+        if (f == null)
+            return null;
+        return words.ElementAtOrDefault(1) switch
+        {
+            "on" => SetEnabled(f, true),
+            "off" => SetEnabled(f, false),
+            _ => $"{f.Id}: {f.Status}\n/lumina {f.Id} on | off | status",
+        };
+    }
+
+    public string Usage => $"/lumina <{string.Join("|", features.Select(f => f.Id))}> on|off|status | reload | status";
+
+    public void Update()
+    {
+        DrainFaults();
+        if (config.LuminaOn && ++retryFrame >= RetryFrames)
+        {
+            retryFrame = 0;
+            DateTime? stamp = null;
+            foreach (var f in features)
+            {
+                if (f.Enabled || !Wanted(f) || faulted.Contains(f))
+                    continue;
+                if (shaderFailed.TryGetValue(f, out var failedAt) && (stamp ??= ShaderFilesStamp()) <= failedAt)
+                    continue;
+                TryEnable(f);
+            }
+        }
+        // the game's directional light, for every shader (ParamBuffer.SunIndex: LUMINA_SUN)
+        var sun = GameEnvironment.ReadSunLight();
+        for (var i = 0; i < 4; i++)
+            Params.Set(ParamBuffer.SunIndex + i, sun[i]);
+        var sunDir = GameEnvironment.ReadSunDirection();
+        Params.Set(ParamBuffer.SunDirIndex, sunDir.X);
+        Params.Set(ParamBuffer.SunDirIndex + 1, sunDir.Y);
+        Params.Set(ParamBuffer.SunDirIndex + 2, sunDir.Z);
+        // the switches other features' shaders read at runtime (ParamBuffer.SwitchIndex: LUMINA_SWITCHES)
+        Params.Set(ParamBuffer.SwitchIndex, Find("fog")?.Enabled == true ? 1 : 0);
+        Params.Set(ParamBuffer.SwitchIndex + 1, Find("sky")?.Enabled == true ? 1 : 0);
+        var timing = Profiler.Enabled;   // CPU ms per feature, listed with the GPU ranges (/perf, the window)
+        if (timing)
+            Profiler.CpuFrame();
+        foreach (var f in features)
+        {
+            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                f.Update();
+            }
+            catch (Exception e)
+            {
+                log.Error(e, $"{f.Id}: update failed");
+            }
+            var ms = Ms(t0);
+            if (timing)
+                Profiler.CpuAdd(TimingNames(f).Update, ms);
+            LogSlow(f, "update", ms);
+        }
+    }
+
+    /// <summary>Faults reported by render-thread callbacks and detours (NativeGuard): each owner/site logged once;
+    /// the owning feature is switched off for this session only (its saved on/off stays the player's).</summary>
+    private void DrainFaults()
+    {
+        while (NativeGuard.TryTake(out var fault))
+        {
+            if (faultsLogged.Add(fault.Owner + "/" + fault.Site))
+                log.Error(fault.Error, $"{fault.Owner}: {fault.Site} failed on the render thread; off for this session");
+            if (Find(fault.Owner) is not { } f || !faulted.Add(f) || !f.Enabled)
+                continue;
+            try
+            {
+                f.SetEnabled(false);
+            }
+            catch (Exception e)
+            {
+                log.Error(e, $"{f.Id}: switching off failed");
+            }
+            ShadersChanged();
+        }
+    }
+
+    // the profiler's names per feature, made once: a name built every frame would be garbage every frame
+    private readonly Dictionary<Feature, (string Update, string Record)> timingNames = new();
+
+    private (string Update, string Record) TimingNames(Feature f)
+    {
+        if (!timingNames.TryGetValue(f, out var n))
+            timingNames[f] = n = ("CPU update " + f.Id, "CPU record " + f.Id);
+        return n;
+    }
+
+    private static double Ms(long start) =>
+        (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    // any single feature call (update, record, on/off, recompile) over this is logged, always, not only with /perf on
+    private const double SlowCallMs = 50;
+
+    private void LogSlow(Feature f, string call, double ms)
+    {
+        if (ms > SlowCallMs)
+            log.Warning($"slow {call}: {f.Id} took {ms:0} ms");
+    }
+
+    /// <summary>RenderHook.MainViewRecorders. A feature whose recording throws is switched off for this session
+    /// (by the next Update's <see cref="DrainFaults"/>).</summary>
+    public void Record(nint context)
+    {
+        foreach (var f in features)
+        {
+            if (!f.Enabled)
+                continue;
+            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                f.Record(context);
+                var ms = Ms(t0);
+                if (Profiler.Enabled)
+                    Profiler.CpuAdd(TimingNames(f).Record, ms);
+                LogSlow(f, "record", ms);
+            }
+            catch (Exception e)
+            {
+                NativeGuard.Fault(f.Id, nameof(Record), e);
+            }
+        }
+    }
+
+    /// <summary>Switches everything off (the game's shaders back) and disposes, last added first.</summary>
+    public void Dispose()
+    {
+        Plugin.GameConfig.SystemChanged -= OnSystemConfigChanged;
+        for (var i = features.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                features[i].SetEnabled(false);
+                features[i].Dispose();
+            }
+            catch (Exception e)
+            {
+                log.Error(e, $"{features[i].Id}: dispose failed");
+            }
+        }
+        // Params is released by the plugin after the render hook has waited out recorded commands
+    }
+}

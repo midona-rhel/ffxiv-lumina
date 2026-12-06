@@ -1,0 +1,18 @@
+# Build output
+bin/
+obj/
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE and per-user files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.DotSettings.user
+
+# Local tool settings
+.claude/

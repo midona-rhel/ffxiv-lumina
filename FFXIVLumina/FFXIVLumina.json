@@ -1,0 +1,8 @@
+{
+  "Author": "Lumina contributors",
+  "Name": "FFXIV Lumina",
+  "Punchline": "Replaces and extends the game's rendering: water, weather, sky, lighting and post-processing.",
+  "Description": "Lumina hooks the game's renderer to replace and add shaders: water, rain and wetness, fog, sky, global illumination and post-processing. Each feature can be switched on and tuned on its own. /lumina opens the window.",
+  "ApplicableVersion": "any",
+  "Tags": [ "rendering", "shaders" ]
+}

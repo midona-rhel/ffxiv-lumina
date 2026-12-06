@@ -1,0 +1,121 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using Object = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
+using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
+using FFXIVLumina.Features.EnvProbe;
+using FFXIVLumina.Native;
+
+namespace FFXIVLumina.Diagnostics;
+
+/// <summary>
+/// The BG objects (Scene::BGObject) around a point, with the fields the env cube's geometry filter reads
+/// (<see cref="StaticFilter"/>): model path (BG+0x90), radius (mdl+0x294), scale (BG+0x70), skeleton (BG+0xB8 → +0x110),
+/// moved model (mdl+0x233), moved instance (BG+0xB0), and what each filter test says about it from there. Main thread.
+/// </summary>
+internal static unsafe class BgObjects
+{
+    private const int MaxNodes = 200_000;
+
+    /// <summary>The main camera's world position (row-vector view matrix: -T · Rᵀ), null without a camera.</summary>
+    public static Vector3? CameraPosition()
+    {
+        var m = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager.Instance();
+        var camera = m == null ? null : m->MainCamera;
+        if (camera == null)
+            return null;
+        var v = *(Matrix4x4*)&camera->ViewMatrix;
+        return -new Vector3(v.M41 * v.M11 + v.M42 * v.M12 + v.M43 * v.M13,
+                            v.M41 * v.M21 + v.M42 * v.M22 + v.M43 * v.M23,
+                            v.M41 * v.M31 + v.M42 * v.M32 + v.M43 * v.M33);
+    }
+
+    /// <summary>The main camera's view direction (world; the view looks down -z), null without a camera.</summary>
+    public static Vector3? CameraForward()
+    {
+        var m = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager.Instance();
+        var camera = m == null ? null : m->MainCamera;
+        if (camera == null)
+            return null;
+        var v = *(Matrix4x4*)&camera->ViewMatrix;
+        return -new Vector3(v.M13, v.M23, v.M33);
+    }
+
+    public static object Around(Vector3 centre, float radius, float near)
+    {
+        var world = World.Instance();
+        if (world == null)
+            return new { error = "no scene world" };
+        var list = new List<(float Dist, object Row)>();
+        var counts = new Dictionary<string, int>();
+        var visited = 0;
+        Walk((Object*)world, 0, ref visited, centre, radius, near, list, counts);
+        list.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+        var rows = new List<object>();
+        foreach (var (_, row) in list)
+            rows.Add(row);
+        var fwd = CameraForward() ?? default;
+        return new { centre = $"{centre.X:0.0} {centre.Y:0.0} {centre.Z:0.0}", forward = $"{fwd.X:0.00} {fwd.Y:0.00} {fwd.Z:0.00}", radius, near, visited, rejectedBy = counts, objects = rows };
+    }
+
+    private static void Walk(Object* parent, int depth, ref int visited, Vector3 centre, float radius, float near,
+                             List<(float, object)> list, Dictionary<string, int> counts)
+    {
+        var first = parent->ChildObject;
+        if (first == null || depth > 8)
+            return;
+        var o = first;
+        do
+        {
+            if (++visited > MaxNodes)
+                return;
+            if (o->GetObjectType() == ObjectType.BgObject)
+                Add((byte*)o, centre, radius, near, list, counts);
+            Walk(o, depth + 1, ref visited, centre, radius, near, list, counts);
+            o = o->NextSiblingObject;
+        }
+        while (o != null && o != first);
+    }
+
+    private static int CullType(byte* entry)
+    {
+        byte type;
+        return entry != null && ModuleInfo.TryRead((nint)entry + 2, 1, &type) ? type : -1;
+    }
+
+    private static void Add(byte* bg, Vector3 centre, float radius, float near, List<(float, object)> list,
+                            Dictionary<string, int> counts)
+    {
+        var pos = *(Vector3*)(bg + 0x50);
+        var dist = Vector3.Distance(pos, centre);
+        if (dist > radius)
+            return;
+        var mdl = *(byte**)(bg + 0x90);
+        var path = mdl == null ? "" : ((ResourceHandle*)mdl)->FileName.ToString();
+        var verdict = StaticFilter.Classify(bg, centre, near, out var why);
+        var key = verdict == 0 ? "kept" : why;
+        counts[key] = counts.GetValueOrDefault(key) + 1;
+        var anim = *(byte**)(bg + 0xB8);
+        var entry = *(byte**)(bg + 0x80);
+        var scale = *(Vector3*)(bg + 0x70);
+        var r = mdl == null ? 0 : *(float*)(mdl + 0x294);
+        var sphere = StaticFilter.Sphere(bg);
+        list.Add((dist, new
+        {
+            dist = MathF.Round(dist, 1),
+            addr = $"0x{(nint)bg:X}",
+            path,
+            radius = MathF.Round(r, 2),
+            scale = $"{scale.X:0.##} {scale.Y:0.##} {scale.Z:0.##}",
+            sphere = $"{sphere.X:0.0} {sphere.Y:0.0} {sphere.Z:0.0} r {sphere.W:0.0}",
+            skeleton = anim != null && *(nint*)(anim + 0x110) != 0,
+            animData = anim != null,
+            movedModel = mdl == null ? -1 : *(mdl + 0x233),
+            movedInstance = *(nint*)(bg + 0xB0) != 0,
+            cullType = CullType(entry),
+            flags88 = $"0x{bg[0x88]:X2}",
+            verdict = key,
+        }));
+    }
+}

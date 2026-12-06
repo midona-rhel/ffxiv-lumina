@@ -1,0 +1,21 @@
+<Project Sdk="Dalamud.NET.SDK/15.0.0">
+
+	<PropertyGroup>
+		<TargetFramework>net10.0-windows</TargetFramework>
+		<Platforms>x64</Platforms>
+		<Nullable>enable</Nullable>
+		<LangVersion>preview</LangVersion>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<RootNamespace>FFXIVLumina</RootNamespace>
+		<AssemblyName>FFXIVLumina</AssemblyName>
+		<ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+		<Version>0.0.1.0</Version>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<!-- compiled at runtime by the plugin; read from the output folder (Shaders/<Feature>/...) -->
+		<None Include="Shaders\**\*.hlsl;Shaders\**\*.hlsli" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+
+</Project>

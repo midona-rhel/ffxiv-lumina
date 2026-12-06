@@ -1,0 +1,8 @@
+# Normalise line endings in the repository; check out with the platform's native endings.
+* text=auto
+*.cs text diff=csharp
+*.hlsl text
+*.hlsli text
+*.py text eol=lf
+*.json text
+*.md text
