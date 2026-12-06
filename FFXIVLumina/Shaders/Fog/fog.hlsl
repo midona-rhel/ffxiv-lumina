@@ -10,8 +10,7 @@
 //   light shafts: the volume-shadow 3D map darkens the fog colour when cFogParam[2].w != 1;
 //   out = (colour, alpha), alpha-blended over the scene colour (sqrt-encoded, like the sky).
 //
-// Here: the game's fog is kept as it is (it carries the weather's own fog, applied in front at full strength), with an
-// aerial perspective behind it:
+// Here: the game's weather fog is applied in front of Lumina's aerial perspective:
 //   extinction with height, sigma(y) = sigma0 exp(-(y - base) / H), integrated in closed form along the view ray, so
 //   distant terrain fades, more toward the horizon and in low air, less looking up; sigma0 from the visibility
 //   distance (Koschmieder: 2% contrast left at that distance, sigma0 = 3.912 / V);
@@ -22,8 +21,8 @@
 //   the weather fog's colour cFogParam[0]. Never read from the screen: with the horizon above a camera looking down,
 //   a lookup of the screen's sky clamps to the image's top row, which holds the scene's own objects, and every pixel
 //   of one azimuth reads the same texel there, so an edge in that row would become a straight line across the ground.
-// Sky pixels get only the game's fog (the sky already is the atmosphere). The formulas live in atmosphere.hlsli, shared
-// with the water's reflections.
+// Near the horizon, distant geometry and empty pixels converge to the same opaque haze and height fog at the game's
+// sky depth. Higher in the sky, only the game's fog is applied. The atmosphere formulas also serve water reflections.
 //
 // Volumetric light (Features/Fog/FogVolume.cs, volume.hlsl): the froxel volume integrated up to this pixel's depth gives
 // the sun and lamp light the air scatters toward the camera (shafts) and the mean sun visibility along the ray, which
@@ -89,7 +88,10 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET0
 {
     float2 uvs = saturate(uv) * cDVR[0].xy;
     float z = tDepth.Sample(sDepth, uvs).x;
-    float viewDepth = 1.0 / (cFog[5].y * z + cFog[5].x);
+    bool hasGeometry = z > 0.0;
+    float invViewDepth = cFog[5].y * z + cFog[5].x;
+    float skyInvViewDepth = cFog[5].y * cFog[5].w + cFog[5].x;
+    float viewDepth = 1.0 / max(invViewDepth, 1e-8);
     float3 sky = tSky.Sample(sSky, uvs).rgb;
 
     float4 c = mul(cC2W, float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), max(z, cFog[5].w), 1.0));
@@ -98,19 +100,30 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET0
     float dist = length(ray);
     float3 dir = ray / max(dist, 1e-6);
 
+    // Fade geometry over the last half of the sky-depth range. Use the ray's rise at sky depth for the upward
+    // fade so it follows the haze's scale height and has no fixed elevation where coverage cuts out.
+    float skyProximity = hasGeometry ? smoothstep(0.5, 1.0, skyInvViewDepth * viewDepth) : 1.0;
+    float skyDist = dist * max(invViewDepth, skyInvViewDepth) / max(skyInvViewDepth, 1e-8);
+    float invHazeHeight = 1.0 / max(FOG_HEIGHT, 1.0);
+    // Keep the extension local to the horizon even when the haze scale height exceeds the sky distance.
+    float rise = max(dir.y, 0.0) * max(skyDist * invHazeHeight, 6.0);
+    float horizonCoverage = skyProximity * exp(-rise * rise);
+
     // the volumetric light at this pixel: in-scatter (linear) and the mean sun visibility along the ray
     bool vol = VolValid();
     float4 volume = float4(0.0, 0.0, 0.0, 1.0);
     if (vol)
     {
         float far = VolGrid.w;
-        float vd = z > 0.0 ? dot(wp - VolCamera.xyz, VolForward.xyz) : 1e9;
-        volume = tVol.SampleLevel(sVol, float3(uv, VolSliceT(vd)), 0);   // one trilinear tap at (d / far)^(1/3)
+        float vd = hasGeometry ? dot(wp - VolCamera.xyz, VolForward.xyz) : 1e9;
+        // An opaque horizon pixel carries the same full volume as the sky beside it.
+        float volumeDepth = lerp(vd, max(vd, far), horizonCoverage);
+        volume = tVol.SampleLevel(sVol, float3(uv, VolSliceT(volumeDepth)), 0);
         if (any(!isfinite(volume)))
             volume = float4(0.0, 0.0, 0.0, 1.0);
         if (vd > far)
             volume.a = (volume.a * far + (vd - far)) / vd;
-        AtmoSunVisibility = saturate(volume.a);
+        AtmoSunVisibility = lerp(saturate(volume.a), 1.0, horizonCoverage);
 #if VOL_DEBUG == 1 || VOL_DEBUG == 3
         return float4(sqrt(max(volume.rgb, 0.0)) * VolRayU.w, 1.0);
 #elif VOL_DEBUG == 2
@@ -122,20 +135,22 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET0
     }
 
     // the game's fog, as Fog_GU.shcd computes it (path past its start distance, density at the pixel's height)
-    float2 lut = z > 0.0 ? tLut.Sample(sLut, float2(cFog[4].w * viewDepth + cFog[3].w, 0.5)).xy : 0.0;
+    float2 lut = hasGeometry ? tLut.Sample(sLut, float2(cFog[4].w * viewDepth + cFog[3].w, 0.5)).xy : 0.0;
+    lut *= 1.0 - horizonCoverage;
     float3 gameColour;
     float gameAlpha;
     GameHeightFog(dir, dist - max(cExp[0].x, 0.0), wp.y, lut, sky, gameColour, gameAlpha);
-    float shafts = vol ? 1.0 : Shafts(uv, viewDepth);
+    float shaftDepth = 1.0 / max(lerp(invViewDepth, skyInvViewDepth, horizonCoverage), 1e-8);
+    float shafts = vol ? 1.0 : Shafts(uv, shaftDepth);
 
-    // aerial perspective (geometry only), in-scatter from the sky at the horizon-clamped direction (world space)
+    // The sky map clamps below-horizon directions to the horizon in the same azimuth.
     float atmo = 0.0;
     float3 horizonSky = sky;
-    if (z > 0.0)
-    {
-        horizonSky = SkyRadiance(float3(dir.x, max(dir.y, 0.0), dir.z), 0.0);
+    if (hasGeometry || horizonCoverage > 0.0)
+        horizonSky = SkyRadiance(dir, 0.0);
+    if (hasGeometry && horizonCoverage < 1.0)
         atmo = AtmosphereAlpha(cFog[4].xyz, dir, dist);
-    }
+    atmo = lerp(atmo, 1.0, horizonCoverage);
     float4 fog = CombineFog(gameColour, gameAlpha, AtmosphereColour(horizonSky, dir), atmo);
     fog.rgb *= shafts;
     if (!vol)
@@ -145,7 +160,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET0
     static const float3 LUM = float3(0.2126, 0.7152, 0.0722);
     float3 s = sqrt(max(volume.rgb, 0.0)) * VolRayU.w;
     float sl = dot(s, LUM);
-    float b = dot(z > 0.0 ? horizonSky : sky, LUM);
+    float b = dot(hasGeometry ? horizonSky : sky, LUM);
     b = lerp(b, dot(fog.rgb, LUM), fog.a);
     float m = b > 1e-4 ? (sqrt(b * b + sl * sl) - sl) / b : 1.0;
     m = clamp(m, 0.7, 1.0);
