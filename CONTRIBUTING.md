@@ -17,7 +17,7 @@ dotnet build -c Debug
 
 Then add `FFXIVLumina\bin\Debug\FFXIVLumina.dll` under Dalamud Settings → Experimental → Dev Plugin Locations, and enable it in the plugin installer. Rebuilding reloads the plugin automatically.
 
-Shaders are plain HLSL files copied next to the DLL and compiled at runtime. A change to a shader alone does not change the DLL, so the plugin does not reload by itself: switch the feature off and on, or change one of its sliders, to recompile it.
+Shaders are plain HLSL files copied next to the DLL and compiled at runtime. A change to a shader alone does not change the DLL, so the plugin does not reload by itself: press "Reload shader files" in the window (or `/lumina reload`) to re-read and recompile it.
 
 ## Code layout
 
@@ -58,7 +58,7 @@ docs/features/          what each feature is meant to do, and its status
 Technically, that means:
 - no managed allocations every frame;
 - no blocking the main thread on shader compiles or file reads;
-- game memory is read through `Core/NativeGuard`;
+- game memory reads are validated before use (see `Native/ModuleInfo.TryRead`), and render callbacks report faults through `Core/NativeGuard`;
 - every hook and patch is undone on unload.
 
 Slider tooltips and feature summaries are one short sentence about what visibly changes. Code comments explain why the code is the way it is.
