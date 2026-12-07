@@ -24,7 +24,7 @@ Work in progress.
 
 ## Reflections
 
-- Order: screen-space reflections, then an environment cube around the camera, then the sky.
+- reflects only the sky: the sky map (Sky map feature) above the horizon, else the game's baked environment.
 
 ## Zone bake
 
@@ -40,6 +40,7 @@ The bake is cached on disk.
 
 ## Not built yet
 
+- Scenery reflections.
 - Shore waves.
 - Whitecaps and shore foam.
 - Rock contact foam.

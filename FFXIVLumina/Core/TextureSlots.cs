@@ -33,13 +33,9 @@ internal static class TextureSlots
     public const uint WavesBed = 28;
 
     /// <summary>
-    /// The Water feature's reflections, bound around the water surface draws (stage 9, 0xC90403ED..0xC9FFFFFF): PS t23
-    /// Lumina's depth pyramid (Features/Water/Reflections/HiZPass.cs, Shaders/Water/Reflections/hiz.hlsl: R32F, k =
-    /// 1/w, mip L = closest of 2^L pixels); PS t24 the environment cube (Features/EnvProbe/EnvProbeService.cs:
-    /// TextureCube RGBA16F, rgb radiance, a distance) and b11 its cbuffer ProbeFrame. Sampled with the water's own
-    /// g_SamplerReflectionArray sampler (no sampler slot is left: s15 is the wave field's).
+    /// The env cube (Features/EnvProbe/EnvProbeService.cs), bound for the PS that read it: t24 the cube (TextureCube
+    /// RGBA16F, rgb radiance, a distance) and b11 its cbuffer ProbeFrame (Shaders/Water/EnvProbe/probe.hlsli).
     /// </summary>
-    public const uint SsrHiZ = 23;
     public const uint ProbeColor = 24;
     public const uint ProbeFrame = 11;
 
@@ -98,7 +94,6 @@ internal static class TextureSlots
         ("SLOT_CAUSTICS_LIGHT", $"t{CausticsLight}"),
         ("SLOT_CAUSTICS_MAP", $"t{CausticsMap}"),
         ("SLOT_CAUSTICS_FRAME", $"b{CausticsFrame}"),
-        ("SLOT_SSR_HIZ", $"t{SsrHiZ}"),
         ("SLOT_PROBE_COLOR", $"t{ProbeColor}"),
         ("SLOT_PROBE_FRAME", $"b{ProbeFrame}"),
         ("SLOT_SKY_MAP", $"t{SkyMap}"),

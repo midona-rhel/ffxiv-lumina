@@ -16,7 +16,6 @@ python tools/lumina.py reset FEATURE|all          tunables back to their default
 python tools/lumina.py dump                       /lumina dump, waits for the files
 python tools/lumina.py shot [ui]                  screenshot to the plugin's dumps/screens folder; prints the path
 python tools/lumina.py bgobjects [RADIUS [NEAR]]  BG objects around the camera and what the env cube's static filter does with each
-python tools/lumina.py cubefaces [WHAT]           the env cube's six faces as a PNG (radiance, albedo, normal, distance, visibility); prints the path
 python tools/lumina.py cost FEATURE...            GPU/CPU cost of each feature (or 'master'): baseline, switched, baseline
                                                   again, each after the frame settles; flags camera moves and drift.
                                                   LUMINA_VIEW_LOCK=<dir> takes that lock around each feature (aborts if held)
@@ -208,9 +207,6 @@ def main(argv):
     elif verb == "bgobjects":
         params = {"radius": rest[0] if rest else "60", "near": rest[1] if len(rest) > 1 else "25"}
         print(json.dumps(get("/bgobjects", params), indent=1))
-    elif verb == "cubefaces":
-        result = get("/cubefaces", {"what": rest[0] if rest else "radiance"})
-        print(result.get("path", result))
     elif verb == "cost" and rest:
         return cost(rest)
     else:

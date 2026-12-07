@@ -439,6 +439,7 @@ internal sealed class FeatureManager : IDisposable
     public void Update()
     {
         DrainFaults();
+        CheckDeviceLost();
         if (config.LuminaOn && ++retryFrame >= RetryFrames)
         {
             retryFrame = 0;
@@ -503,6 +504,54 @@ internal sealed class FeatureManager : IDisposable
                 log.Error(e, $"{f.Id}: switching off failed");
             }
             ShadersChanged();
+        }
+    }
+
+    private const int GetDeviceRemovedReasonIndex = 39;   // ID3D11Device::GetDeviceRemovedReason
+    private bool deviceLostReported;
+
+    /// <summary>
+    /// Once the D3D11 device is lost (a GPU hang or fault the driver reset), logs why and what Lumina had on, once. The
+    /// game crashes soon after, on the first resource it fails to create, so the line is also written straight to
+    /// device-lost.log in the plugin config folder: the Dalamud log may not be flushed, and is rotated on the next launch.
+    /// </summary>
+    private unsafe void CheckDeviceLost()
+    {
+        // ponytail: main thread, once a frame; a crash in the same frame as the loss is not caught. Check from a render
+        // callback too if that turns out to happen.
+        if (deviceLostReported)
+            return;
+        var device = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device.Instance();
+        var d3d = device == null ? 0 : (nint)device->D3D11Forwarder;
+        if (d3d == 0)
+            return;
+        var hr = ((delegate* unmanaged<nint, int>)(*(void***)d3d)[GetDeviceRemovedReasonIndex])(d3d);
+        if (hr == 0)
+            return;
+        deviceLostReported = true;
+        var reason = (uint)hr switch
+        {
+            0x887A0005 => "DXGI_ERROR_DEVICE_REMOVED",
+            0x887A0006 => "DXGI_ERROR_DEVICE_HUNG (a GPU command took too long)",
+            0x887A0007 => "DXGI_ERROR_DEVICE_RESET (bad commands sent to the GPU)",
+            0x887A0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+            0x887A0001 => "DXGI_ERROR_INVALID_CALL",
+            0x8007000E => "E_OUTOFMEMORY",
+            _ => "unknown",
+        };
+        var gm = FFXIVClientStructs.FFXIV.Client.Game.GameMain.Instance();
+        var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} GPU device lost: {reason} (0x{hr:X8}); territory "
+                   + $"{(gm == null ? 0 : gm->CurrentTerritoryTypeId)}; on: "
+                   + string.Join(" | ", features.Where(f => f.Enabled).Select(f => $"{f.Id}: {f.Status}"));
+        log.Fatal(line);
+        try
+        {
+            File.AppendAllText(Path.Combine(Plugin.PluginInterface.GetPluginConfigDirectory(), "device-lost.log"),
+                line + Environment.NewLine);
+        }
+        catch (Exception e)
+        {
+            log.Error(e, "device-lost.log not written");
         }
     }
 

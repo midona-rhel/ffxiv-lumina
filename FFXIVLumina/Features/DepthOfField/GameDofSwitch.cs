@@ -16,8 +16,8 @@ namespace FFXIVLumina.Features.DepthOfField;
 /// Every shader's sInput is t0 (disassembly of the installed .shcd files). That Merge's sInput is Weight's output and
 /// that Merge writes the image the next stage uses is inferred from the shader names, not observed in a frame dump:
 /// the game's DoF does not run in normal play (it runs while an owner claims effect 7: GPose, cutscenes).
-/// References as in Water/Reflections/GameWaterReflection.cs: each slot holding one of ours owns one reference to it;
-/// while it does, we own the game original's reference.
+/// References: each slot holding one of ours owns one reference to it (AddRef'd when put in, because the game releases
+/// what a slot holds when it frees the shader); while it does, we own the game original's reference.
 /// </summary>
 internal sealed unsafe class GameDofSwitch
 {

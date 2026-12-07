@@ -21,7 +21,7 @@ Everything is work in progress. Each feature is switched on and tuned on its own
 
 | Feature | Intent |
 |---|---|
-| [Water](docs/features/water.md) | Replace the water shader: reflections, sun glint, wind-driven waves, foam near shores and on wave crests, caustics. |
+| [Water](docs/features/water.md) | Replace the water shader: sky reflections, sun glint, wind-driven waves, foam near shores and on wave crests, caustics. |
 | [Rain](docs/features/weather.md#rain) | Drops that refract their surroundings and fall in the game's rain direction; no rain under roofs. |
 | [Wetness](docs/features/weather.md#wetness) | Add drops and puddles on top of the game's wet look, following the game's wetness. |
 | [Atmosphere](docs/features/weather.md#fog) | Distance haze coloured by the sky, sun shafts and lamp glow. |

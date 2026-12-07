@@ -8,7 +8,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Diagnostics;
-using FFXIVLumina.Features.EnvProbe;
 using FFXIVLumina.Features.Water.Shore;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
@@ -24,13 +23,12 @@ namespace FFXIVLumina.Features.Water;
 /// the water's G-buffer with the FFT waves' normal and roughness, so the game's semitransparent lighting (stage 5) lights
 /// the highlights the surface adds (its LightSpecular, as the game's water/ps10 does) on our waves.
 /// The surface shader treats the water as a medium (its colour and clarity from each zone's material) with Fresnel, the
-/// sun's highlight, refraction and foam; it reflects Lumina's SSR, the env cube behind it and the sky map, and lights
-/// caustics on the bed. The waves move the mesh only with the game's tessellation option on. Shader variants are
-/// compiled as the game draws them.
+/// sun's highlight, refraction and foam; it reflects the sky (the sky map, else the game's baked environment; scenery
+/// reflections are future work, docs/features/water.md), and lights caustics on the bed. The waves move the mesh only
+/// with the game's tessellation option on. Shader variants are compiled as the game draws them.
 /// Its parts, switched with it and called in this order (each part's sort keys are its own):
-/// <see cref="WavesPart"/> (FFT waves, the tessellated mesh, the bed map), <see cref="ReflectionsPart"/> (the SSR's depth
-/// pyramid; the game's water reflection stopped), <see cref="EnvProbePart"/> (its hold on the shared env cube) and
-/// <see cref="CausticsPart"/>. Foam is shader code only (Water/foam.hlsli).
+/// <see cref="WavesPart"/> (FFT waves, the tessellated mesh, the bed map) and <see cref="CausticsPart"/>. Foam is shader
+/// code only (Water/foam.hlsli).
 /// A part that cannot start (or throws while recording) leaves the rest running; one that could not start is retried
 /// every <see cref="RetryFrames"/> frames.
 /// Debug: the setting "view" (WATER_VIEW, bridge `setting water view=N`; never restored on load), and "zonemap" (the
@@ -50,20 +48,19 @@ internal sealed unsafe class WaterFeature : Feature
     private const int RetryFrames = 120;       // as FeatureManager's retry of a feature that could not start
 
     /// <summary>
-    /// WATER_VIEW (water_surface.hlsl, which describes each): 0..11 drawn by the pixel shader; 12..15 the geometry views
-    /// (the waves' gDebug.y, the pixel shader as 0); 16.. drawn by the pixel shader again.
+    /// WATER_VIEW (water_surface.hlsl, which describes each): 0..6 drawn by the pixel shader; 7..10 the geometry views
+    /// (the waves' gDebug.y, the pixel shader as 0); 11.. drawn by the pixel shader again.
     /// </summary>
     private static readonly string[] ViewNames =
     [
-        "final", "waves normal", "Fresnel", "reflection", "SSR alone", "cube alone", "sky fallback alone",
-        "reflection source", "SSR sky vs sky map", "foam coverage (left half)",
+        "final", "waves normal", "Fresnel", "reflection", "foam coverage (left half)",
         "caustics added x10 (left half)", "caustics light x pattern (left half)", "flat", "no shore guard",
         "deep everywhere", "legacy tessellation", "highlights alone", "roughness", "game LightSpecular",
-        "SSR hits vs cube", "sun glint alone (bands: green 1-10, yellow -100, red -1000, white more)", "foam sources (left half)",
+        "sun glint alone (bands: green 1-10, yellow -100, red -1000, white more)", "foam sources (left half)",
     ];
 
-    private const int LastPixelView = 11;
-    private const int FirstLatePixelView = 16;   // 16.. are drawn by the pixel shader again (after the geometry views)
+    private const int LastPixelView = 6;
+    private const int FirstLatePixelView = 11;   // 11.. are drawn by the pixel shader again (after the geometry views)
 
     private struct Arg
     {
@@ -96,13 +93,8 @@ internal sealed unsafe class WaterFeature : Feature
         gbuffer = new ShaderReplacer(manager, "water G-buffer", "shader/sm5/shpk/water.shpk", 4, "Water/water_gbuffer.hlsl",
                                      data, chat, log);
         waves = new WavesPart(manager, data, log, Tunable);
-        var probe = new EnvProbePart(manager);
-        EnvProbe = probe.Probe;
-        parts = [waves, new ReflectionsPart(manager), probe, new CausticsPart(log)];
+        parts = [waves, new CausticsPart(log)];
     }
-
-    /// <summary>The env cube (the bridge's /cubefaces reads its faces back).</summary>
-    public EnvProbeService EnvProbe { get; }
 
     public override string Id => "water";
     public override string Title => "Water";
@@ -138,7 +130,7 @@ internal sealed unsafe class WaterFeature : Feature
             return "view: " + string.Join(", ", ViewNames.Select((n, i) => $"{i} {n}"));
         // a debug view: never restored on load (the manager restores saved settings before the first frame)
         view = frame > 0 ? v : 0;
-        waves.Geometry = view switch { 12 => 15, 13 => 22, 14 => 23, 15 => 21, _ => 0 };
+        waves.Geometry = view switch { 7 => 15, 8 => 22, 9 => 23, 10 => 21, _ => 0 };
         var ps = view <= LastPixelView || view >= FirstLatePixelView ? view : 0;
         if (ps != pixelView)
         {

@@ -14,7 +14,6 @@ namespace FFXIVLumina.Features.Tonemap;
 /// a per-channel roll-off (PBR Neutral's shoulder) on the linear HDR scene colour, output sqrt-encoded like the game's.
 /// The game's curve is one luminance gain for all channels with a white point of 1.43 (details in the shader), so
 /// bright colours stay fully saturated until a channel is clamped at 1.
-/// Mechanism: like Water/Reflections/GameWaterReflection.cs: the Kernel::PixelShader (+0x60) of the loaded
 /// ToneMapping.shcd points at our shader; draw, targets, constants and textures stay the game's. The runtime
 /// tunables (LuminaParams) are bound around stage D.
 /// References: the slot holds one reference to ours (AddRef'd when put in); while ours is in the slot we own the game's
