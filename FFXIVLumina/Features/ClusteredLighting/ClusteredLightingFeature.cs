@@ -182,7 +182,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     protected override void OnDisable()
     {
         build.Cancel();
-        SceneLights.StopFullCapture();
+        SceneLights.StopFullCapture(SceneLights.Consumer.ClusteredLighting);
         Retire((nint)pipeline, true);
         pipeline = null;
         RetireMasks();
@@ -275,7 +275,8 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             return;
         }
 
-        var source = SceneLights.GetAll(inverse.Translation);
+        // Use the full list so each cluster can find the lights that reach it, even when they are farther from the camera.
+        var source = SceneLights.GetAll(inverse.Translation, SceneLights.Consumer.ClusteredLighting);
         lights = (uint)source.Length;
         width = w;
         height = h;
@@ -709,7 +710,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     public override void Dispose()
     {
         build.Dispose();
-        SceneLights.StopFullCapture();
+        SceneLights.StopFullCapture(SceneLights.Consumer.ClusteredLighting);
         Retire((nint)pipeline, true);
         pipeline = null;
         RetireMasks();

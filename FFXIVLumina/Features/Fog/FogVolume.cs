@@ -14,28 +14,22 @@ using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 namespace FFXIVLumina.Features.Fog;
 
 /// <summary>
-/// The Fog feature's volumetric light (Shaders/Fog/volume.hlsl, where the technique and its sources are): a froxel grid
-/// of <see cref="GridX"/> × (by the aspect) × <see cref="GridZ"/> cells out to where the game's sun shadow cascades end,
-/// lit by the game's directional light through its cascade atlas and by the nearby local lights (Core/SceneLights.cs),
-/// blended over frames and integrated per column, in one callback at <see cref="RunKey"/> (stage A: after the water
-/// and its Z, before the game's fog draw at 0xCA200000). The fog pass (fog.hlsl, our replacement of Fog_GU.shcd) reads
-/// the result (TextureSlots.Volume*), bound from <see cref="BindKey"/> to <see cref="UnbindKey"/>.
-/// Inputs read on the main thread at Record, after the main view (and its cascade subviews 0..4) is recorded, so the
-/// cascade cameras are the ones the atlas of this frame is drawn with: Render::Manager+0x2F08 + i·0x18 (View 0x1E
-/// SubView[i].Camera; SubView[12] is the main camera at +0x3028), view +0x10, projection +0x50; the atlas RTM+0x128
-/// (D16, standard Z, tiles stacked in y, so the count is its height over its width); the main camera's view /
-/// projection and last frame's (+0xA0 / +0xE0); the light's direction (EnvManager+0x4F0, the way it travels); the scene
-/// colour's encoding scale k (RendererUtility+0x8DD8, as Rain).
-/// Owned by FogFeature: Record only while ours replaces the game's fog shader.
+/// Builds the light scattered by fog between the camera and the end of the game's shadow cascades.
+/// It lights a 3D grid with the sun or moon and nearby lamps, blends it with the previous frame,
+/// and adds up the scattering along each camera ray for the fog pass.
 /// </summary>
 internal sealed unsafe class FogVolume : IDisposable
 {
+    // Build the volume after water writes its depth. Bind it around the game's fog draw at 0xCA200000.
     public const uint RunKey = 0xCA1FFFF0, BindKey = 0xCA1FFFFE, UnbindKey = 0xCA200001;
     private const uint ParamsBindKey = 0xCA1FFFEF, ParamsUnbindKey = 0xCA1FFFF1;
     private const string ShaderFile = "Fog/volume.hlsl";
     public const int GridX = 240, GridZ = 64;
+    private const uint BlockDepth = 4;  // VOL_BLOCK_DEPTH in volume.hlsl
+    private const float LightFadeMilliseconds = 250f, LightReachFeather = 6f;
+    private const long LightFadeRetentionMilliseconds = 500;
     private const float Magic = 7919f;   // VOL_MAGIC in volume.hlsli
-    private const float HistoryShare = 0.05f;  // share of this frame in the temporal blend
+    private const float HistoryRetentionAt60Fps = 0.95f;
     private const int ReleaseFrames = 8;
 
     private const int RtmAtlas = 0x128, RtmSunMask = 0x48, TextureSrv = 0x70;
@@ -45,18 +39,21 @@ internal sealed unsafe class FogVolume : IDisposable
     private const int RuCommonScale = 0x8DD8;
     private const string SigRendererUtility = "48 8B 05 ?? ?? ?? ?? F3 0F 11 44 24 44 F3 0F 10 80 D4 8D 00 00";
 
-    /// <summary>cbuffer VolumeFrame (volume.hlsli), 1152 bytes.</summary>
+    // Keep this layout in sync with VolumeFrame in volume.hlsli.
     [StructLayout(LayoutKind.Sequential)]
     private struct Frame
     {
         public Vector4 Grid, Camera, Ray0, RayU, RayV, Forward, SunDir, Prev;
         public Matrix4x4 PrevClip, Shadow0, Shadow1, Shadow2, Shadow3, Shadow4, Cloud;
         public Vector4 Height0, Height1, Height2;
-        public fixed float LightPos[32];
-        public fixed float LightColour[32];
-        public fixed float LightSpot[32];
-        public fixed float LightExtra[32];
         public Vector4 Counts;
+    }
+
+    // Keep this layout in sync with VolumeLight in volume.hlsl.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GpuLight
+    {
+        public Vector4 PositionRange, ColourExponent, Spot, Falloff;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -64,6 +61,8 @@ internal sealed unsafe class FogVolume : IDisposable
     {
         public nint CsLight, CsIntegrate, Buffer, Linear, Compare;
         public nint HistorySrv, LightUav, LightSrv, IntegratedUav;
+        public nint LocalLightBuffer, LocalLightSrv;
+        public GpuLight* LocalLights;
         public KernelTexture* Atlas;
         public uint X, Y, Z, Pad;
         public Frame Frame;
@@ -106,12 +105,19 @@ internal sealed unsafe class FogVolume : IDisposable
     private Volumes? volumes;
     private int current;            // the light volume written this frame (the other is last frame's)
     private bool historyValid;
+    private long lastHistoryTimestamp;
     private Vector3 lastCamera;
     private float lastFar;
     private string? compileError;
     private string? compiledKey;   // volume.hlsl and the defines it mentions, as csLight/csIntegrate were built
     private string state = "not started";
-    private int lightCount, cascades;
+    private int lightCount, inventoryCount, cascades;
+    private nint localLightBuffer, localLightSrv;
+    private uint lightCapacity;
+    private readonly Dictionary<int, (long Started, long LastSeen)> lightFades = new();
+#if DEBUG
+    private readonly List<(SceneLights.Light Light, float Weight)> selectedLights = new();
+#endif
     private float far, scale = 1f;
     private long frameNumber;
 
@@ -133,16 +139,37 @@ internal sealed unsafe class FogVolume : IDisposable
 
     public object DebugState => new
     {
+#if DEBUG
+        selectedLights = DescribeLights(),
+#endif
         state,
         compileError,
         grid = volumes == null ? null : $"{volumes.X}×{volumes.Y}×{volumes.Z}",
         far,
         cascades,
         lights = lightCount,
-        sceneLights = $"{SceneLights.Count} listed of {SceneLights.Near} near, {SceneLights.Known} light slots",
+        sceneLights = $"{inventoryCount} active in range, {SceneLights.Hidden} hidden, {SceneLights.Known} light slots",
         imageScale = scale,
         keys = $"run 0x{RunKey:X8}, bind 0x{BindKey:X8}..0x{UnbindKey:X8}",
     };
+
+#if DEBUG
+    private object[] DescribeLights()
+    {
+        var result = new object[selectedLights.Count];
+        for (var i = 0; i < result.Length; i++)
+        {
+            var (light, weight) = selectedLights[i];
+            result[i] = new
+            {
+                slot = light.Slot, type = light.Type.ToString(), range = light.Range, weight,
+                position = new[] { light.Position.X, light.Position.Y, light.Position.Z },
+                colour = new[] { light.Colour.X * weight, light.Colour.Y * weight, light.Colour.Z * weight },
+            };
+        }
+        return result;
+    }
+#endif
 
     private nint FindRendererUtility()
     {
@@ -242,6 +269,16 @@ internal sealed unsafe class FogVolume : IDisposable
             foreach (var o in volumes.Objects())
                 Retire(o);
         volumes = null;
+        SceneLights.StopFullCapture(SceneLights.Consumer.Fog);
+        Retire(localLightSrv);
+        Retire(localLightBuffer);
+        localLightSrv = localLightBuffer = 0;
+        lightCapacity = 0;
+        lightFades.Clear();
+#if DEBUG
+        selectedLights.Clear();
+#endif
+        lightCount = inventoryCount = 0;
         historyValid = false;
     }
 
@@ -336,8 +373,12 @@ internal sealed unsafe class FogVolume : IDisposable
         var ahead = Vector4.Transform(new Vector4(fwd * 10f, 1f), prevClip);
         var wSign = ahead.W >= 0 ? 1f : -1f;
 
-        // reset the history on a jump, a large change of range, or new volumes
+        // A camera jump or a large change in grid depth makes the previous volume a poor match.
         var reset = !historyValid || Vector3.Distance(camPos, lastCamera) > 20f || MathF.Abs(far - lastFar) > 0.2f * far;
+        long historyTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        float elapsedSeconds = (float)System.Diagnostics.Stopwatch.GetElapsedTime(lastHistoryTimestamp, historyTimestamp).TotalSeconds;
+        // Use elapsed time so old light fades at the same rate at different frame rates.
+        float historyShare = reset ? 1f : 1f - MathF.Pow(HistoryRetentionAt60Fps, elapsedSeconds * 60f);
         var prevFar = reset ? far : lastFar;
         lastCamera = camPos;
         lastFar = far;
@@ -354,7 +395,7 @@ internal sealed unsafe class FogVolume : IDisposable
             Camera = new Vector4(camPos, frameNumber & 0xFFFF),
             Ray0 = new Vector4(ray0, 1f),
             RayU = new Vector4(rayU, scale),
-            RayV = new Vector4(rayV, reset ? 1f : HistoryShare),
+            RayV = new Vector4(rayV, historyShare),
             Forward = new Vector4(fwd, wSign),
             SunDir = new Vector4(-Vector3.Normalize(travel), cascades),
             Prev = new Vector4(prevFar, 0, tiles, 0),   // z: tiles in the atlas (cascades with a camera may be fewer)
@@ -365,22 +406,53 @@ internal sealed unsafe class FogVolume : IDisposable
             Height2 = height.Length > 2 ? height[2] : default,
         };
 
-        // the nearest local lights that can reach the volume in front of the camera
-        lightCount = 0;
-        foreach (var l in SceneLights.Get(camPos))
+        var source = SceneLights.GetAll(camPos, SceneLights.Consumer.Fog);
+        inventoryCount = source.Length;
+        if (!EnsureLightBuffer((nint)device->D3D11Forwarder, (uint)source.Length))
         {
-            if (lightCount == 8 || !(l.Distance < far))
-                break;
+            state = "could not allocate the local light buffer";
+            historyValid = false;
+            return;
+        }
+        // Snapshot the lights in the render command so the upload uses this frame's list.
+        var gpuLights = source.IsEmpty ? null : (GpuLight*)((Context*)context)->AllocateCommand((ulong)(source.Length * sizeof(GpuLight)));
+        if (!source.IsEmpty && gpuLights == null)
+        {
+            state = "command memory full";
+            historyValid = false;
+            return;
+        }
+
+#if DEBUG
+        selectedLights.Clear();
+#endif
+        lightCount = 0;
+        long now = System.Environment.TickCount64;
+        // A light that drops out briefly can resume its fade when it returns.
+        foreach (var (slot, fade) in lightFades)
+            if (now - fade.LastSeen > LightFadeRetentionMilliseconds)
+                lightFades.Remove(slot);
+        foreach (var l in source)
+        {
             var rel = l.Position - camPos;
-            if (Vector3.Dot(rel, fwd) < -l.Range)
-                continue;   // wholly behind the camera
-            var n = lightCount * 4;
-            f.LightPos[n] = rel.X; f.LightPos[n + 1] = rel.Y; f.LightPos[n + 2] = rel.Z; f.LightPos[n + 3] = l.Range;
-            f.LightColour[n] = l.Colour.X; f.LightColour[n + 1] = l.Colour.Y; f.LightColour[n + 2] = l.Colour.Z;
-            f.LightColour[n + 3] = l.Exponent;
-            f.LightSpot[n] = l.Axis.X; f.LightSpot[n + 1] = l.Axis.Y; f.LightSpot[n + 2] = l.Axis.Z; f.LightSpot[n + 3] = l.CosOuter;
-            f.LightExtra[n] = l.InvFalloff; f.LightExtra[n + 1] = l.CosInner;
-            lightCount++;
+            long started = lightFades.TryGetValue(l.Slot, out var fade) ? fade.Started : now;
+            lightFades[l.Slot] = (started, now);
+            float centerDepth = Vector3.Dot(rel, fwd);
+            if (centerDepth + l.Range <= 0f || centerDepth - l.Range >= far)
+                continue;
+            // Fade lights in as they appear and out as they approach the edge of the camera's light list.
+            float weight = SmoothUnit((now - started) / LightFadeMilliseconds)
+                * SmoothUnit((SceneLights.Reach - l.Distance) / LightReachFeather);
+            gpuLights[lightCount++] = new GpuLight
+            {
+                PositionRange = new Vector4(rel, l.Range),
+                ColourExponent = new Vector4(l.Colour * weight, l.Exponent),
+                Spot = new Vector4(l.Axis, l.CosOuter),
+                Falloff = new Vector4(l.InvFalloff, l.CosInner, 0, 0),
+            };
+#if DEBUG
+            selectedLights.Add((l, weight));
+#endif
         }
         f.Counts = new Vector4(lightCount, 0, 0, Magic);
 
@@ -390,6 +462,7 @@ internal sealed unsafe class FogVolume : IDisposable
         {
             CsLight = csLight, CsIntegrate = csIntegrate, Buffer = buffer, Linear = linear, Compare = compare,
             HistorySrv = volumes.LightSrv[prev], LightUav = volumes.LightUav[current], LightSrv = volumes.LightSrv[current],
+            LocalLightBuffer = localLightBuffer, LocalLightSrv = localLightSrv, LocalLights = gpuLights,
             IntegratedUav = volumes.IntegratedUav, Atlas = atlas,
             X = volumes.X, Y = volumes.Y, Z = volumes.Z, Frame = f,
         };
@@ -412,8 +485,34 @@ internal sealed unsafe class FogVolume : IDisposable
         if (RenderHook.PushCallback(context, BindKey, &Bind, bind))
             RenderHook.PushCallback(context, UnbindKey, &Bind, new BindArg());
         historyValid = true;
+        lastHistoryTimestamp = historyTimestamp;
         state = $"on: {volumes.X}×{volumes.Y}×{volumes.Z} to {far:0} m, {cascades} cascades, {lightCount} lights" +
                 (debug != 0 ? $", debug view {debug}" : "");
+    }
+
+    private bool EnsureLightBuffer(nint device, uint count)
+    {
+        if (lightCapacity >= count)
+            return true;
+        // Leave room for more lights so small changes in the count reuse the buffer.
+        uint capacity = BitOperations.RoundUpToPowerOf2(count);
+        var next = D3D11.CreateStructuredBuffer(device, capacity, (uint)sizeof(GpuLight), D3D11.BindShaderResource, out _);
+        var srv = next == 0 ? 0 : D3D11.CreateShaderResourceView(device, next, out _);
+        if (srv == 0)
+        {
+            D3DCompiler.Release(next);
+            return false;
+        }
+        Retire(localLightSrv);
+        Retire(localLightBuffer);
+        (localLightBuffer, localLightSrv, lightCapacity) = (next, srv, capacity);
+        return true;
+    }
+
+    private static float SmoothUnit(float value)
+    {
+        float t = Math.Clamp(value, 0f, 1f);
+        return t * t * (3f - 2f * t);
     }
 
     // cascade camera objects found readable (they live as long as the ShadowManager; VirtualQuery once per pointer)
@@ -682,6 +781,9 @@ internal sealed unsafe class FogVolume : IDisposable
             try
             {
                 D3D11.UpdateSubresource(ctx, a->Buffer, &a->Frame);
+                uint lightCount = (uint)a->Frame.Counts.X;
+                if (lightCount != 0)
+                    D3D11.UpdateBufferPrefix(ctx, a->LocalLightBuffer, a->LocalLights, lightCount * (uint)sizeof(GpuLight));
                 var b = a->Buffer;
                 ((delegate* unmanaged<nint, uint, uint, nint*, void>)(*(void***)ctx)[71])(ctx, TextureSlots.VolumeFrame, 1, &b);
                 D3D11Views.CsSetSampler(ctx, 0, a->Linear);
@@ -690,12 +792,14 @@ internal sealed unsafe class FogVolume : IDisposable
                 // light + temporal
                 D3D11Views.CsSetShaderResource(ctx, 0, a->HistorySrv);
                 D3D11Views.CsSetShaderResource(ctx, 1, atlas);
+                D3D11Views.CsSetShaderResource(ctx, 3, a->LocalLightSrv);
                 D3D11Views.CsSetUnorderedAccessView(ctx, 0, a->LightUav);
                 D3D11State.CsSetShader(ctx, a->CsLight);
-                D3D11.Dispatch(ctx, (a->X + 7) / 8, (a->Y + 7) / 8, a->Z);
+                D3D11.Dispatch(ctx, (a->X + 7) / 8, (a->Y + 7) / 8, (a->Z + BlockDepth - 1) / BlockDepth);
                 D3D11Views.CsSetUnorderedAccessView(ctx, 0, 0);
                 D3D11Views.CsSetShaderResource(ctx, 0, 0);
                 D3D11Views.CsSetShaderResource(ctx, 1, 0);
+                D3D11Views.CsSetShaderResource(ctx, 3, 0);
 
                 // integrate
                 D3D11Views.CsSetShaderResource(ctx, 2, a->LightSrv);
@@ -815,6 +919,10 @@ internal sealed unsafe class FogVolume : IDisposable
             foreach (var o in volumes.Objects())
                 D3DCompiler.Release(o);
         volumes = null;
+        SceneLights.StopFullCapture(SceneLights.Consumer.Fog);
+        D3DCompiler.Release(localLightSrv);
+        D3DCompiler.Release(localLightBuffer);
+        localLightSrv = localLightBuffer = 0;
         foreach (var o in new[] { csLight, csIntegrate, buffer, linear, compare })
             D3DCompiler.Release(o);
         csLight = csIntegrate = buffer = linear = compare = 0;

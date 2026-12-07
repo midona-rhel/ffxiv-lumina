@@ -8,31 +8,29 @@ using SceneLight = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Light;
 namespace FFXIVLumina.Core;
 
 /// <summary>
-/// The game's local lights (point and spot) near the camera, in world space, for every feature that lights something
-/// with them (Rain's drops, the Fog feature's volumetric light). Scanned at most once per game frame, on the first
-/// <see cref="Get"/> of that frame, so features share one scan and nothing is scanned while no feature asks. Main thread
-/// only.
-/// Source: the CullingManager's object table (entries at +0x10, 0x10 bytes each, +0x02 type, +0x08 owner; the slot bitset at +0x18, 0xA000 entries; type 5 = a Scene::Light whose RenderLight is the Render::Light the
-/// lighting pass draws). This includes lights off screen. The bitset is rescanned an eighth per frame (every slot every
-/// 8 frames); each light found there is kept as near when its range comes within <see cref="Reach"/> plus
-/// <see cref="Margin"/> of the camera; only the near lights are read every frame (each checked against the bitset and its
-/// type first). A zone has hundreds of lights; reading them all every frame would cost about 0.05 ms.
+/// Shares a list of the game's nearby point lights and spotlights, including lights outside the camera view.
+/// The first request each frame refreshes the list on the main thread.
 /// </summary>
 internal static unsafe class SceneLights
 {
+    // Each culling table entry stores its type at +0x02. Type 5 identifies a scene light.
     private const int Entries = 0xA000, Words = Entries / 32, Chunks = 8, EntrySize = 0x10, TypeLight = 5;
-    private const float Margin = 10f;   // metres the camera may move in the 8 frames before a light is looked at again
+    private const float Margin = 10f;
 
-    /// <summary>Lights whose range comes within this many metres of the camera are listed.</summary>
+    /// <summary>Maximum distance in metres from the camera to the edge of a light's range.</summary>
     public const float Reach = 48f;
 
-    /// <summary>At most this many lights are listed (the nearest).</summary>
+    /// <summary>Maximum number of lights returned by <see cref="Get"/>.</summary>
     public const int Max = 64;
 
     public enum Kind : byte { Point = 2, Spot = 3 }
 
+    [Flags]
+    public enum Consumer { Fog = 1, ClusteredLighting = 2 }
+
     public readonly struct Light
     {
+        public int Slot { get; init; }
         public Vector3 Position { get; init; }   // world
         public float Range { get; init; }        // radius of its reach (m)
         public Vector3 Colour { get; init; }     // colour × intensity (the game's light units, as LUMINA_SUN)
@@ -49,17 +47,18 @@ internal static unsafe class SceneLights
     private static readonly List<int> drop = new();
     private static readonly Light[] list = new Light[Max];
     private static Light[]? all;
+    private static Consumer consumers;
     private static int count, allCount, chunk, seen, known;
     private static long frame = -1;
 
-    /// <summary>Light slots in the table (the last full pass over it), the near ones, and those listed this frame.</summary>
+    /// <summary>Number of light slots found in the last full scan.</summary>
     public static int Known => known;
     public static int Near => near.Count;
     public static int Count => count;
+    public static int Hidden { get; private set; }
 
-    /// <summary>This frame's lights, nearest first (by <see cref="Light.Distance"/>), all within <see cref="Reach"/>.
-    /// The first call in a game frame scans with <paramref name="camera"/>; later calls in the same frame return that
-    /// list. The span is valid until the next frame's first call.</summary>
+    /// <summary>Returns up to <see cref="Max"/> active lights within <see cref="Reach"/>, nearest first.
+    /// The first caller supplies the camera position for the frame. Use the returned span in that frame.</summary>
     public static ReadOnlySpan<Light> Get(Vector3 camera)
     {
         var id = FrameId();
@@ -71,9 +70,11 @@ internal static unsafe class SceneLights
         return new ReadOnlySpan<Light>(list, 0, count);
     }
 
-    /// <summary>All active point and spot lights within Reach, in scan order, from the same frame's inventory.</summary>
-    public static ReadOnlySpan<Light> GetAll(Vector3 camera)
+    /// <summary>Returns every active light within <see cref="Reach"/> for this frame.
+    /// Call <see cref="StopFullCapture"/> when the feature stops using the full list.</summary>
+    public static ReadOnlySpan<Light> GetAll(Vector3 camera, Consumer consumer)
     {
+        consumers |= consumer;
         if (all == null)
         {
             all = new Light[Entries];
@@ -83,7 +84,13 @@ internal static unsafe class SceneLights
         return all.AsSpan(0, allCount);
     }
 
-    public static void StopFullCapture() => all = null;
+    /// <summary>Releases the full list once every feature that requested it has stopped using it.</summary>
+    public static void StopFullCapture(Consumer consumer)
+    {
+        consumers &= ~consumer;
+        if (consumers == 0)
+            all = null;
+    }
 
     private static long FrameId()
     {
@@ -93,7 +100,7 @@ internal static unsafe class SceneLights
 
     private static void Scan(Vector3 camera)
     {
-        count = allCount = 0;
+        count = allCount = Hidden = 0;
         var cm = CullingManager.Instance();
         if (cm == null)
             return;
@@ -102,6 +109,8 @@ internal static unsafe class SceneLights
         if (objects == null || mask == null)
             return;
 
+        // Check one eighth of the table each frame. Track lights slightly beyond Reach so the camera can move
+        // toward them between scans.
         var w0 = chunk * Words / Chunks;
         var w1 = (chunk + 1) * Words / Chunks;
         if (chunk == 0)
@@ -120,7 +129,7 @@ internal static unsafe class SceneLights
                 if (objects[slot * EntrySize + 2] != TypeLight)
                     continue;
                 seen++;
-                var light = Render(objects, slot);
+                var light = Render(Owner(objects, slot));
                 if (light != null && Vector3.Distance(light->Transform->Position, camera) - light->Range < Reach + Margin)
                     near.Add(slot);
                 else
@@ -136,11 +145,13 @@ internal static unsafe class SceneLights
                 drop.Add(slot);
                 continue;
             }
-            var light = Render(objects, slot);
+            var owner = Owner(objects, slot);
+            var light = Render(owner);
             if (light == null)
                 continue;
             var shape = (int)light->LightShape;
-            if (shape != 2 && shape != 3)   // point, spot (directional: the sun, read separately; flat lights left out)
+            // Fog, rain, and clustered lighting use this list for point lights and spotlights.
+            if (shape != 2 && shape != 3)
                 continue;
             var range = light->Range;
             var colour = light->Color * light->Intensity;
@@ -150,26 +161,31 @@ internal static unsafe class SceneLights
             var distance = Vector3.Distance(pos, camera) - range;
             if (!(distance < Reach))
                 continue;
+            // Hidden lights can still have intensity. Keep tracking them so we pick up the game's next visibility change.
+            if (!owner->IsVisible)
+            {
+                Hidden++;
+                continue;
+            }
             Vector3 axis = Vector3.UnitY;
             float cosInner = 1, cosOuter = -2;
             if (shape == 3)
             {
-                // as the game's lighting pass does it: spot axis = rotate((0, 0, 1), q); inner cos(min(angle, 170)/2), outer
-                // cos(min(angle + falloff, 175)/2)
+                // Match the game's spotlight angle limits and rotate the beam direction into world space.
                 axis = Vector3.Transform(Vector3.UnitZ, light->Transform->Rotation);
                 cosInner = MathF.Cos(MathF.Min(light->SpotLightAngleDegrees, 170f) * 0.5f * MathF.PI / 180f);
                 cosOuter = MathF.Cos(MathF.Min(light->SpotLightAngleDegrees + light->AngularFalloffDegrees, 175f) * 0.5f * MathF.PI / 180f);
             }
             var l = new Light
             {
-                Position = pos, Range = range, Colour = colour, Type = (Kind)shape,
+                Slot = slot, Position = pos, Range = range, Colour = colour, Type = (Kind)shape,
                 Exponent = Math.Clamp((int)light->FalloffType + 1, 1, 3),
                 InvFalloff = light->FalloffFactor > 1e-4f ? 1f / light->FalloffFactor : 1f,
                 Axis = axis, CosInner = cosInner, CosOuter = cosOuter, Distance = distance,
             };
             if (all != null)
                 all[allCount++] = l;
-            // insertion into the sorted list, keeping the nearest Max
+            // Keep the shorter list sorted so callers can take the nearest lights first.
             if (count == Max && !(l.Distance < list[Max - 1].Distance))
                 continue;
             var i = count < Max ? count++ : Max - 1;
@@ -184,10 +200,12 @@ internal static unsafe class SceneLights
             near.Remove(slot);
     }
 
-    // the Render::Light of a light slot's owner; null when it has none (or no transform)
-    private static RenderLight* Render(byte* objects, int slot)
+    // The owner pointer at +0x08 leads to the light data used by the game's lighting pass.
+    private static SceneLight* Owner(byte* objects, int slot) =>
+        *(SceneLight**)(objects + slot * EntrySize + 8);
+
+    private static RenderLight* Render(SceneLight* owner)
     {
-        var owner = *(SceneLight**)(objects + slot * EntrySize + 8);
         if (owner == null)
             return null;
         var light = owner->RenderLight;

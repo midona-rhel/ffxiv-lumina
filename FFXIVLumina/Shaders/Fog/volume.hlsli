@@ -1,11 +1,6 @@
-// FFXIV Lumina, Fog feature: volumetric light, shared by the froxel passes (volume.hlsl, compute, at 0xCA1FFFF0) and
-// the composite in the fog pass (fog.hlsl, the game's fog draw at 0xCA200000). Features/Fog/FogVolume.cs fills
-// cbuffer VolumeFrame and binds it at b8 for both. Include file: the constants and the grid mapping only.
-//
-// Grid: VolGrid.x × VolGrid.y froxels across the screen (screen uv), VolGrid.z slices in view depth out to VolGrid.w
-// metres, cubic: view depth = far t^3 (t = slice / count), so the slices are thinnest near the camera; the composite
-// inverts it, t = (d / far)^(1/3).
-// Positions are camera-relative world (rel = world - VolCamera.xyz): rel = viewDepth * (VolRay0 + u VolRayU + v VolRayV).
+// The lighting and fog shaders share this layout so they use the same grid when writing and reading the volume.
+// The grid covers the screen and divides view depth into slices. Cubic spacing gives more detail near the camera.
+// Multiply the ray through a screen coordinate by its view depth to get a world position relative to the camera.
 
 cbuffer VolumeFrame : register(SLOT_VOLUME_FRAME)
 {
@@ -21,26 +16,21 @@ cbuffer VolumeFrame : register(SLOT_VOLUME_FRAME)
     row_major float4x4 VolShadow[5];     // camera-relative world -> cascade i's clip (z 0 near .. 1 far, standard Z)
     row_major float4x4 VolCloud;         // camera-relative world -> cloud-shadow map (x, y, -, w)
     float4 VolHeight[3];                 // the game fog's cExpHeightFogParam (last frame)
-    float4 VolLightPos[8];               // xyz camera-relative, w range
-    float4 VolLightColour[8];            // rgb colour × intensity, w falloff exponent
-    float4 VolLightSpot[8];              // xyz axis, w cos outer (-2: point light)
-    float4 VolLightExtra[8];             // x 1 / falloff factor, y cos inner
-    float4 VolCounts;                    // x lights, w VOL_MAGIC
+    float4 VolCounts;                    // x number of local lights, w volume marker
 };
 
-// The cbuffer holds this frame's volume (another draw's constant buffer may be left at b8 when ours is not bound).
+// Check the marker before using this data because another draw can leave its buffer bound here.
 #define VOL_MAGIC 7919.0
 bool VolValid() { return VolCounts.w == VOL_MAGIC && VolRay0.w == 1.0; }
 
-// view depth of slice coordinate t in [0, 1], and back
+// Convert between normalized slice position and view depth in metres.
 float VolDepth(float t) { return VolGrid.w * t * t * t; }
 float VolSliceT(float viewDepth) { return pow(saturate(viewDepth / VolGrid.w), 1.0 / 3.0); }
 
 float3 VolRay(float2 uv) { return VolRay0.xyz + uv.x * VolRayU.xyz + uv.y * VolRayV.xyz; }
 
-// The sun's visibility at rel from the game's cascade atlas (RTM+0x128, D16, standard Z, one W × W tile per cascade
-// stacked in y, VolPrev.z of them): the first cascade whose box holds the point, one comparison tap; 1 outside every
-// cascade (VolSunDir.w: the cascades with a camera, which may be fewer than the tiles).
+// Use the first shadow cascade that contains the point. The atlas stacks one tile per cascade vertically.
+// A point outside all cascades receives full directional light.
 float VolCascadeVisibility(Texture2D<float> atlas, SamplerComparisonState cmp, float3 rel)
 {
     uint n = (uint)VolSunDir.w;
