@@ -74,11 +74,11 @@ internal sealed unsafe class FogFeature : Feature
     private string state = "off";
     private readonly FogVolume volume;   // volumetric light, composited in fog.hlsl
 
-    public FogFeature(FeatureManager manager, IPluginLog log)
+    public FogFeature(FeatureManager manager, IPluginLog log, MapLights mapLights)
     {
         this.manager = manager;
         this.log = log;
-        volume = new FogVolume(manager, log);
+        volume = new FogVolume(manager, log, mapLights);
     }
 
     public override string Id => "fog";

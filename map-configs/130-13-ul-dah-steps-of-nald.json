@@ -1,0 +1,488 @@
+{
+  "version": 1,
+  "territoryId": 130,
+  "mapId": 13,
+  "mapName": "Ul'dah - Steps of Nald",
+  "volumetricLights": [
+    {
+      "instanceId": 4168373,
+      "subId": 352321536,
+      "layoutKey": 17903026064850944
+    },
+    {
+      "instanceId": 10858638,
+      "subId": 0,
+      "layoutKey": 46637495089102848
+    },
+    {
+      "instanceId": 10858639,
+      "subId": 0,
+      "layoutKey": 46637499384070144
+    },
+    {
+      "instanceId": 10858711,
+      "subId": 33554432,
+      "layoutKey": 46637808655269888
+    },
+    {
+      "instanceId": 10858712,
+      "subId": 33554432,
+      "layoutKey": 46637812950237184
+    },
+    {
+      "instanceId": 10858713,
+      "subId": 33554432,
+      "layoutKey": 46637817245204480
+    },
+    {
+      "instanceId": 10858714,
+      "subId": 33554432,
+      "layoutKey": 46637821540171776
+    },
+    {
+      "instanceId": 10858715,
+      "subId": 33554432,
+      "layoutKey": 46637825835139072
+    },
+    {
+      "instanceId": 10858716,
+      "subId": 33554432,
+      "layoutKey": 46637830130106368
+    },
+    {
+      "instanceId": 10858717,
+      "subId": 33554432,
+      "layoutKey": 46637834425073664
+    },
+    {
+      "instanceId": 10858718,
+      "subId": 33554432,
+      "layoutKey": 46637838720040960
+    },
+    {
+      "instanceId": 10858719,
+      "subId": 33554432,
+      "layoutKey": 46637843015008256
+    },
+    {
+      "instanceId": 10858720,
+      "subId": 33554432,
+      "layoutKey": 46637847309975552
+    },
+    {
+      "instanceId": 10858721,
+      "subId": 33554432,
+      "layoutKey": 46637851604942848
+    },
+    {
+      "instanceId": 10858722,
+      "subId": 33554432,
+      "layoutKey": 46637855899910144
+    },
+    {
+      "instanceId": 10858773,
+      "subId": 50331648,
+      "layoutKey": 46638074960019456
+    },
+    {
+      "instanceId": 10858781,
+      "subId": 50331648,
+      "layoutKey": 46638109319757824
+    },
+    {
+      "instanceId": 10858784,
+      "subId": 50331648,
+      "layoutKey": 46638122204659712
+    },
+    {
+      "instanceId": 10858785,
+      "subId": 50331648,
+      "layoutKey": 46638126499627008
+    },
+    {
+      "instanceId": 10858786,
+      "subId": 50331648,
+      "layoutKey": 46638130794594304
+    },
+    {
+      "instanceId": 10858787,
+      "subId": 50331648,
+      "layoutKey": 46638135089561600
+    },
+    {
+      "instanceId": 10858788,
+      "subId": 50331648,
+      "layoutKey": 46638139384528896
+    },
+    {
+      "instanceId": 10858789,
+      "subId": 50331648,
+      "layoutKey": 46638143679496192
+    },
+    {
+      "instanceId": 10858790,
+      "subId": 50331648,
+      "layoutKey": 46638147974463488
+    },
+    {
+      "instanceId": 10858791,
+      "subId": 50331648,
+      "layoutKey": 46638152269430784
+    },
+    {
+      "instanceId": 10858792,
+      "subId": 50331648,
+      "layoutKey": 46638156564398080
+    },
+    {
+      "instanceId": 10858793,
+      "subId": 50331648,
+      "layoutKey": 46638160859365376
+    },
+    {
+      "instanceId": 10858794,
+      "subId": 50331648,
+      "layoutKey": 46638165154332672
+    },
+    {
+      "instanceId": 10858799,
+      "subId": 50331648,
+      "layoutKey": 46638186629169152
+    },
+    {
+      "instanceId": 10858800,
+      "subId": 50331648,
+      "layoutKey": 46638190924136448
+    },
+    {
+      "instanceId": 10858802,
+      "subId": 50331648,
+      "layoutKey": 46638199514071040
+    },
+    {
+      "instanceId": 10858803,
+      "subId": 50331648,
+      "layoutKey": 46638203809038336
+    },
+    {
+      "instanceId": 10858804,
+      "subId": 50331648,
+      "layoutKey": 46638208104005632
+    },
+    {
+      "instanceId": 10858805,
+      "subId": 50331648,
+      "layoutKey": 46638212398972928
+    },
+    {
+      "instanceId": 10858806,
+      "subId": 50331648,
+      "layoutKey": 46638216693940224
+    },
+    {
+      "instanceId": 10858807,
+      "subId": 50331648,
+      "layoutKey": 46638220988907520
+    },
+    {
+      "instanceId": 10858808,
+      "subId": 50331648,
+      "layoutKey": 46638225283874816
+    },
+    {
+      "instanceId": 10858820,
+      "subId": 33554432,
+      "layoutKey": 46638276806705152
+    },
+    {
+      "instanceId": 10858821,
+      "subId": 33554432,
+      "layoutKey": 46638281101672448
+    },
+    {
+      "instanceId": 10858822,
+      "subId": 33554432,
+      "layoutKey": 46638285396639744
+    },
+    {
+      "instanceId": 10858823,
+      "subId": 33554432,
+      "layoutKey": 46638289691607040
+    },
+    {
+      "instanceId": 10858824,
+      "subId": 33554432,
+      "layoutKey": 46638293986574336
+    },
+    {
+      "instanceId": 10858825,
+      "subId": 33554432,
+      "layoutKey": 46638298281541632
+    },
+    {
+      "instanceId": 10858826,
+      "subId": 33554432,
+      "layoutKey": 46638302576508928
+    },
+    {
+      "instanceId": 10858827,
+      "subId": 33554432,
+      "layoutKey": 46638306871476224
+    },
+    {
+      "instanceId": 10858828,
+      "subId": 33554432,
+      "layoutKey": 46638311166443520
+    },
+    {
+      "instanceId": 10858829,
+      "subId": 33554432,
+      "layoutKey": 46638315461410816
+    },
+    {
+      "instanceId": 10858830,
+      "subId": 33554432,
+      "layoutKey": 46638319756378112
+    },
+    {
+      "instanceId": 10858831,
+      "subId": 33554432,
+      "layoutKey": 46638324051345408
+    },
+    {
+      "instanceId": 10858832,
+      "subId": 33554432,
+      "layoutKey": 46638328346312704
+    },
+    {
+      "instanceId": 10858833,
+      "subId": 33554432,
+      "layoutKey": 46638332641280000
+    },
+    {
+      "instanceId": 10858834,
+      "subId": 33554432,
+      "layoutKey": 46638336936247296
+    },
+    {
+      "instanceId": 10858835,
+      "subId": 33554432,
+      "layoutKey": 46638341231214592
+    },
+    {
+      "instanceId": 10858836,
+      "subId": 33554432,
+      "layoutKey": 46638345526181888
+    },
+    {
+      "instanceId": 10858839,
+      "subId": 33554432,
+      "layoutKey": 46638358411083776
+    },
+    {
+      "instanceId": 10858840,
+      "subId": 33554432,
+      "layoutKey": 46638362706051072
+    },
+    {
+      "instanceId": 10858843,
+      "subId": 33554432,
+      "layoutKey": 46638375590952960
+    },
+    {
+      "instanceId": 10858844,
+      "subId": 33554432,
+      "layoutKey": 46638379885920256
+    },
+    {
+      "instanceId": 10858845,
+      "subId": 33554432,
+      "layoutKey": 46638384180887552
+    },
+    {
+      "instanceId": 10858848,
+      "subId": 33554432,
+      "layoutKey": 46638397065789440
+    },
+    {
+      "instanceId": 10858850,
+      "subId": 33554432,
+      "layoutKey": 46638405655724032
+    },
+    {
+      "instanceId": 10858851,
+      "subId": 33554432,
+      "layoutKey": 46638409950691328
+    },
+    {
+      "instanceId": 10858852,
+      "subId": 33554432,
+      "layoutKey": 46638414245658624
+    },
+    {
+      "instanceId": 10858853,
+      "subId": 33554432,
+      "layoutKey": 46638418540625920
+    },
+    {
+      "instanceId": 10858854,
+      "subId": 33554432,
+      "layoutKey": 46638422835593216
+    },
+    {
+      "instanceId": 10858855,
+      "subId": 33554432,
+      "layoutKey": 46638427130560512
+    },
+    {
+      "instanceId": 10858858,
+      "subId": 33554432,
+      "layoutKey": 46638440015462400
+    },
+    {
+      "instanceId": 10858859,
+      "subId": 33554432,
+      "layoutKey": 46638444310429696
+    },
+    {
+      "instanceId": 10858860,
+      "subId": 33554432,
+      "layoutKey": 46638448605396992
+    },
+    {
+      "instanceId": 10858861,
+      "subId": 33554432,
+      "layoutKey": 46638452900364288
+    },
+    {
+      "instanceId": 10862335,
+      "subId": 0,
+      "layoutKey": 46653373583196160
+    },
+    {
+      "instanceId": 10862355,
+      "subId": 50331648,
+      "layoutKey": 46653459532873728
+    },
+    {
+      "instanceId": 10862356,
+      "subId": 50331648,
+      "layoutKey": 46653463827841024
+    },
+    {
+      "instanceId": 10862358,
+      "subId": 50331648,
+      "layoutKey": 46653472417775616
+    },
+    {
+      "instanceId": 10862359,
+      "subId": 50331648,
+      "layoutKey": 46653476712742912
+    },
+    {
+      "instanceId": 10862360,
+      "subId": 50331648,
+      "layoutKey": 46653481007710208
+    },
+    {
+      "instanceId": 10862426,
+      "subId": 33554432,
+      "layoutKey": 46653764458774528
+    },
+    {
+      "instanceId": 10862428,
+      "subId": 33554432,
+      "layoutKey": 46653773048709120
+    },
+    {
+      "instanceId": 10862429,
+      "subId": 33554432,
+      "layoutKey": 46653777343676416
+    },
+    {
+      "instanceId": 10862431,
+      "subId": 33554432,
+      "layoutKey": 46653785933611008
+    },
+    {
+      "instanceId": 10862435,
+      "subId": 33554432,
+      "layoutKey": 46653803113480192
+    },
+    {
+      "instanceId": 10862436,
+      "subId": 33554432,
+      "layoutKey": 46653807408447488
+    },
+    {
+      "instanceId": 10862439,
+      "subId": 33554432,
+      "layoutKey": 46653820293349376
+    },
+    {
+      "instanceId": 10862441,
+      "subId": 33554432,
+      "layoutKey": 46653828883283968
+    },
+    {
+      "instanceId": 10862442,
+      "subId": 33554432,
+      "layoutKey": 46653833178251264
+    },
+    {
+      "instanceId": 10862453,
+      "subId": 33554432,
+      "layoutKey": 46653880422891520
+    },
+    {
+      "instanceId": 10862485,
+      "subId": 0,
+      "layoutKey": 46654017828290560
+    },
+    {
+      "instanceId": 10862602,
+      "subId": 0,
+      "layoutKey": 46654520339464192
+    },
+    {
+      "instanceId": 10862603,
+      "subId": 0,
+      "layoutKey": 46654524634431488
+    },
+    {
+      "instanceId": 10862604,
+      "subId": 0,
+      "layoutKey": 46654528929398784
+    },
+    {
+      "instanceId": 10862605,
+      "subId": 0,
+      "layoutKey": 46654533224366080
+    },
+    {
+      "instanceId": 10862677,
+      "subId": 0,
+      "layoutKey": 46654842462011392
+    },
+    {
+      "instanceId": 10862678,
+      "subId": 0,
+      "layoutKey": 46654846756978688
+    },
+    {
+      "instanceId": 10862684,
+      "subId": 0,
+      "layoutKey": 46654872526782464
+    },
+    {
+      "instanceId": 10862695,
+      "subId": 0,
+      "layoutKey": 46654919771422720
+    },
+    {
+      "instanceId": 10862698,
+      "subId": 0,
+      "layoutKey": 46654932656324608
+    }
+  ]
+}

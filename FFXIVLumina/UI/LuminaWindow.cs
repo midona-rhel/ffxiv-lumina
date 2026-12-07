@@ -16,7 +16,8 @@ namespace FFXIVLumina.UI;
 /// A value is applied when a slider is let go (what is replaced recompiles, a fraction of a second) and kept in the
 /// plugin configuration.
 /// </summary>
-internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plugin.Services.IPluginLog? log = null)
+internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plugin.Services.IPluginLog? log = null,
+    Action? openMapEditor = null)
 {
     private string message = "";
     private string? selected;   // the feature shown on the right (its id); null: the first
@@ -88,6 +89,12 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
             message = features.Reload();
         if (ImGui.IsItemHovered())
             Tooltip("Reloads the shader files.");   // re-reads every feature's shader files (tunables and code) and recompiles
+        if (openMapEditor != null)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button("Map Editor"))
+                openMapEditor();
+        }
         if (message.Length > 0)
         {
             ImGui.SameLine();

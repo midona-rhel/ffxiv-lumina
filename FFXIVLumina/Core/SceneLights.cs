@@ -31,6 +31,7 @@ internal static unsafe class SceneLights
     public readonly struct Light
     {
         public int Slot { get; init; }
+        public nint SceneObject { get; init; }
         public Vector3 Position { get; init; }   // world
         public float Range { get; init; }        // radius of its reach (m)
         public Vector3 Colour { get; init; }     // colour × intensity (the game's light units, as LUMINA_SUN)
@@ -54,8 +55,6 @@ internal static unsafe class SceneLights
     /// <summary>Number of light slots found in the last full scan.</summary>
     public static int Known => known;
     public static int Near => near.Count;
-    public static int Count => count;
-    public static int Hidden { get; private set; }
 
     /// <summary>Returns up to <see cref="Max"/> active lights within <see cref="Reach"/>, nearest first.
     /// The first caller supplies the camera position for the frame. Use the returned span in that frame.</summary>
@@ -100,7 +99,7 @@ internal static unsafe class SceneLights
 
     private static void Scan(Vector3 camera)
     {
-        count = allCount = Hidden = 0;
+        count = allCount = 0;
         var cm = CullingManager.Instance();
         if (cm == null)
             return;
@@ -163,10 +162,7 @@ internal static unsafe class SceneLights
                 continue;
             // Hidden lights can still have intensity. Keep tracking them so we pick up the game's next visibility change.
             if (!owner->IsVisible)
-            {
-                Hidden++;
                 continue;
-            }
             Vector3 axis = Vector3.UnitY;
             float cosInner = 1, cosOuter = -2;
             if (shape == 3)
@@ -178,7 +174,7 @@ internal static unsafe class SceneLights
             }
             var l = new Light
             {
-                Slot = slot, Position = pos, Range = range, Colour = colour, Type = (Kind)shape,
+                Slot = slot, SceneObject = (nint)owner, Position = pos, Range = range, Colour = colour, Type = (Kind)shape,
                 Exponent = Math.Clamp((int)light->FalloffType + 1, 1, 3),
                 InvFalloff = light->FalloffFactor > 1e-4f ? 1f / light->FalloffFactor : 1f,
                 Axis = axis, CosInner = cosInner, CosOuter = cosOuter, Distance = distance,

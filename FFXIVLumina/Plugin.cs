@@ -30,15 +30,19 @@ public sealed partial class Plugin : IDalamudPlugin
     [PluginService] internal static ITextureProvider Textures { get; private set; } = null!;
     [PluginService] internal static ITextureReadbackProvider Readback { get; private set; } = null!;
     [PluginService] internal static IGameConfig GameConfig { get; private set; } = null!;
+    [PluginService] internal static IClientState ClientState { get; private set; } = null!;
+    [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
     [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
 
     private readonly RenderHook renderHook;
     private readonly CallbackProbe probe = new();
     private readonly Configuration config;
     private readonly FeatureManager features;
+    private readonly MapLights mapLights;
     private readonly LuminaWindow window;
 #if DEBUG
     private readonly Bridge.DebugBridge bridge;
+    private readonly MapEditorWindow mapEditor;
 #endif
     private readonly ConcurrentDictionary<string, uint> threads = new();
     private PointerLabels? pendingLabels;
@@ -52,6 +56,7 @@ public sealed partial class Plugin : IDalamudPlugin
             config.Migrate();
             features = new FeatureManager(config, SaveConfig,
                 Path.Combine(PluginInterface.AssemblyLocation.DirectoryName!, "Shaders"), Log);
+            mapLights = new MapLights(Log);
             features.Add(
                 new WaterFeature(features, Data, Chat, Log),
                 new Features.ClusteredLighting.ClusteredLightingFeature(features, Log),
@@ -59,7 +64,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 new UpscalingFeature(Log));
             features.Add(new Features.MotionBlur.MotionBlurFeature(features, Log));
             features.Add(new Features.Sky.SkyMapFeature(features));
-            features.Add(new Features.Fog.FogFeature(features, Log));
+            features.Add(new Features.Fog.FogFeature(features, Log, mapLights));
             features.Add(new Features.Tonemap.TonemapFeature(features, Log));
             features.Add(new Features.DepthOfField.DepthOfFieldFeature(features, Log));
             features.Add(new Features.Skylighting.SkylightingFeature(features, Log));
@@ -68,7 +73,12 @@ public sealed partial class Plugin : IDalamudPlugin
             features.Add(new Features.Wetness.WetnessFeature(features, Log));
             features.Add(new Features.Hair.HairFeature(features, Log));
             features.Add(new Features.SkyReflect.SkyReflectFeature(features, Log));
+#if DEBUG
+            mapEditor = new MapEditorWindow(mapLights, Data, Framework, Log);
+            window = new LuminaWindow(features, Log, mapEditor.Open);
+#else
             window = new LuminaWindow(features, Log);
+#endif
             renderHook = new RenderHook(Interop, Log);
             renderHook.MainViewRecorders += features.Record;
             renderHook.MainViewRecorders += features.Profiler.Record;
@@ -154,6 +164,10 @@ public sealed partial class Plugin : IDalamudPlugin
     private void OnUpdate(IFramework framework)
     {
         threads["Framework.Update"] = GetCurrentThreadId();
+        mapLights.Update();
+#if DEBUG
+        mapEditor.Update();
+#endif
         features.Update();
         if (framesUntilDump < 0 || --framesUntilDump > 0)
             return;
@@ -179,6 +193,9 @@ public sealed partial class Plugin : IDalamudPlugin
     {
         threads["UiBuilder.Draw (Present)"] = GetCurrentThreadId();
         window.Draw();
+#if DEBUG
+        mapEditor.Draw();
+#endif
     }
 
     [LibraryImport("kernel32.dll")]
@@ -196,6 +213,7 @@ public sealed partial class Plugin : IDalamudPlugin
         Commands.RemoveHandler(Command);
         features?.Dispose(); // the game's own shaders back before this assembly goes away
         renderHook?.Dispose(); // stops recording, then waits out the callbacks already recorded
+        mapLights?.Dispose();
         features?.Params.Dispose();
         features?.Profiler.Dispose();
     }

@@ -386,7 +386,7 @@ internal sealed class DebugBridge : IDisposable
                 var near = float.TryParse(Get(query, "near"), NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : 25f;
                 return await OnMain(() =>
                 {
-                    var camera = Diagnostics.BgObjects.CameraPosition();
+                    var camera = Native.CameraView.WorldPosition();
                     return camera == null ? Json(new { error = "no camera" })
                         : Json(Diagnostics.BgObjects.Around(camera.Value, radius, near));
                 });

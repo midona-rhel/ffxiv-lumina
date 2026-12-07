@@ -97,6 +97,7 @@ internal sealed unsafe class FogVolume : IDisposable
     }
 
     private readonly FeatureManager manager;
+    private readonly MapLights mapLights;
     private readonly IPluginLog log;
     private readonly List<(nint Object, int Frames)> releases = new();
     private readonly System.Threading.Tasks.Task<nint> rendererUtilitySearch;
@@ -105,6 +106,7 @@ internal sealed unsafe class FogVolume : IDisposable
     private Volumes? volumes;
     private int current;            // the light volume written this frame (the other is last frame's)
     private bool historyValid;
+    private RenderMap? lastMap;
     private long lastHistoryTimestamp;
     private Vector3 lastCamera;
     private float lastFar;
@@ -127,9 +129,10 @@ internal sealed unsafe class FogVolume : IDisposable
                               tmp2 = new double[16];
     private readonly Matrix4x4[] shadow = new Matrix4x4[5];
 
-    public FogVolume(FeatureManager manager, IPluginLog log)
+    public FogVolume(FeatureManager manager, IPluginLog log, MapLights mapLights)
     {
         this.manager = manager;
+        this.mapLights = mapLights;
         this.log = log;
         manager.Profiler.Add("fog", "C/A Lumina volumetric light", RunKey - 2, RunKey + 2);
         rendererUtilitySearch = System.Threading.Tasks.Task.Run(FindRendererUtility);
@@ -148,7 +151,7 @@ internal sealed unsafe class FogVolume : IDisposable
         far,
         cascades,
         lights = lightCount,
-        sceneLights = $"{inventoryCount} active in range, {SceneLights.Hidden} hidden, {SceneLights.Known} light slots",
+        sceneLights = $"{inventoryCount} allowed lights active in range",
         imageScale = scale,
         keys = $"run 0x{RunKey:X8}, bind 0x{BindKey:X8}..0x{UnbindKey:X8}",
     };
@@ -373,8 +376,13 @@ internal sealed unsafe class FogVolume : IDisposable
         var ahead = Vector4.Transform(new Vector4(fwd * 10f, 1f), prevClip);
         var wSign = ahead.W >= 0 ? 1f : -1f;
 
-        // A camera jump or a large change in grid depth makes the previous volume a poor match.
-        var reset = !historyValid || Vector3.Distance(camPos, lastCamera) > 20f || MathF.Abs(far - lastFar) > 0.2f * far;
+        var map = mapLights.Configs.Map;
+        bool mapChanged = map != lastMap;
+        if (mapChanged)
+            lightFades.Clear();
+        lastMap = map;
+        // Reuse fog history while the map and the camera's fog volume still match.
+        var reset = !historyValid || mapChanged || Vector3.Distance(camPos, lastCamera) > 20f || MathF.Abs(far - lastFar) > 0.2f * far;
         long historyTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         float elapsedSeconds = (float)System.Diagnostics.Stopwatch.GetElapsedTime(lastHistoryTimestamp, historyTimestamp).TotalSeconds;
         // Use elapsed time so old light fades at the same rate at different frame rates.
@@ -406,7 +414,7 @@ internal sealed unsafe class FogVolume : IDisposable
             Height2 = height.Length > 2 ? height[2] : default,
         };
 
-        var source = SceneLights.GetAll(camPos, SceneLights.Consumer.Fog);
+        var source = mapLights.GetAllowedLights(camPos);
         inventoryCount = source.Length;
         if (!EnsureLightBuffer((nint)device->D3D11Forwarder, (uint)source.Length))
         {
@@ -440,7 +448,7 @@ internal sealed unsafe class FogVolume : IDisposable
             float centerDepth = Vector3.Dot(rel, fwd);
             if (centerDepth + l.Range <= 0f || centerDepth - l.Range >= far)
                 continue;
-            // Fade lights in as they appear and out as they approach the edge of the camera's light list.
+            // Fade lights in as they appear and dim them near the distance limit.
             float weight = SmoothUnit((now - started) / LightFadeMilliseconds)
                 * SmoothUnit((SceneLights.Reach - l.Distance) / LightReachFeather);
             gpuLights[lightCount++] = new GpuLight

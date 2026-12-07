@@ -18,19 +18,6 @@ internal static unsafe class BgObjects
 {
     private const int MaxNodes = 200_000;
 
-    /// <summary>The main camera's world position (row-vector view matrix: -T · Rᵀ), null without a camera.</summary>
-    public static Vector3? CameraPosition()
-    {
-        var m = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager.Instance();
-        var camera = m == null ? null : m->MainCamera;
-        if (camera == null)
-            return null;
-        var v = *(Matrix4x4*)&camera->ViewMatrix;
-        return -new Vector3(v.M41 * v.M11 + v.M42 * v.M12 + v.M43 * v.M13,
-                            v.M41 * v.M21 + v.M42 * v.M22 + v.M43 * v.M23,
-                            v.M41 * v.M31 + v.M42 * v.M32 + v.M43 * v.M33);
-    }
-
     /// <summary>The main camera's view direction (world; the view looks down -z), null without a camera.</summary>
     public static Vector3? CameraForward()
     {
