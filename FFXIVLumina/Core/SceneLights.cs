@@ -15,8 +15,8 @@ namespace FFXIVLumina.Core;
 /// Source: the CullingManager's object table (entries at +0x10, 0x10 bytes each, +0x02 type, +0x08 owner; the slot bitset at +0x18, 0xA000 entries; type 5 = a Scene::Light whose RenderLight is the Render::Light the
 /// lighting pass draws). This includes lights off screen. The bitset is rescanned an eighth per frame (every slot every
 /// 8 frames); each light found there is kept as near when its range comes within <see cref="Reach"/> plus
-/// <see cref="Margin"/> of the camera; only the near lights are read every frame (each checked against the bitset and its
-/// type first). A zone has hundreds of lights; reading them all every frame would cost about 0.05 ms.
+/// <see cref="Margin"/> of the camera; only the near lights are read every frame (each checked against the bitset, its
+/// type, and its scene visibility). Keeping hidden lights in the near set picks up visibility changes on the next frame.
 /// </summary>
 internal static unsafe class SceneLights
 {
@@ -31,8 +31,12 @@ internal static unsafe class SceneLights
 
     public enum Kind : byte { Point = 2, Spot = 3 }
 
+    [Flags]
+    public enum Consumer { Fog = 1, ClusteredLighting = 2 }
+
     public readonly struct Light
     {
+        public int Slot { get; init; }
         public Vector3 Position { get; init; }   // world
         public float Range { get; init; }        // radius of its reach (m)
         public Vector3 Colour { get; init; }     // colour × intensity (the game's light units, as LUMINA_SUN)
@@ -49,6 +53,7 @@ internal static unsafe class SceneLights
     private static readonly List<int> drop = new();
     private static readonly Light[] list = new Light[Max];
     private static Light[]? all;
+    private static Consumer consumers;
     private static int count, allCount, chunk, seen, known;
     private static long frame = -1;
 
@@ -56,6 +61,7 @@ internal static unsafe class SceneLights
     public static int Known => known;
     public static int Near => near.Count;
     public static int Count => count;
+    public static int Hidden { get; private set; }
 
     /// <summary>This frame's lights, nearest first (by <see cref="Light.Distance"/>), all within <see cref="Reach"/>.
     /// The first call in a game frame scans with <paramref name="camera"/>; later calls in the same frame return that
@@ -72,8 +78,9 @@ internal static unsafe class SceneLights
     }
 
     /// <summary>All active point and spot lights within Reach, in scan order, from the same frame's inventory.</summary>
-    public static ReadOnlySpan<Light> GetAll(Vector3 camera)
+    public static ReadOnlySpan<Light> GetAll(Vector3 camera, Consumer consumer)
     {
+        consumers |= consumer;
         if (all == null)
         {
             all = new Light[Entries];
@@ -83,7 +90,12 @@ internal static unsafe class SceneLights
         return all.AsSpan(0, allCount);
     }
 
-    public static void StopFullCapture() => all = null;
+    public static void StopFullCapture(Consumer consumer)
+    {
+        consumers &= ~consumer;
+        if (consumers == 0)
+            all = null;
+    }
 
     private static long FrameId()
     {
@@ -93,7 +105,7 @@ internal static unsafe class SceneLights
 
     private static void Scan(Vector3 camera)
     {
-        count = allCount = 0;
+        count = allCount = Hidden = 0;
         var cm = CullingManager.Instance();
         if (cm == null)
             return;
@@ -120,7 +132,7 @@ internal static unsafe class SceneLights
                 if (objects[slot * EntrySize + 2] != TypeLight)
                     continue;
                 seen++;
-                var light = Render(objects, slot);
+                var light = Render(Owner(objects, slot));
                 if (light != null && Vector3.Distance(light->Transform->Position, camera) - light->Range < Reach + Margin)
                     near.Add(slot);
                 else
@@ -136,7 +148,8 @@ internal static unsafe class SceneLights
                 drop.Add(slot);
                 continue;
             }
-            var light = Render(objects, slot);
+            var owner = Owner(objects, slot);
+            var light = Render(owner);
             if (light == null)
                 continue;
             var shape = (int)light->LightShape;
@@ -150,6 +163,12 @@ internal static unsafe class SceneLights
             var distance = Vector3.Distance(pos, camera) - range;
             if (!(distance < Reach))
                 continue;
+            // Scene visibility tracks the game's enable state. Hidden fixtures retain their render light parameters.
+            if (!owner->IsVisible)
+            {
+                Hidden++;
+                continue;
+            }
             Vector3 axis = Vector3.UnitY;
             float cosInner = 1, cosOuter = -2;
             if (shape == 3)
@@ -162,7 +181,7 @@ internal static unsafe class SceneLights
             }
             var l = new Light
             {
-                Position = pos, Range = range, Colour = colour, Type = (Kind)shape,
+                Slot = slot, Position = pos, Range = range, Colour = colour, Type = (Kind)shape,
                 Exponent = Math.Clamp((int)light->FalloffType + 1, 1, 3),
                 InvFalloff = light->FalloffFactor > 1e-4f ? 1f / light->FalloffFactor : 1f,
                 Axis = axis, CosInner = cosInner, CosOuter = cosOuter, Distance = distance,
@@ -185,9 +204,11 @@ internal static unsafe class SceneLights
     }
 
     // the Render::Light of a light slot's owner; null when it has none (or no transform)
-    private static RenderLight* Render(byte* objects, int slot)
+    private static SceneLight* Owner(byte* objects, int slot) =>
+        *(SceneLight**)(objects + slot * EntrySize + 8);
+
+    private static RenderLight* Render(SceneLight* owner)
     {
-        var owner = *(SceneLight**)(objects + slot * EntrySize + 8);
         if (owner == null)
             return null;
         var light = owner->RenderLight;

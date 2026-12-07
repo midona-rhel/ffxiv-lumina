@@ -21,10 +21,6 @@ cbuffer VolumeFrame : register(SLOT_VOLUME_FRAME)
     row_major float4x4 VolShadow[5];     // camera-relative world -> cascade i's clip (z 0 near .. 1 far, standard Z)
     row_major float4x4 VolCloud;         // camera-relative world -> cloud-shadow map (x, y, -, w)
     float4 VolHeight[3];                 // the game fog's cExpHeightFogParam (last frame)
-    float4 VolLightPos[8];               // xyz camera-relative, w range
-    float4 VolLightColour[8];            // rgb colour × intensity, w falloff exponent
-    float4 VolLightSpot[8];              // xyz axis, w cos outer (-2: point light)
-    float4 VolLightExtra[8];             // x 1 / falloff factor, y cos inner
     float4 VolCounts;                    // x lights, w VOL_MAGIC
 };
 
