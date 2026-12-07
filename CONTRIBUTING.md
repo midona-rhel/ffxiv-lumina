@@ -76,6 +76,7 @@ Slider tooltips and feature summaries are one short sentence about what visibly 
 
 ## Pull requests
 
+- Use a branch prefix that matches the change, such as `bug/`, `feature/`, or `chore/`.
 - Open a pull request against `main` and link the relevant issue.
 - Keep one change per pull request, and describe what it changes visually and what it costs.
 - Include before/after screenshots from the same camera position for any visual change.
