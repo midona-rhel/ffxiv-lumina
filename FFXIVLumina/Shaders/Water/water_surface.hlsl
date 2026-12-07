@@ -11,7 +11,8 @@
 //  - roughness: base + (½ slope variance)^¼, the variance what the field's mips averaged away (LEAN, Olano & Baker
 //    2010), so distant water, whose waves are smaller than a pixel, turns rough instead of aliasing.
 //  - reflection: off the true normal, the reflected ray flattened onto the horizon where it points below it; its share
-//    by Karis' environment BRDF approximation (2014) with F0 0.02 at that roughness. What it reflects: Reflections/.
+//    by Karis' environment BRDF approximation (2014) with F0 0.02 at that roughness. What it reflects: Reflections/
+//    (for now the sky only).
 //  - sun and lamp highlights, as the game's water/ps10 makes them: the game's own lighting of the water
 //    (LightSpecular, its semitransparent lighting pass: sun with its shadow and cloud shadow, moon, point and spot lights)
 //    × the game's Fresnel table at N·V; lit on our wave normal and roughness (water_gbuffer.hlsl, stage 4).
@@ -36,11 +37,11 @@
 //    slope taken into screen axes; shifted only onto points behind the surface.
 //  - the soft shore edge (the material's width). No game water texture is read.
 //
-// Material constants read: [15].y soft edge (opacity per unit of thickness), [15].w (reflection.hlsli).
+// Material constants read: [15].y soft edge (opacity per unit of thickness).
 
 // ---------------------------------------------------------------------------------------------------------------
 // Tunables: the Water tab of the Lumina window, the only ones the water has (Features/Water/WaterFeature.cs). The
-// shader files of the water's parts (Waves/, Reflections/, EnvProbe/, Caustics/, foam.hlsli) have constants only.
+// shader files of the water's parts (Waves/, Reflections/, Caustics/, foam.hlsli) have constants only.
 // WAVE_HEIGHT and WAVE_WIND are read by Features/Water/Waves/WavesPart.cs and reach the shaders through cbuffer
 // WavesFrame (Waves/ocean_params.hlsli); FOAM_SHORE and WHITECAPS are read by foam.hlsli, CAUSTICS by Caustics/caustics.hlsli.
 
@@ -56,7 +57,6 @@
 #define HIGHLIGHTS            1.0     // [0, 2] × the game's own highlights on the water (its LightSpecular: lamps, the moon)
 #define REFLECTION            1.0     // [0, 1.5] × the Fresnel reflection (1: real water)
 #define GLARE                 1.0     // [0, 1] × the water's highlights' share in the game's glare pass (1: as the game's water)
-#define CUBE_NEAR             25.0    // [0, 100] yalms: scenery entirely this near the camera stays out of the env cube (it is on screen for SSR; nearer than what the water's reflected rays meet)
 
 // ---------------------------------------------------------------------------------------------------------------
 // Constants
@@ -81,57 +81,24 @@
 
 // ---------------------------------------------------------------------------------------------------------------
 // The water's one debug view, WATER_VIEW (the Water feature's setting "view", bridge: setting water view=N; never
-// restored on load). Defined by the plugin when compiling; 0 the final image. 12..15 change only the mesh (the domain
+// restored on load). Defined by the plugin when compiling; 0 the final image. 7..10 change only the mesh (the domain
 // shader, through cbuffer WavesFrame gDebug.y); the rest are drawn here:
 //   1 waves: the shading normal (world) as colour, r = x, g = up, b = z (x, z: 0.5 = level)
 //   2 Fresnel of the shading normal (Schlick, F0 0.02) as grey, the waves only (world up as the base normal)
 //   3 reflection: what the surface reflects, before Fresnel
-//   4 SSR alone (× its confidence)
-//   5 the env cube alone (× its coverage)
-//   6 the sky fallback alone (the sky map, or the game's environment where the cube's face is not drawn yet)
-//   7 reflection source: red SSR hit, green SSR's on-screen sky, blue what is under it (× its share)
-//   8 SSR's on-screen sky against the unblurred sky map: cyan > 4×, magenta > 3×, white > 2× brighter, yellow > 1.5×,
-//     red > 1.1×, green within 10%, blue darker (black: no SSR)
-//   9 foam coverage as white over black, left half of the view
-//  10 caustics: the light they add × 10, left half of the view
-//  11 caustics: the bed's direct light × the pattern (no albedo), left half of the view
-//  12 flat (no displacement), 13 no shore guard, 14 the water deep everywhere (no shore fade, no guard, foam's shore
-//     depth too), 15 the tessellation before the sliver fix
-//  16 the highlights alone (Fresnel × the game's LightSpecular, + the sun glint: what they add, before the shore fade)
-//  17 the roughness as grey, as water_gbuffer.hlsl writes it for the game's lighting (base + the waves' (½ variance)^¼)
-//  18 the game's LightSpecular as it is (t1, before Fresnel)
-//  19 SSR's hits against the env cube, where both are used: bands as 8 (green within 10%)
-//  20 the sun glint alone, banded by its luminance (scene units, before the tonemap): grey ×0.5 below 1, green 1–10,
+//   4 foam coverage as white over black, left half of the view
+//   5 caustics: the light they add × 10, left half of the view
+//   6 caustics: the bed's direct light × the pattern (no albedo), left half of the view
+//   7 flat (no displacement), 8 no shore guard, 9 the water deep everywhere (no shore fade, no guard, foam's shore
+//     depth too), 10 the tessellation before the sliver fix
+//  11 the highlights alone (Fresnel × the game's LightSpecular, + the sun glint: what they add, before the shore fade)
+//  12 the roughness as grey, as water_gbuffer.hlsl writes it for the game's lighting (base + the waves' (½ variance)^¼)
+//  13 the game's LightSpecular as it is (t1, before Fresnel)
+//  14 the sun glint alone, banded by its luminance (scene units, before the tonemap): grey ×0.5 below 1, green 1–10,
 //     yellow 10–100, red 100–1000, white above
-//  21 the foam's sources, left half: green whitecaps, blue the wavelet strips (amounts, before the sliders)
+//  15 the foam's sources, left half: green whitecaps, blue the wavelet strips (amounts, before the sliders)
 #ifndef WATER_VIEW
 #define WATER_VIEW 0
-#endif
-// the reflection's internal switches (Reflections/reflection.hlsli REFL_VIEW / REFL_SPLIT)
-#if WATER_VIEW == 3
-#define REFL_VIEW 1
-#elif WATER_VIEW == 4
-#define REFL_VIEW 1
-#define REFL_SPLIT 1
-#elif WATER_VIEW == 5
-#define REFL_VIEW 2
-#elif WATER_VIEW == 6
-#define REFL_VIEW 5
-#elif WATER_VIEW == 7
-#define REFL_VIEW 1
-#define REFL_SPLIT 3
-#elif WATER_VIEW == 8
-#define REFL_VIEW 1
-#define REFL_SPLIT 6
-#elif WATER_VIEW == 19
-#define REFL_VIEW 1
-#define REFL_SPLIT 5
-#endif
-#ifndef REFL_VIEW
-#define REFL_VIEW 0
-#endif
-#ifndef REFL_SPLIT
-#define REFL_SPLIT 0
 #endif
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -377,33 +344,16 @@ float4 main(PSInput i) : SV_Target0
     float3 inscatter = bb * (1.0 - T) / kAmb * ambient + beta * (1.0 - exp(-kSun * path)) / kSun * sunIn * shadow;
 
     // --- reflection: off the wave normal; a ray below the horizon is projected onto it (R - (R.up) up, renormalised)
-    // for the environment lookup only. Screen-space reflection is never traced along the flattened ray: it runs along
-    // the water plane and would smear the horizon across the water. SSR is per pixel, so a pixel whose ray points
-    // below the horizon gets no SSR: it reads the environment (probes, the game's cube) at the horizon.
     float3 Rw = ToWorldDir(reflect(-V, N));
-    bool belowHorizon = Rw.y < 0.0;
     Rw.y = max(Rw.y, 0.0);
     float3 R = ToViewDir(Rw * rsqrt(max(dot(Rw, Rw), 1e-12)));
-    float sunVisible = 1.0;   // the glint is taken out where SSR found something in the way
-    float3 reflection;
     float reflectDist;
-    reflection = WaterReflection(P, R, V, Ng, roughness, uv, !belowHorizon, sunVisible, reflectDist);
+    float3 reflection = WaterReflection(R, roughness, reflectDist);
     // the fog between the water and what it reflects: the game's fog pass (stage A) fogs the water surface by
     // its own distance only, so a reflected cliff would stay clear while the cliff itself is fogged
     reflection = ApplyAtmosphere(reflection, ToWorldPos(P), normalize(ToWorldDir(R)), reflectDist);
-#if REFL_VIEW
-    {
-        // WATER_VIEW 3..8 and 19: 1 the reflection (with REFL_SPLIT: one of its parts), 2 the env cube × its coverage, 5 the sky
-        // fallback
-        float4 pr = 0;
-        float prDist = 1e4;
-#if REFL_VIEW == 2 && defined(REFLECTION_PROBES)
-        float prSeen;
-        pr = ProbeReflection(P, R, roughness, prDist, prSeen);
-#endif
-        float3 dc = REFL_VIEW == 1 ? reflection : REFL_VIEW == 2 ? pr.rgb * pr.a : SkyFallback(R, roughness);
-        return float4(Encode(dc), 0);
-    }
+#if WATER_VIEW == 3
+    return float4(Encode(reflection), 0);   // debug view: what the surface reflects, before Fresnel
 #endif
     float F = saturate(EnvironmentFresnel(WATER_F0, roughness, NdotV) * REFLECTION) * LIQUID_ENV;
 
@@ -413,9 +363,9 @@ float4 main(PSInput i) : SV_Target0
     // and cloud shadow, every point and spot light) × the game's Fresnel table at (N·V, 0.25). Read at the pixel's uv
     // (the translucent targets may be half size: TranslucentQuality). Added × alpha before the shore fade, as ps10 ---
     float4 foam = LuminaFoam(i, uv, P, waveX, waveAmp, sunVisibility.x);
-#if WATER_VIEW == 9 || WATER_VIEW == 21
+#if WATER_VIEW == 4 || WATER_VIEW == 15
     if (uv.x < 0.5 * Water[18].x)
-        return float4(Encode(foam.rgb), 0);   // debug views: the foam's coverage (9) / its sources (21), left half
+        return float4(Encode(foam.rgb), 0);   // debug views: the foam's coverage (4) / its sources (15), left half
 #endif
     float3 lightSpecular = 0;
 #ifdef HAS_g_SamplerLightSpecular
@@ -449,9 +399,7 @@ float4 main(PSInput i) : SV_Target0
     // pixel's footprint grows from a quarter to half its wavelength: slopes the pixel cannot resolve belong to the BRDF
     // (Bruneton, Neyret & Holzschuch 2010), here the plain cone. Off with the waves (gTime.w).
     // Masks: the game's Fresnel table at N·V (above); the game's sun-shadow mask squared (RTM+0xC0, stage 5: vertex
-    // visibility and cascades; its directional lighting squares the visibility) × its cloud shadow (sunVisibility.y);
-    // out where SSR found geometry in the mirror direction (sunVisible, Reflections/reflection.hlsli), kept where it
-    // found sky.
+    // visibility and cascades; its directional lighting squares the visibility) × its cloud shadow (sunVisibility.y).
     // Light: the game's directional light as its own directional lighting used it this frame (its specular colour × its
     // distance fade, LUMINA_LIGHT_SPECULAR / _FADE: the weather's and the hour's sun or moon, 0 when the game draws none;
     // WaterFeature.ReadDirectionalLight), its direction LUMINA_SUN_DIR.
@@ -499,16 +447,16 @@ float4 main(PSInput i) : SV_Target0
 #ifdef LUMINA_LIGHT_SPECULAR
         glintLight = LUMINA_LIGHT_SPECULAR.rgb * lightFade.y;
 #endif
-        glint = glintLight * (share / (size * size) * fresnel * mask * mask * sunVisible * SUN_GLINT);
+        glint = glintLight * (share / (size * size) * fresnel * mask * mask * SUN_GLINT);
     }
 #endif
-#if WATER_VIEW == 16
+#if WATER_VIEW == 11
     return float4(Encode(specular + glint), 0);
-#elif WATER_VIEW == 17
+#elif WATER_VIEW == 12
     return float4(Encode(roughness.xxx), 0);
-#elif WATER_VIEW == 18
+#elif WATER_VIEW == 13
     return float4(Encode(lightSpecular), 0);
-#elif WATER_VIEW == 20
+#elif WATER_VIEW == 14
     {
         float l = Luma(glint);
         float3 band = l > 1000.0 ? 1.0 : l > 100.0 ? float3(1, 0, 0) : l > 10.0 ? float3(1, 1, 0) : l > 1.0 ? float3(0, 1, 0)

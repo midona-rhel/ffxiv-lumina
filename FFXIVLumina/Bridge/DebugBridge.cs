@@ -214,8 +214,6 @@ internal sealed class DebugBridge : IDisposable
                         "/dump   (runs /lumina dump, waits for the files)",
                         "/screenshot?ui=0   (PNG of the game, saved to the output folder; ui=1 keeps plugin windows)",
                         "/bgobjects?radius=60&near=25   (BG objects around the camera: model, radius, scale, skeleton, moved flags, what the env cube's static filter does with each)",
-                        "/cubefilter?on=0|1   (debug: the env cube's static filter on or off; its faces redraw)",
-                        "/cubefaces?what=radiance   (the env cube's six faces as one PNG, +X -X +Y / -Y +Z -Z: radiance, albedo, normal, distance or visibility)",
                         "/alc   (leak check: 3 full GCs, then the loaded copies of this plugin's assembly; 1 when old ones unloaded; blocks the game for the GCs)",
                     },
                 });
@@ -391,63 +389,9 @@ internal sealed class DebugBridge : IDisposable
                         : Json(Diagnostics.BgObjects.Around(camera.Value, radius, near));
                 });
             }
-            case "/cubefilter":
-            {
-                var on = Get(query, "on");
-                return await OnMain(() =>
-                {
-                    if (host.Features.Find("water") is not Features.Water.WaterFeature w)
-                        return Json(new { error = "no water feature" });
-                    if (on != null)
-                        w.EnvProbe.FilterOn = on == "1";
-                    return Json(new { filter = w.EnvProbe.FilterOn });
-                });
-            }
-            case "/cubefaces":
-                return await CubeFaces(Get(query, "what") ?? "radiance");
             default:
                 return Json(new { error = $"unknown route {path}; see /help" });
         }
-    }
-
-    private static readonly string[] CubeChannels = ["radiance", "albedo", "normal", "distance", "visibility"];
-
-    private async Task<string> CubeFaces(string what)
-    {
-        var channel = Array.IndexOf(CubeChannels, what);
-        if (channel < 0)
-            return Json(new { error = "what: " + string.Join(", ", CubeChannels) });
-        var asked = await OnMain(() =>
-            host.Features.Find("water") is Features.Water.WaterFeature w && w.EnvProbe.RequestReadback(channel));
-        if (!asked)
-            return Json(new { error = "the env cube is off or a readback is pending" });
-        byte[]? pixels = null;
-        uint n = 0;
-        var failed = false;
-        await WaitFor(() => OnMain(() =>
-        {
-            var w = (Features.Water.WaterFeature)host.Features.Find("water")!;
-            pixels = w.EnvProbe.TakeReadback(out n, out failed);
-            return pixels != null || failed;
-        }).Result, 10);
-        if (pixels == null)
-            return Json(new { error = failed ? "readback failed" : "no readback within 10 s" });
-        // a 3 × 2 sheet: faces 0 1 2 on top, 3 4 5 below
-        var w3 = (int)n * 3;
-        var sheet = new byte[w3 * (int)n * 2 * 4];
-        for (var f = 0; f < 6; f++)
-            for (var y = 0; y < n; y++)
-                Array.Copy(pixels, (f * n * n + y * n) * 4, sheet,
-                           (((f / 3) * (int)n + y) * w3 + (f % 3) * (int)n) * 4, n * 4);
-        using var texture = textures.CreateFromRaw(RawImageSpecification.Rgba32(w3, (int)n * 2), sheet, "Lumina cube faces");
-        var dir = Path.Combine(host.OutputDirectory, "screens");
-        Directory.CreateDirectory(dir);
-        var file = Path.Combine(dir, $"cube-{what}-{DateTime.Now:yyyyMMdd-HHmmss-fff}.png");
-        var png = readback.GetSupportedImageEncoderInfos().First(c => c.MimeTypes.Contains("image/png"));
-        await using (var stream = File.Create(file))
-            await readback.SaveToStreamAsync(texture, png.ContainerGuid, stream, leaveWrapOpen: true,
-                                             leaveStreamOpen: true, cancellationToken: stop.Token);
-        return Json(new { path = file, faceSize = n });
     }
 
     private async Task<bool> WaitFor(Func<bool> done, int seconds)

@@ -164,11 +164,11 @@ float4 LuminaFoam(PSInput i, float2 uv, float3 P, float2 waveX, float waveAmp, f
     float shadow = sunVisibility * horizon;
     float day = saturate((AmbientExtra[0].w + AmbientExtra[1].w) / FOAM_DAY);
     float3 light = AmbientExtra[1].rgb * (saturate(mu) * shadow * day) + Ambient[3].rgb * saturate(i.viewPos.w);
-#if WATER_VIEW == 9 || WATER_VIEW == 21
+#if WATER_VIEW == 4 || WATER_VIEW == 15
     // debug views, left half of the view (water_surface.hlsl returns them as they are): 9 the coverage, 21 each
     // source's amount (before the sliders): green whitecaps, blue the wavelet strips
     if (uv.x < 0.5 * Water[18].x)
-        return float4(WATER_VIEW == 9 ? cover.xxx : float3(0.0, whitecaps, wavelets), 1.0);
+        return float4(WATER_VIEW == 4 ? cover.xxx : float3(0.0, whitecaps, wavelets), 1.0);
 #endif
     return float4(FOAM_ALBEDO * light, cover);
 }

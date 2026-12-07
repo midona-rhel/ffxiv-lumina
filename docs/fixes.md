@@ -52,7 +52,6 @@ Turn each line into an issue once the repo is on GitHub.
 - `Water/water_surface.hlsl:305`: the refraction tilt blows up when Nw.y ≤ 0.
 - `Wetness/wetness.hlsl:358`: the runner phase isn't periodic in the 3600 s clock wrap, so drops jump once an hour.
 - `Rain/rain.hlsl:867`: `SkyRadiance(0,0,0)` is NaN when the ground mean is empty.
-- `Water/Reflections/ssr.hlsli:145`: `invD` loses its sign for tiny negative components.
 
 ## Main-thread stalls
 - `TopDownCapture.cs:428,507`: a synchronous 16 MB cache read and texture upload on each territory change.
