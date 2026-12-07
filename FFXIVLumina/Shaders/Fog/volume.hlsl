@@ -1,19 +1,8 @@
-// FFXIV Lumina, Fog feature: volumetric light, the froxel passes (Features/Fog/FogVolume.cs, one callback at
-// 0xCA1FFFF0: after the water and its Z, before the game's fog draw, where fog.hlsl composites the result).
-//
-// Technique (read): Wronski, "Volumetric Fog", SIGGRAPH 2014 (froxels aligned to the camera, lit per cell, then one
-// march per column; jitter and reprojection); Hillaire 2015, SIGGRAPH Advances in Real-Time Rendering course
-// (temporal blend of a jittered V-buffer; the energy-conserving step
-// S_int = (S - S e^(-sigma_t d)) / sigma_t).
-//
-// CSLight (one thread per froxel): density sigma(y) = VOL_STRENGTH × (the haze of atmosphere.hlsli + the weather's
-// height fog, the game's own two layers), the directional light (LUMINA_SUN: the sun by day, the moon by night) with a
-// Henyey-Greenstein phase (g = VOL_ANISO) × its visibility in the game's cascade atlas, and local lights grouped
-// by blocks and depth slices (Core/SceneLights.cs; unshadowed, with distance falloff and a peak-normalised phase) × VOL_LOCAL; jittered in
-// depth and blended over time with last frame's value at the froxel's centre (reprojected). Out: rgb in-scatter
-// per km, a sun visibility.
-// CSIntegrate (one thread per column): front to back, rgb = light scattered toward the camera up to each slice's far
-// side, a = the mean sun visibility along the ray so far (fog.hlsl shadows the fog's sun lobes with it).
+// First light each cell of the fog grid, then add up the scattered light along each camera ray.
+// CSLight uses the game's shadows for sunlight and tests nearby lamps against groups of cells.
+// It blends in the previous frame at the same world position to smooth the sampling pattern.
+// CSIntegrate walks each column from near to far, accounting for the light absorbed on the way to the camera.
+// The fog shader reads the result at the depth of the surface it is drawing over.
 
 #include "volume.hlsli"
 #define ATMO_FOG(i) float4(0.0, 0.0, 0.0, 0.0)
@@ -26,10 +15,10 @@ Texture2D<float> tAtlas : register(t1);        // CSLight: the cascade atlas (RT
 Texture3D<float4> tLight : register(t2);       // CSIntegrate: this frame's light volume
 struct VolumeLight
 {
-    float4 PositionRange;
-    float4 ColourExponent;
-    float4 Spot;
-    float4 Falloff;
+    float4 PositionRange;  // Camera-relative position and range in metres.
+    float4 ColourExponent; // Light colour scaled by intensity, followed by the distance falloff exponent.
+    float4 Spot;           // Beam direction and cosine of the outer half angle. Point lights use -2 for the cosine.
+    float4 Falloff;        // Inverse falloff factor and cosine of the inner half angle.
 };
 StructuredBuffer<VolumeLight> LocalLights : register(t3);
 SamplerState sLinear : register(s0);
@@ -64,8 +53,7 @@ float PhasePeak(float cosTheta, float g)
     return x * x * x;
 }
 
-// One local light at rel: the same bounded range and distance falloff used for local lights in rain and opaque
-// shading, with the volume's peak-normalised phase and the game's spot cone.
+// Use the game's distance falloff and spot cone so the glow tapers with the fixture's light.
 float3 LocalLight(uint i, float3 rel, float3 toCam, float g)
 {
     VolumeLight light = LocalLights[i];
@@ -90,6 +78,7 @@ float3 LocalLight(uint i, float3 rel, float3 toCam, float g)
 #define VOL_BLOCK_DEPTH 4
 static const uint MaskWords = 32;
 groupshared float3 SliceLower[VOL_BLOCK_DEPTH], SliceUpper[VOL_BLOCK_DEPTH];
+// Each slice has one bit per light. All cells in the slice share the list.
 groupshared uint SliceMasks[VOL_BLOCK_DEPTH * MaskWords];
 
 void SliceBounds(uint3 block, uint slice, out float3 lower, out float3 upper)
@@ -123,7 +112,7 @@ void GroupLights(uint3 block, uint lane, uint lightCount)
         SliceBounds(block, lane, SliceLower[lane], SliceUpper[lane]);
     GroupMemoryBarrierWithGroupSync();
 
-    // At fixed screen bounds the two end slices enclose all intermediate depths.
+    // Test the whole block first. Its nearest and farthest slices give the bounds for that test.
     float3 lo = min(SliceLower[0], SliceLower[VOL_BLOCK_DEPTH - 1]);
     float3 hi = max(SliceUpper[0], SliceUpper[VOL_BLOCK_DEPTH - 1]);
     for (uint i = lane; i < min(lightCount, MaskWords * 32); i += 8 * 8 * VOL_BLOCK_DEPTH)
@@ -142,9 +131,7 @@ void GroupLights(uint3 block, uint lane, uint lightCount)
 #define VOL_BLOCK_DEPTH 4
 #endif
 
-// the depth offset in the slice: frac(noise(xy) + frame 0.618034), the same for every slice of a column; the noise is
-// interleaved gradient noise (Jimenez 2014), the per-frame step the golden ratio, so successive frames cover the slice
-// evenly.
+// Shift the sample depth each frame to cover the slice over time. All slices in a column use the same offset.
 float Jitter(uint3 id)
 {
     float n = frac(52.9829189 * frac(dot(float2(id.xy) + 0.5, float2(0.06711056, 0.00583715))));
@@ -156,6 +143,7 @@ void CSLight(uint3 id : SV_DispatchThreadID, uint3 block : SV_GroupID, uint3 cel
 {
 #if VOL_DEBUG != 1
     uint n = (uint)VolCounts.x;
+    // Every thread must finish building the shared list, including threads past the edge of the grid.
     if (n != 0 && VOL_LOCAL > 0.0)
         GroupLights(block, lane, n);
 #endif
@@ -183,7 +171,7 @@ void CSLight(uint3 id : SV_DispatchThreadID, uint3 block : SV_GroupID, uint3 cel
         }
     }
 
-    // Sample the centre when history is unavailable so a single frame has no jitter pattern.
+    // Sample the centre when history is missing to avoid showing the sampling pattern on screen.
     float sliceOffset = currentShare < 1.0 ? Jitter(id) : 0.5;
     float t = max(id.z + sliceOffset, 0.25) / VolGrid.z;
     float viewDepth = VolDepth(t);
@@ -212,7 +200,7 @@ void CSLight(uint3 id : SV_DispatchThreadID, uint3 block : SV_GroupID, uint3 cel
                 mask &= mask - 1;
             }
         }
-        // Very large input inventories retain their remaining lights.
+        // Check any lights beyond the shared list's capacity directly.
         for (uint i = MaskWords * 32; i < n; i++)
             local += LocalLight(i, rel, toCam, g);
         light += local * VOL_LOCAL;

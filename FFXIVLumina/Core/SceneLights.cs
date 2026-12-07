@@ -17,10 +17,10 @@ internal static unsafe class SceneLights
     private const int Entries = 0xA000, Words = Entries / 32, Chunks = 8, EntrySize = 0x10, TypeLight = 5;
     private const float Margin = 10f;
 
-    /// <summary>Lights whose range comes within this many metres of the camera are listed.</summary>
+    /// <summary>Maximum distance in metres from the camera to the edge of a light's range.</summary>
     public const float Reach = 48f;
 
-    /// <summary>At most this many lights are listed (the nearest).</summary>
+    /// <summary>Maximum number of lights returned by <see cref="Get"/>.</summary>
     public const int Max = 64;
 
     public enum Kind : byte { Point = 2, Spot = 3 }
@@ -51,15 +51,14 @@ internal static unsafe class SceneLights
     private static int count, allCount, chunk, seen, known;
     private static long frame = -1;
 
-    /// <summary>Light slots in the table (the last full pass over it), the near ones, and those listed this frame.</summary>
+    /// <summary>Number of light slots found in the last full scan.</summary>
     public static int Known => known;
     public static int Near => near.Count;
     public static int Count => count;
     public static int Hidden { get; private set; }
 
-    /// <summary>This frame's lights, nearest first (by <see cref="Light.Distance"/>), all within <see cref="Reach"/>.
-    /// The first call in a game frame scans with <paramref name="camera"/>; later calls in the same frame return that
-    /// list. The span is valid until the next frame's first call.</summary>
+    /// <summary>Returns up to <see cref="Max"/> active lights within <see cref="Reach"/>, nearest first.
+    /// The first caller supplies the camera position for the frame. Use the returned span in that frame.</summary>
     public static ReadOnlySpan<Light> Get(Vector3 camera)
     {
         var id = FrameId();
@@ -71,7 +70,8 @@ internal static unsafe class SceneLights
         return new ReadOnlySpan<Light>(list, 0, count);
     }
 
-    /// <summary>All active point and spot lights within Reach, in scan order, from the same frame's inventory.</summary>
+    /// <summary>Returns every active light within <see cref="Reach"/> for this frame.
+    /// Call <see cref="StopFullCapture"/> when the feature stops using the full list.</summary>
     public static ReadOnlySpan<Light> GetAll(Vector3 camera, Consumer consumer)
     {
         consumers |= consumer;
@@ -84,6 +84,7 @@ internal static unsafe class SceneLights
         return all.AsSpan(0, allCount);
     }
 
+    /// <summary>Releases the full list once every feature that requested it has stopped using it.</summary>
     public static void StopFullCapture(Consumer consumer)
     {
         consumers &= ~consumer;
@@ -149,7 +150,8 @@ internal static unsafe class SceneLights
             if (light == null)
                 continue;
             var shape = (int)light->LightShape;
-            if (shape != 2 && shape != 3)   // point, spot (directional: the sun, read separately; flat lights left out)
+            // Fog, rain, and clustered lighting use this list for point lights and spotlights.
+            if (shape != 2 && shape != 3)
                 continue;
             var range = light->Range;
             var colour = light->Color * light->Intensity;
@@ -169,8 +171,7 @@ internal static unsafe class SceneLights
             float cosInner = 1, cosOuter = -2;
             if (shape == 3)
             {
-                // as the game's lighting pass does it: spot axis = rotate((0, 0, 1), q); inner cos(min(angle, 170)/2), outer
-                // cos(min(angle + falloff, 175)/2)
+                // Match the game's spotlight angle limits and rotate the beam direction into world space.
                 axis = Vector3.Transform(Vector3.UnitZ, light->Transform->Rotation);
                 cosInner = MathF.Cos(MathF.Min(light->SpotLightAngleDegrees, 170f) * 0.5f * MathF.PI / 180f);
                 cosOuter = MathF.Cos(MathF.Min(light->SpotLightAngleDegrees + light->AngularFalloffDegrees, 175f) * 0.5f * MathF.PI / 180f);
@@ -184,7 +185,7 @@ internal static unsafe class SceneLights
             };
             if (all != null)
                 all[allCount++] = l;
-            // insertion into the sorted list, keeping the nearest Max
+            // Keep the shorter list sorted so callers can take the nearest lights first.
             if (count == Max && !(l.Distance < list[Max - 1].Distance))
                 continue;
             var i = count < Max ? count++ : Max - 1;

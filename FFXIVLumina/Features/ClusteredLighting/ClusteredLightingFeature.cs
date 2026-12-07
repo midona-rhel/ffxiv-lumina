@@ -275,6 +275,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             return;
         }
 
+        // Use the full list so each cluster can find the lights that reach it, even when they are farther from the camera.
         var source = SceneLights.GetAll(inverse.Translation, SceneLights.Consumer.ClusteredLighting);
         lights = (uint)source.Length;
         width = w;
