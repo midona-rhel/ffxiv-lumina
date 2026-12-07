@@ -8,20 +8,14 @@ using SceneLight = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Light;
 namespace FFXIVLumina.Core;
 
 /// <summary>
-/// The game's local lights (point and spot) near the camera, in world space, for every feature that lights something
-/// with them (Rain's drops, the Fog feature's volumetric light). Scanned at most once per game frame, on the first
-/// <see cref="Get"/> of that frame, so features share one scan and nothing is scanned while no feature asks. Main thread
-/// only.
-/// Source: the CullingManager's object table (entries at +0x10, 0x10 bytes each, +0x02 type, +0x08 owner; the slot bitset at +0x18, 0xA000 entries; type 5 = a Scene::Light whose RenderLight is the Render::Light the
-/// lighting pass draws). This includes lights off screen. The bitset is rescanned an eighth per frame (every slot every
-/// 8 frames); each light found there is kept as near when its range comes within <see cref="Reach"/> plus
-/// <see cref="Margin"/> of the camera; only the near lights are read every frame (each checked against the bitset, its
-/// type, and its scene visibility). Keeping hidden lights in the near set picks up visibility changes on the next frame.
+/// Shares a list of the game's nearby point lights and spotlights, including lights outside the camera view.
+/// The first request each frame refreshes the list on the main thread.
 /// </summary>
 internal static unsafe class SceneLights
 {
+    // Each culling table entry stores its type at +0x02. Type 5 identifies a scene light.
     private const int Entries = 0xA000, Words = Entries / 32, Chunks = 8, EntrySize = 0x10, TypeLight = 5;
-    private const float Margin = 10f;   // metres the camera may move in the 8 frames before a light is looked at again
+    private const float Margin = 10f;
 
     /// <summary>Lights whose range comes within this many metres of the camera are listed.</summary>
     public const float Reach = 48f;
@@ -114,6 +108,8 @@ internal static unsafe class SceneLights
         if (objects == null || mask == null)
             return;
 
+        // Check one eighth of the table each frame. Track lights slightly beyond Reach so the camera can move
+        // toward them between scans.
         var w0 = chunk * Words / Chunks;
         var w1 = (chunk + 1) * Words / Chunks;
         if (chunk == 0)
@@ -163,7 +159,7 @@ internal static unsafe class SceneLights
             var distance = Vector3.Distance(pos, camera) - range;
             if (!(distance < Reach))
                 continue;
-            // Scene visibility tracks the game's enable state. Hidden fixtures retain their render light parameters.
+            // Hidden lights can still have intensity. Keep tracking them so we pick up the game's next visibility change.
             if (!owner->IsVisible)
             {
                 Hidden++;
@@ -203,7 +199,7 @@ internal static unsafe class SceneLights
             near.Remove(slot);
     }
 
-    // the Render::Light of a light slot's owner; null when it has none (or no transform)
+    // The owner pointer at +0x08 leads to the light data used by the game's lighting pass.
     private static SceneLight* Owner(byte* objects, int slot) =>
         *(SceneLight**)(objects + slot * EntrySize + 8);
 
