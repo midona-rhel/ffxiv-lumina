@@ -104,7 +104,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
 
     // sky
     public int SkyPending;
-    public const int SkySamples = 24;
+    public const int SkySamples = 48;
     private bool initialSkyBatch;
     public bool RenderMainRoof { set => capture.RenderMainRoof = value; }
     public Vector3 SkyCentre;
