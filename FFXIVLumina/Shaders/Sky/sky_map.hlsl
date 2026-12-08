@@ -16,6 +16,12 @@
 // A different sky model would replace only CSSky; the map layout and SkyRadiance stay.
 // Clouds are not in the map (the game draws them after the sky, into its own target RTM+0xE0).
 
+// ## Debug
+// SKY_DEBUG: drawn at the map's own pass (stage 9 order 0x40301..0x40305, Features/Sky/SkyMapFeature.cs): 1 and 2 copy
+// the map into the scene colour's top-left corner right after it is built; 2 also fills it with its directions here, so
+// the water's and Sky reflections' lookups of it can be checked
+#define SKY_DEBUG 0 // [0, 2] 0 Off; 1 Sky map: Shows the captured sky map in the top-left corner.; 2 Direction check: Fills the sky map with its directions as colours (red along x, green up, blue along z).
+
 cbuffer SkyMap : register(b0)
 {
     float4 SkyParam[6];   // cSkyParam of the game's sky draw this frame
@@ -55,7 +61,7 @@ void CSSky(uint3 id : SV_DispatchThreadID)
     float az = t.x * 2.0 * PI;
     float el = (1.0 - t.y) * 0.5 * PI;
     float3 d = float3(cos(el) * cos(az), sin(el), cos(el) * sin(az));
-    uMap[id.xy] = float4(SkyFormula(d), 1.0);
+    uMap[id.xy] = float4(SKY_DEBUG == 2 ? d * 0.5 + 0.5 : SkyFormula(d), 1.0);
 }
 
 [numthreads(8, 8, 1)]

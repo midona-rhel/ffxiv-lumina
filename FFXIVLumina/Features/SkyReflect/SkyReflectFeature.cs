@@ -37,6 +37,8 @@ internal sealed unsafe class SkyReflectFeature : Feature
 {
     private const string ShaderFile = "SkyReflect/sky_reflect.hlsl";
     private const uint Key = 0xC9040318;           // after the env cube (0x40310) and the sky map (0x40301), stage 9
+    // CS LuminaParams around it: SKYREFLECT_DEBUG is written by CSLive itself, into the cubes the reflections read
+    private const uint ParamsBindKey = Key - 1, ParamsUnbindKey = Key + 1;
     private const int EnvScene = 0x8, SceneArray = 0x8D0, ScenePending = 0x8EC;
     private const int TextureSrv = 0x70;
     private const uint Size = 256, Mips = 8;
@@ -147,7 +149,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
         this.manager = manager;
         this.log = log;
         probe = EnvProbeService.Register(manager);
-        manager.Profiler.Add("skyreflect", "C/9 Lumina sky reflections", Key - 1, Key + 1);
+        manager.Profiler.Add("skyreflect", "C/9 Lumina sky reflections", ParamsBindKey - 1, ParamsUnbindKey + 1);
     }
 
     public override string Id => "skyreflect";
@@ -158,6 +160,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
         "reflections stay the game's (an interior's bake has no sky, so it stays as it was).";
 
     public override string Status => !Enabled ? "off (the game's baked reflections)" : $"{state}{liveState}";
+    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     public override object DebugState => new
     {
@@ -489,7 +492,10 @@ internal sealed unsafe class SkyReflectFeature : Feature
         }
         if (sky != 0)
             retired.Add((sky, 2, Environment.TickCount64));   // the SkyMapFeature reference, released after the frame
-        if (!RenderHook.PushCallback(context, Key, &OnFrame, arg))
+        manager.Params.PushBindCompute(context, ParamsBindKey);   // unbound, the shader reads 0: no debug view
+        var pushed = RenderHook.PushCallback(context, Key, &OnFrame, arg);
+        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
+        if (!pushed)
             return;
         lastRecordTick = Environment.TickCount64;
     }
