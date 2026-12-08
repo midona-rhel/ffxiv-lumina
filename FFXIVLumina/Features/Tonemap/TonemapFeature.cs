@@ -1,10 +1,7 @@
 using System.Collections.Generic;
 using System.Threading;
-using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 
 namespace FFXIVLumina.Features.Tonemap;
 
@@ -28,29 +25,18 @@ internal sealed unsafe class TonemapFeature : Feature
     private const uint ParamsBindKey = 0xCDFFFFFE;   // before all of stage D (0xCDFFFFFF)
     private const uint ParamsUnbindKey = 0xCE000000;
     private const int CheckFrames = 30;
-    private const int ReleaseDelay = 8;
 
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly List<(nint Object, int Frames)> releases = new();
-    private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
+    private struct Pipeline
+    {
+        public nint Ps;
+    }
+
+    // variant = mode: 1 the game's curve (for Bloom), 2 Lumina's (TM_LUMINA_CURVE)
+    private ShaderProgram<Pipeline> shader = null!;
     private nint kernel, original, mine;   // the swapped Kernel shader, the game's object, ours in the slot
-    private nint compiled;                 // our current shader (own reference)
     private int frame;
     private string state = "off";
     private int mode;                      // in the slot: 0 nothing (the game's shader), 1 the game's curve, 2 Lumina's
-    private int compiledMode = -1;         // the mode `compiled` was built for
-    private int failedMode = -1;           // a mode that failed to compile: not retried until the shaders change
-    private string? compiledKey;           // defines and source `compiled` was built from (the mode is a define)
-    private string? pendingKey;            // the build in flight, for pendingMode
-    private int pendingMode;
-    private string? failedKey;             // a build that failed: not retried until source, layout or defines change
-
-    public TonemapFeature(FeatureManager manager, IPluginLog log)
-    {
-        this.manager = manager;
-        this.log = log;
-    }
 
     public override string Id => "tonemap";
     public override string Title => "Tone map";
@@ -59,7 +45,6 @@ internal sealed unsafe class TonemapFeature : Feature
     // smoothly and never clip, and bright fire still goes orange -> yellow -> white. Keeps the game's auto exposure
     // and works with Lumina's bloom; the UI is not touched.
     public override string Summary => "Makes bright highlights fade softly instead of clipping to white.";
-    public override IReadOnlyList<string> TunableFiles => [SourceFile];
     public override bool DefaultOn => true;
     public override string Status => Enabled ? state
         : mode == 1 ? "off (the game's tone curve, run in Lumina's shader so Bloom can mix in linear)"
@@ -70,17 +55,22 @@ internal sealed unsafe class TonemapFeature : Feature
     /// The swap is shared with the Bloom feature, whose glow is mixed in linear inside this shader
     /// (Shaders/Bloom/composite.hlsli): with the tone map off and Bloom on, the slot holds the game's exact curve.
     /// </summary>
-    private bool BloomOn => manager.Find("bloom")?.Enabled == true;
+    private bool BloomOn => Host.Find("bloom")?.Enabled == true;
 
     private int Wanted => Enabled ? 2 : BloomOn ? 1 : 0;
 
-    /// <summary>Starts the compile only (on a worker); the swap (game state) is done by Update on the main thread, since
-    /// this can run on Dalamud's load worker. The game's curve (or the Bloom mode's shader) stays until it is ready.</summary>
+    // built on request, not on/off: Bloom needs the game-curve variant while the tone map itself is off
+    protected override void Setup() =>
+        shader = AddShaders<Pipeline>(SourceFile, (s, p) => p->Ps = s.Pixel("main"), autoBuild: false,
+                                      variantDefines: want => [("TM_LUMINA_CURVE", want == 2 ? "1" : "0")]);
+
+    /// <summary>Starts the compile only; the swap (game state) is done by Update on the main thread, since this can run
+    /// on Dalamud's load worker. The game's curve (or the Bloom mode's shader) stays until it is ready.</summary>
     protected override string? OnEnable()
     {
-        if (Request(2) is { } error)
-            return error;
-        if (compiled == 0 || compiledMode != 2)
+        if (shader.Request(2) == BuildState.Failed)
+            return shader.Error ?? "shader failed";
+        if (shader.CurrentVariant != 2)
             state = "compiling the shader (the game's tone curve until then)";
         frame = CheckFrames - 1;
         return null;
@@ -92,19 +82,18 @@ internal sealed unsafe class TonemapFeature : Feature
             Sync(0);
     }
 
+    // the source, the tunable layout or FEATURE_BLOOM may have changed: rebuilt only if the key differs
     public override void ShadersChanged()
     {
-        // the source, the tunable layout or FEATURE_BLOOM may have changed: rebuilt only if the key differs
-        failedMode = -1;
         if (Wanted != 0)
-            Request(Wanted);
+            shader.Request(Wanted);
         Sync(Wanted);
     }
 
+    protected override void OnReady() => Sync(Wanted);
+
     public override void Update()
     {
-        TakeBuild();
-        TickReleases();
         if (++frame < CheckFrames)
             return;
         frame = 0;
@@ -116,31 +105,27 @@ internal sealed unsafe class TonemapFeature : Feature
     {
         if (want == 0)
         {
-            build.Cancel();
-            pendingKey = null;
+            shader.Cancel();
             Restore();
             mode = 0;
             state = "off";
             return null;
         }
-        if (compiled == 0 || compiledMode != want)
+        if (shader.CurrentVariant != want)
         {
-            // compiling on a worker; the slot keeps what it has (the game's, or the other mode's) until TakeBuild
-            if (failedMode == want)
-                return state;
-            if ((pendingKey == null || pendingMode != want) && Request(want) is { } error)
-                return error;
-            if (failedMode == want)
-                return state;
-            if (compiled == 0)
-                return state = "compiling the shader (the game's tone curve until then)";
-            return null;
+            // compiling on a worker; the slot keeps what it has (the game's, or the other mode's) until OnReady
+            var build = shader.Request(want);
+            if (build == BuildState.Failed)
+                return state = $"shader failed: {shader.Error}";
+            if (build == BuildState.Building)
+                return shader.Current == null ? state = "compiling the shader (the game's tone curve until then)" : null;
         }
+        var compiled = shader.Current->Ps;
         if (mine != 0 && !(StillLoaded() && *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject) == mine))
             ForgetUnloaded();   // unloaded, or recreated at the same address
         if (mine == 0)
         {
-            if (!Apply())
+            if (!Apply(compiled))
                 return state;
         }
         else if (mine != compiled)
@@ -154,101 +139,27 @@ internal sealed unsafe class TonemapFeature : Feature
     {
         if (mine == 0)
             return;
-        manager.Params.PushBind(context, ParamsBindKey);
-        manager.Params.PushUnbind(context, ParamsUnbindKey);
-    }
-
-    /// <summary>Starts compiling the shader for <paramref name="want"/> with the current source, tunable layout and
-    /// defines on a worker, unless exactly that is already compiled, in flight or failed; null, or why not.</summary>
-    private string? Request(int want)
-    {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            return "device not ready";
-        var path = manager.ShaderPath(SourceFile);
-        string source;
-        try
-        {
-            source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        }
-        catch (System.Exception e)
-        {
-            return $"cannot read {path}: {e.Message}";
-        }
-        var defines = new List<(string Name, string Value)>(manager.Defines) { ("TM_LUMINA_CURVE", want == 2 ? "1" : "0") };
-        var key = ShaderSource.Key(source, defines);   // only the defines tonemap.hlsl mentions (TM_LUMINA_CURVE, FEATURE_BLOOM)
-        if (key == compiledKey)
-        {
-            build.Cancel();   // back to what is compiled: a build in flight for something else is not wanted
-            pendingKey = null;
-            return null;
-        }
-        if (key == failedKey)
-        {
-            failedMode = want;
-            return null;
-        }
-        if (key == pendingKey)
-            return null;
-        pendingKey = key;
-        pendingMode = want;
-        var d3d = (nint)device->D3D11Forwarder;
-        build.Start(d3d, () => Create(d3d, source, path, defines), D3DCompiler.Release);
-        return null;
-    }
-
-    /// <summary>Worker (PipelineBuild): compiles and creates; touches no feature state.</summary>
-    private static nint Create(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var code = D3DCompiler.Compile(source, path, "main", "ps_5_0", defines, out var messages)
-                   ?? throw new System.InvalidOperationException($"tonemap.hlsl failed: {messages}");
-        var created = D3DCompiler.CreatePixelShader(device, code, out var hr);
-        return created != 0 ? created : throw new System.InvalidOperationException($"tonemap.hlsl: CreatePixelShader hr 0x{hr:X8}");
-    }
-
-    /// <summary>Main thread: a finished build becomes <see cref="compiled"/> and goes in the slot.</summary>
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var created, out var error))
-            return;
-        var key = pendingKey;
-        var want = pendingMode;
-        pendingKey = null;
-        if (error != null)
-        {
-            failedKey = key;
-            failedMode = want;
-            state = error;
-            log.Error($"tonemap: {error}");
-            return;
-        }
-        if (compiled != 0)
-            releases.Add((compiled, ReleaseDelay));
-        compiled = created;
-        compiledMode = want;
-        compiledKey = key;
-        Sync(Wanted);
+        Host.Params.PushBind(context, ParamsBindKey);
+        Host.Params.PushUnbind(context, ParamsUnbindKey);
     }
 
     /// <summary>Finds the loaded ToneMapping.shcd and puts ours in its slot.</summary>
-    private bool Apply()
+    private bool Apply(nint compiled)
     {
-        if (compiled == 0)
-            return false;
         var found = ShcdShaders.Find([ShaderName]);
         if (found.Count == 0)
         {
             state = "ToneMapping.shcd not loaded yet";
             return false;
         }
-        var (path, shader) = found[0];
-        var size = *(uint*)(shader + KernelOffsets.PixelShaderDxbcSize);
+        var (path, kernelShader) = found[0];
+        var size = *(uint*)(kernelShader + KernelOffsets.PixelShaderDxbcSize);
         if (size != DxbcSize)
         {
             state = $"{path}: DXBC size {size}, expected {DxbcSize} (modded or a new build?): left alone";
             return false;
         }
-        var slot = (nint*)(shader + KernelOffsets.PixelShaderDirectXObject);
+        var slot = (nint*)(kernelShader + KernelOffsets.PixelShaderDirectXObject);
         var current = *slot;
         nint vtable = 0;
         if (current == 0 || !ModuleInfo.TryRead(current, 8, &vtable) || vtable != *(nint*)compiled)
@@ -256,7 +167,7 @@ internal sealed unsafe class TonemapFeature : Feature
             state = $"{path}: unexpected object at +0x60, left alone";
             return false;
         }
-        kernel = shader;
+        kernel = kernelShader;
         original = current;
         mine = 0;
         Swap(compiled);
@@ -264,21 +175,18 @@ internal sealed unsafe class TonemapFeature : Feature
         return true;
     }
 
-    private void Swap(nint shader)
+    private void Swap(nint compiled)
     {
-        D3DCompiler.AddRef(shader);   // the slot's reference
-        Interlocked.Exchange(ref *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject), shader);
-        if (mine != 0 && mine != shader)
-            releases.Add((mine, ReleaseDelay));   // the slot's reference of the previous one
-        else if (mine == shader)
-            releases.Add((shader, ReleaseDelay)); // same object again: drop the extra reference
-        mine = shader;
+        D3DCompiler.AddRef(compiled);   // the slot's reference
+        Interlocked.Exchange(ref *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject), compiled);
+        RetireObject(mine);   // the slot's reference of the previous one (or of this one, put in again)
+        mine = compiled;
     }
 
     private bool StillLoaded()
     {
-        foreach (var (_, shader) in ShcdShaders.Find([ShaderName]))
-            if (shader == kernel)
+        foreach (var (_, found) in ShcdShaders.Find([ShaderName]))
+            if (found == kernel)
                 return true;
         return false;
     }
@@ -293,43 +201,17 @@ internal sealed unsafe class TonemapFeature : Feature
 
     private void Restore()
     {
-        if (mine != 0)
+        if (mine == 0)
+            return;
+        if (StillLoaded() && *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject) == mine)
         {
-            if (StillLoaded() && *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject) == mine)
-            {
-                Interlocked.Exchange(ref *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject), original);
-                releases.Add((mine, ReleaseDelay));   // the slot's reference
-            }
-            else
-                D3DCompiler.Release(original);
-            kernel = original = mine = 0;
+            Interlocked.Exchange(ref *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject), original);
+            RetireObject(mine);   // the slot's reference
         }
+        else
+            D3DCompiler.Release(original);
+        kernel = original = mine = 0;
     }
 
-    private void TickReleases()
-    {
-        for (var i = releases.Count - 1; i >= 0; i--)
-        {
-            var (obj, frames) = releases[i];
-            if (frames > 1)
-            {
-                releases[i] = (obj, frames - 1);
-                continue;
-            }
-            D3DCompiler.Release(obj);
-            releases.RemoveAt(i);
-        }
-    }
-
-    public override void Dispose()
-    {
-        build.Dispose();
-        Restore();
-        Thread.Sleep(150);   // the render thread may still bind ours for a frame or two
-        foreach (var (obj, _) in releases)
-            D3DCompiler.Release(obj);
-        releases.Clear();
-        D3DCompiler.Release(compiled);
-        compiled = 0;
-    }
+    public override void Dispose() => Restore();
 }

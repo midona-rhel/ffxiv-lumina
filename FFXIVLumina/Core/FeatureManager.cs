@@ -50,6 +50,12 @@ internal sealed class FeatureManager : IDisposable
     /// <summary>The runtime tunables' values; a feature binds it around its draws.</summary>
     public ParamBuffer Params { get; } = new();
 
+    /// <summary>D3D objects features let go of, freed once the render thread is done with them (Feature.Retire).</summary>
+    public GpuRetirement Retirement { get; } = new();
+
+    /// <summary>Frames since load (counted in Update).</summary>
+    public long Frame { get; private set; }
+
     /// <summary>GPU time per stage and per feature range (debug bridge /perf, the window).</summary>
     public GpuProfiler Profiler { get; } = new();
 
@@ -95,6 +101,8 @@ internal sealed class FeatureManager : IDisposable
     public void Add(params Feature[] added)
     {
         features.AddRange(added);
+        foreach (var f in added)
+            f.Attach(this, log);
         LoadTunables();
         var dropped = false;
         foreach (var f in added)
@@ -359,7 +367,7 @@ internal sealed class FeatureManager : IDisposable
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
-                f.ShadersChanged();
+                f.RunShadersChanged();
             }
             catch (Exception e)
             {
@@ -438,6 +446,7 @@ internal sealed class FeatureManager : IDisposable
 
     public void Update()
     {
+        Retirement.Collect(++Frame);
         DrainFaults();
         CheckDeviceLost();
         if (config.LuminaOn && ++retryFrame >= RetryFrames)
@@ -472,7 +481,7 @@ internal sealed class FeatureManager : IDisposable
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
-                f.Update();
+                f.RunUpdate();
             }
             catch (Exception e)
             {
@@ -610,13 +619,14 @@ internal sealed class FeatureManager : IDisposable
             try
             {
                 features[i].SetEnabled(false);
-                features[i].Dispose();
+                features[i].RunDispose();
             }
             catch (Exception e)
             {
                 log.Error(e, $"{features[i].Id}: dispose failed");
             }
         }
+        Retirement.Drain();   // one wait for all features, then everything they retired is released
         // Params is released by the plugin after the render hook has waited out recorded commands
     }
 }

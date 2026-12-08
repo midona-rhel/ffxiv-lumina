@@ -6,7 +6,11 @@ using FFXIVLumina.Native;
 
 namespace FFXIVLumina.Core;
 
-/// <summary>Holds native resource blocks while queued render callbacks can still reference them.</summary>
+/// <summary>
+/// Holds D3D objects until the render callbacks recorded before they were retired have run, then releases them. A
+/// block is native memory holding COM pointers (from <paramref name="offset"/> on) and is freed with them; a single
+/// object is just released. The feature manager keeps one for every feature (Feature.Retire).
+/// </summary>
 internal sealed unsafe class GpuRetirement
 {
     private const int GraceFrames = 4;
@@ -22,6 +26,13 @@ internal sealed unsafe class GpuRetirement
             blocks.Add(new(address, count, offset, frame, Environment.TickCount64));
     }
 
+    /// <summary>One COM reference, released once the grace period is over.</summary>
+    public void AddObject(nint com, long frame)
+    {
+        if (com != 0)
+            blocks.Add(new(com, -1, 0, frame, Environment.TickCount64));
+    }
+
     public void Collect(long frame)
     {
         var now = Environment.TickCount64;
@@ -30,7 +41,7 @@ internal sealed unsafe class GpuRetirement
             var block = blocks[i];
             if (frame - block.Frame < GraceFrames || now - block.Tick < GraceMilliseconds)
                 continue;
-            ReleaseBlock(block.Address, block.Count, block.Offset);
+            Release(block);
             blocks.RemoveAt(i);
         }
     }
@@ -41,8 +52,25 @@ internal sealed unsafe class GpuRetirement
         if (lastRecordTick != 0 && remaining > 0)
             Thread.Sleep((int)remaining);
         foreach (var block in blocks)
-            ReleaseBlock(block.Address, block.Count, block.Offset);
+            Release(block);
         blocks.Clear();
+    }
+
+    /// <summary>At unload: waits once until the newest retired object is past its grace period, then releases all.</summary>
+    public void Drain()
+    {
+        long newest = 0;
+        foreach (var block in blocks)
+            newest = Math.Max(newest, block.Tick);
+        Drain(newest);
+    }
+
+    private static void Release(Block block)
+    {
+        if (block.Count < 0)
+            D3DCompiler.Release(block.Address);
+        else
+            ReleaseBlock(block.Address, block.Count, block.Offset);
     }
 
     public static void ReleaseBlock(nint address, int count, int offset = 0)
@@ -52,4 +80,7 @@ internal sealed unsafe class GpuRetirement
             D3DCompiler.Release(objects[i]);
         NativeMemory.Free((void*)address);
     }
+
+    /// <summary>Count of the COM pointers in a block struct <typeparamref name="T"/> from <paramref name="offset"/> on.</summary>
+    public static int Objects<T>(int offset = 0) where T : unmanaged => (sizeof(T) - offset) / sizeof(nint);
 }
