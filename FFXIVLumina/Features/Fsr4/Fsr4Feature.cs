@@ -15,8 +15,9 @@ namespace FFXIVLumina.Features.Fsr4;
 
 /// <summary>
 /// FSR 4 in place of the game's FSR 1, through the AMD driver (Native/Native.Fsr4.cs) on a D3D12 device next to the game's
-/// (Native/Fsr4Pass.cs). Runs while the game's upscaler is FSR and its 3D resolution is below 100%, so the game renders
-/// at the lower size.
+/// (Native/Fsr4Pass.cs). Runs while the game's upscaler is FSR; below 100% 3D resolution it upscales, at 100% it is
+/// FSR's native anti-aliasing (render size = output size; the game then ends stage D with a copy draw of RTM+0x258 to
+/// RTM+0x370 and has no upscale to switch off).
 /// - Jitter: the game jitters only for DLSS, never with FSR 1 (checked at every AA setting and scale). Just before
 ///   RenderView records the main view, the jittered projection (Camera+0x50) gets FSR's Halton offset in M31 / M32;
 ///   the previous projection the game keeps (+0xE0) then has last frame's. The game's velocity comes out without the
@@ -103,7 +104,7 @@ internal sealed unsafe class Fsr4Feature : Feature
     public override string Title => "FSR 4";
     public override string Summary =>
         "AMD FSR 4 from the graphics driver in place of the game's FSR 1. Needs a Radeon RX 9000 or later, the game's " +
-        "upscaler set to FSR and 3D resolution below 100%.";
+        "upscaler set to FSR. At 100% 3D resolution it is anti-aliasing only; below 100% it upscales.";
     public override string Status => Enabled ? $"{state}; render thread {cpuMicroseconds:0} µs" : "off";
 
     public override object DebugState => new
@@ -116,6 +117,8 @@ internal sealed unsafe class Fsr4Feature : Feature
         jitter = $"{jitter.X:0.###}, {jitter.Y:0.###}",
         appliedM31M32 = AppliedJitter(),
         fenceValue = block == null ? 0 : block->Pass->Value,
+        d3d12GpuMs = block == null ? 0 : Math.Round(block->Pass->GpuMilliseconds, 3),
+        outputResourceFlags = block == null ? null : $"0x{block->Pass->ResourceFlags:X}",
         failed = block == null || block->Pass->Failed == 0 ? null : $"0x{block->Pass->Failed:X8}",
         formats,
         cpuMicroseconds,
@@ -222,9 +225,9 @@ internal sealed unsafe class Fsr4Feature : Feature
         }
         uint displayW = device->Width, displayH = device->Height;
         uint renderW = *(uint*)(rtm + RtmRenderSize), renderH = *(uint*)(rtm + RtmRenderSize + 4);
-        if (renderW == 0 || renderH == 0 || renderW >= displayW || renderH >= displayH)
+        if (renderW == 0 || renderH == 0 || renderW > displayW || renderH > displayH)
         {
-            state = "set the game's 3D resolution scaling below 100%";
+            state = $"render size {renderW}x{renderH} does not fit the display";
             return;
         }
 
@@ -312,7 +315,7 @@ internal sealed unsafe class Fsr4Feature : Feature
                 ViewSpaceToMetersFactor = 1,
             },
         };
-        if (DisableGameUpscale((Context*)context) == 0)
+        if (DisableGameUpscale((Context*)context) == 0 && (renderW < displayW || renderH < displayH))
         {
             state = "the game's upscale pass was not found in this frame";
             return;

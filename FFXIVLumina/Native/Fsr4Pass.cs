@@ -9,22 +9,32 @@ namespace FFXIVLumina.Native;
 /// game's device: colour (RGBA16F), depth (R32F), motion vectors (RG16F) at render size in, the output at display size
 /// out. The D3D11 side writes the inputs, <see cref="Run"/> has the D3D12 queue wait for that, upscale with the driver's
 /// FSR 4 (<see cref="Fsr4"/>), and the D3D11 queue wait for the result. The command list is recorded every frame (FSR
-/// writes its constants per dispatch), round three allocators. ID3D12GraphicsCommandList 10 Reset; ID3D12CommandAllocator
-/// 8 Reset; ID3D12Fence 8 GetCompletedValue.
+/// writes its constants per dispatch), round six allocators (the CPU runs up to three frames ahead of the GPU, plus the render thread's own lag). ID3D12GraphicsCommandList 10 Reset; ID3D12CommandAllocator
+/// 8 Reset; ID3D12Fence 8 GetCompletedValue. GPU time of the D3D12 list: a timestamp pair per allocator slot
+/// (ID3D12Device 39 CreateQueryHeap; list 53 EndQuery, 54 ResolveQueryData; queue 16 GetTimestampFrequency; resource 8
+/// Map, 10 GetDesc), read back when the slot comes round again.
 /// </summary>
 internal static unsafe class Fsr4Pass
 {
     public const uint FormatColor = 10, FormatDepth = 41, FormatMotion = 34;   // DXGI: RGBA16F, R32F, RG16F
-    private const int Allocators = 3;
-    private const uint StateNonPixelShaderResource = 0x40, StateUnorderedAccess = 0x8;
+    private const int Allocators = 6;
+    private const uint StateCopyDest = 0x400;
+    private const uint QueryTimestamp = 2, QueryHeapTimestamp = 1, HeapReadback = 3;
+    private static readonly Guid IidQueryHeap = new("0d9658ae-ed45-469e-a61d-970ec583cab4");
+
 
     [StructLayout(LayoutKind.Sequential)]
     public struct Pass
     {
-        public nint Device, Queue, Allocator0, Allocator1, Allocator2, List, Fence, Fence11, Context11;
+        public nint Device, Queue, Allocator0, Allocator1, Allocator2, Allocator3, Allocator4, Allocator5, List, Fence, Fence11, Context11;
         public nint Color, Depth, Motion, Output;          // ID3D12Resource
         public nint Color11, Depth11, Motion11, Output11;  // ID3D11Texture2D of the same textures
+        public nint QueryHeap, Readback;                   // timestamps: 2 per allocator slot, resolved into Readback
         public nint Context;                               // the FFX context (not COM)
+        public ulong* Timestamps;                          // Readback, mapped
+        public ulong TimestampFrequency;
+        public double GpuMilliseconds;                     // render thread: the D3D12 list's GPU time, smoothed
+        public uint ResourceFlags;                         // D3D12_RESOURCE_FLAGS of the opened output texture (0x24)
         public uint RenderWidth, RenderHeight, DisplayWidth, DisplayHeight;
         public ulong Value;                                // render thread: last fence value signalled
         public fixed ulong AllocatorDone[Allocators];      // fence value that ends each allocator's last list
@@ -32,7 +42,7 @@ internal static unsafe class Fsr4Pass
         public int Failed;                                 // HRESULT or 0x7F000000 | ffxReturnCode that stopped it
     }
 
-    private const int Objects = 17;   // COM pointers at the start of Pass
+    private const int Objects = 22;   // COM pointers at the start of Pass
 
     /// <summary>Worker or main thread: everything for upscaling <paramref name="renderWidth"/> × <paramref name="renderHeight"/>
     /// (the most a frame renders) to the display size, the output in <paramref name="outputFormat"/> (DXGI, with
@@ -70,6 +80,32 @@ internal static unsafe class Fsr4Pass
             p->Motion = D3D12.ShareTexture(device11, d, renderWidth, renderHeight, FormatMotion, out p->Motion11);
             p->Output = D3D12.ShareTexture(device11, d, displayWidth, displayHeight, outputFormat, out p->Output11);
 
+            var heapDesc = stackalloc uint[3] { QueryHeapTimestamp, Allocators * 2, 0 };
+            iid = IidQueryHeap;
+            D3D12.Check(((delegate* unmanaged<nint, uint*, Guid*, nint*, int>)dv[39])(d, heapDesc, &iid, &p->QueryHeap), "CreateQueryHeap");
+            var heapProps = stackalloc uint[5] { HeapReadback, 0, 0, 0, 0 };
+            var bufferDesc = stackalloc ulong[7];   // D3D12_RESOURCE_DESC (56 bytes): a BUFFER of Allocators × 16 bytes
+            var b = (byte*)bufferDesc;
+            *(uint*)b = 1;                                  // Dimension BUFFER
+            *(ulong*)(b + 16) = Allocators * 16;            // Width
+            *(uint*)(b + 24) = 1;                           // Height
+            *(ushort*)(b + 28) = 1;                         // DepthOrArraySize
+            *(ushort*)(b + 30) = 1;                         // MipLevels
+            *(uint*)(b + 36) = 1;                           // SampleDesc.Count
+            *(uint*)(b + 44) = 1;                           // Layout ROW_MAJOR
+            iid = D3D12.IidResource;
+            D3D12.Check(((delegate* unmanaged<nint, uint*, uint, void*, uint, void*, Guid*, nint*, int>)dv[27])(
+                d, heapProps, 0, bufferDesc, StateCopyDest, null, &iid, &p->Readback), "CreateCommittedResource (readback)");
+            void* mapped = null;
+            D3D12.Check(((delegate* unmanaged<nint, uint, void*, void**, int>)D3D12.Vtbl(p->Readback)[8])(p->Readback, 0, null, &mapped), "Map");
+            p->Timestamps = (ulong*)mapped;
+            ulong frequency = 0;
+            ((delegate* unmanaged<nint, ulong*, int>)D3D12.Vtbl(p->Queue)[16])(p->Queue, &frequency);
+            p->TimestampFrequency = frequency;
+            var outputDesc = stackalloc ulong[7];
+            ((delegate* unmanaged<nint, void*, void*>)D3D12.Vtbl(p->Output)[10])(p->Output, outputDesc);
+            p->ResourceFlags = *(uint*)((byte*)outputDesc + 48);
+
             p->Context = Fsr4.CreateContext(d, flags, renderWidth, renderHeight, displayWidth, displayHeight, out var code);
             if (p->Context == 0)
                 throw new InvalidOperationException($"FSR 4 context: {Fsr4.ReturnCode(code)}");
@@ -95,7 +131,7 @@ internal static unsafe class Fsr4Pass
             return false;
         var slot = (int)(p->Frames % Allocators);
         var allocator = (&p->Allocator0)[slot];
-        // that allocator's list ran two frames ago and D3D11 has waited for it since; only a GPU far behind still has it
+        // that allocator's list ran five frames ago and D3D11 has waited for it since; only a GPU far behind still has it
         var completed = (delegate* unmanaged<nint, ulong>)D3D12.Vtbl(p->Fence)[8];
         var until = Environment.TickCount64 + 100;
         while (completed(p->Fence) < p->AllocatorDone[slot])
@@ -103,6 +139,16 @@ internal static unsafe class Fsr4Pass
             if (Environment.TickCount64 > until)
                 return Fail(p, unchecked((int)0x887A0005));   // DXGI_ERROR_DEVICE_REMOVED-like: the GPU stopped
             Thread.Yield();
+        }
+
+        if (p->AllocatorDone[slot] != 0 && p->TimestampFrequency != 0)
+        {
+            ulong t0 = p->Timestamps[slot * 2], t1 = p->Timestamps[slot * 2 + 1];
+            if (t1 > t0)
+            {
+                var ms = (t1 - t0) * 1000.0 / p->TimestampFrequency;
+                p->GpuMilliseconds = p->GpuMilliseconds == 0 ? ms : p->GpuMilliseconds + (ms - p->GpuMilliseconds) * 0.05;
+            }
         }
 
         var hr = ((delegate* unmanaged<nint, int>)D3D12.Vtbl(allocator)[8])(allocator);
@@ -114,16 +160,12 @@ internal static unsafe class Fsr4Pass
         if (hr < 0)
             return Fail(p, hr);
 
-        var barriers = stackalloc D3D12.TransitionBarrier[4];
-        nint* resources = &p->Color;
-        for (var i = 0; i < 4; i++)
-            barriers[i] = new D3D12.TransitionBarrier
-            {
-                Resource = resources[i], Subresource = 0xFFFFFFFF, StateBefore = D3D12.StateCommon,
-                StateAfter = i == 3 ? StateUnorderedAccess : StateNonPixelShaderResource,
-            };
-        ((delegate* unmanaged<nint, uint, D3D12.TransitionBarrier*, void>)lv[26])(l, 4, barriers);
+        var endQuery = (delegate* unmanaged<nint, nint, uint, uint, void>)lv[53];
+        endQuery(l, p->QueryHeap, QueryTimestamp, (uint)slot * 2);
 
+        // No barriers: textures shared from D3D11 open with ALLOW_SIMULTANEOUS_ACCESS (flags 0x24), so COMMON is promoted
+        // to whatever FSR reads or writes and decays back to COMMON when the list ends (the four COMMON ↔ read / UAV
+        // transitions each way measured ~0.01 ms of GPU time).
         desc->CommandList = l;
         desc->Color = Fsr4.Resource.Texture(p->Color, Fsr4.FormatRgba16F, p->RenderWidth, p->RenderHeight, false);
         desc->Depth = Fsr4.Resource.Texture(p->Depth, Fsr4.FormatR32F, p->RenderWidth, p->RenderHeight, false);
@@ -131,9 +173,9 @@ internal static unsafe class Fsr4Pass
         desc->Output = Fsr4.Resource.Texture(p->Output, ffxOutputFormat, p->DisplayWidth, p->DisplayHeight, true);
         var code = Fsr4.Dispatch(p->Context, desc);
 
-        for (var i = 0; i < 4; i++)
-            (barriers[i].StateBefore, barriers[i].StateAfter) = (barriers[i].StateAfter, D3D12.StateCommon);
-        ((delegate* unmanaged<nint, uint, D3D12.TransitionBarrier*, void>)lv[26])(l, 4, barriers);
+        endQuery(l, p->QueryHeap, QueryTimestamp, (uint)slot * 2 + 1);
+        ((delegate* unmanaged<nint, nint, uint, uint, uint, nint, ulong, void>)lv[54])(
+            l, p->QueryHeap, QueryTimestamp, (uint)slot * 2, 2, p->Readback, (ulong)slot * 16);
         hr = ((delegate* unmanaged<nint, int>)lv[9])(l);
         if (code != 0)
             return Fail(p, 0x7F000000 | code);
