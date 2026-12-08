@@ -106,6 +106,7 @@ internal static unsafe partial class D3D12
     /// one UAV table). Throws with the call that failed; nothing is left behind then.</summary>
     public static Sidecar* Create(nint device11, byte[] computeShader, uint width, uint height, uint format)
     {
+        var type = ListDirect;   // an async compute queue measured the same (2026-12-08)
         var s = (Sidecar*)NativeMemory.AllocZeroed((nuint)sizeof(Sidecar));
         s->Width = width;
         s->Height = height;
@@ -121,11 +122,11 @@ internal static unsafe partial class D3D12
             if (options[6] == 0)
                 throw new InvalidOperationException("this GPU cannot load RGBA16F through typed UAVs (TypedUAVLoadAdditionalFormats)");
 
-            var queueDesc = stackalloc uint[4] { ListDirect, 0, 0, 0 };
+            var queueDesc = stackalloc uint[4] { type, 0, 0, 0 };
             var iid = IidQueue;
             Check(((delegate* unmanaged<nint, uint*, Guid*, nint*, int>)dv[8])(d, queueDesc, &iid, &s->Queue), "CreateCommandQueue");
             iid = IidAllocator;
-            Check(((delegate* unmanaged<nint, uint, Guid*, nint*, int>)dv[9])(d, ListDirect, &iid, &s->Allocator), "CreateCommandAllocator");
+            Check(((delegate* unmanaged<nint, uint, Guid*, nint*, int>)dv[9])(d, type, &iid, &s->Allocator), "CreateCommandAllocator");
             iid = IidFence;
             Check(((delegate* unmanaged<nint, ulong, uint, Guid*, nint*, int>)dv[36])(d, 0, FenceFlagShared, &iid, &s->Fence), "CreateFence");
 
@@ -153,7 +154,7 @@ internal static unsafe partial class D3D12
 
             iid = IidList;
             Check(((delegate* unmanaged<nint, uint, uint, nint, nint, Guid*, nint*, int>)dv[12])(
-                d, 0, ListDirect, s->Allocator, s->Pipeline, &iid, &s->List), "CreateCommandList");
+                d, 0, type, s->Allocator, s->Pipeline, &iid, &s->List), "CreateCommandList");
             var l = s->List;
             var lv = Vtbl(l);
             var heap = s->Heap;
@@ -299,13 +300,24 @@ internal static unsafe partial class D3D12
     }
 
     /// <summary>
+    /// The parts of a round trip to run, so the GPU cost of each can be measured on its own. D3D12 + WaitBack is the
+    /// handover alone (D3D11 signals, the D3D12 queue waits and signals, D3D11 waits); Work adds the pass with its two
+    /// state changes of the shared texture; Copies adds the image in and out. Measured, the handover and the pass cost
+    /// about the same, and the copies a little more than either. Work and WaitBack need D3D12; without WaitBack only the
+    /// copy in is made. Flushing the D3D11 context after its signal made no difference and is not done: D3D11 submits
+    /// the signal before the wait queued after it.
+    /// </summary>
+    [Flags]
+    public enum Parts { None = 0, Copies = 1, D3D12 = 2, WaitBack = 4, Work = 16, All = Copies | D3D12 | WaitBack | Work }
+
+    /// <summary>
     /// Render thread, inside a callback: <paramref name="image"/> (top-left Width × Height) through the D3D12 pass and
     /// back. D3D11 copies into the shared texture and signals; the D3D12 queue waits for that, runs the pass and signals;
     /// D3D11 waits for that before copying back. Everything is queued on the CPU here, D3D12's part before D3D11's wait,
     /// so neither GPU queue can wait on work that is never submitted; a failed call stops before D3D11 would wait.
     /// Changes no D3D11 pipeline bindings. False after a failure (<see cref="Sidecar.Failed"/>).
     /// </summary>
-    public static bool RoundTrip(Sidecar* s, nint context, nint image)
+    public static bool RoundTrip(Sidecar* s, nint context, nint image, Parts parts = Parts.All)
     {
         if (s->Failed != 0)
             return false;
@@ -313,27 +325,33 @@ internal static unsafe partial class D3D12
         var qv = Vtbl(s->Queue);
         ulong toD3D12 = s->Value + 1, toD3D11 = s->Value + 2;
 
-        D3D11.CopyTopLeft(context, s->Texture11, image, s->Width, s->Height);
+        if ((parts & Parts.Copies) != 0)
+            D3D11.CopyTopLeft(context, s->Texture11, image, s->Width, s->Height);
         var hr = ((delegate* unmanaged<nint, nint, ulong, int>)c4[147])(s->Context11, s->Fence11, toD3D12);
         if (hr < 0)
             return Fail(s, hr);
-        ((delegate* unmanaged<nint, void>)Vtbl(context)[111])(context);   // submit the copy and the signal now
         s->Value = toD3D12;
+        if ((parts & Parts.D3D12) == 0)
+            return true;
 
         hr = ((delegate* unmanaged<nint, nint, ulong, int>)qv[15])(s->Queue, s->Fence, toD3D12);
         if (hr < 0)
             return Fail(s, hr);
         var list = s->List;
-        ((delegate* unmanaged<nint, uint, nint*, void>)qv[10])(s->Queue, 1, &list);
+        if ((parts & Parts.Work) != 0)
+            ((delegate* unmanaged<nint, uint, nint*, void>)qv[10])(s->Queue, 1, &list);
         hr = ((delegate* unmanaged<nint, nint, ulong, int>)qv[14])(s->Queue, s->Fence, toD3D11);
         if (hr < 0)
             return Fail(s, hr);
         s->Value = toD3D11;
+        if ((parts & Parts.WaitBack) == 0)
+            return true;
 
         hr = ((delegate* unmanaged<nint, nint, ulong, int>)c4[148])(s->Context11, s->Fence11, toD3D11);
         if (hr < 0)
             return Fail(s, hr);
-        D3D11.CopyTopLeft(context, image, s->Texture11, s->Width, s->Height);
+        if ((parts & Parts.Copies) != 0)
+            D3D11.CopyTopLeft(context, image, s->Texture11, s->Width, s->Height);
         return true;
     }
 

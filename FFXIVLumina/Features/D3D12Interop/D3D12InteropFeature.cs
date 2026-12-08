@@ -16,10 +16,11 @@ namespace FFXIVLumina.Features.D3D12Interop;
 /// <summary>
 /// Test of running D3D12 work inside the game's D3D11 frame (Native/D3D12.cs), the groundwork for FSR 4 and ray
 /// tracing: one callback at C/C/0x200 (the image at stage C, RTM+0x4D0, after Lumina's motion blur and rain, before
-/// bloom, tone map, AA and the upscaler) copies the image into a texture shared with a D3D12 device, inverts it there
-/// (D3D12Interop/invert.hlsl) and copies it back, synchronised by a shared fence. Its GPU range ("C/C Lumina D3D12
-/// round trip") is the cost of one crossing to D3D12 and back, including the copies, the flush and both waits; the
-/// render thread's CPU time for it is in the status.
+/// bloom, tone map, AA and the upscaler) hands the GPU to a D3D12 device and back through a shared fence: by default
+/// the handover alone, the least any D3D12 work in the frame costs. The "parts" debug setting adds the rest of a full
+/// round trip (copying the image into a shared texture and back, an empty dispatch over it there: D3D12Interop/
+/// invert.hlsl with INTEROP_NOOP, the image is left as it was). Its GPU range ("C/C Lumina D3D12 round trip") is the
+/// cost; the render thread's CPU time for it is in the status.
 /// </summary>
 internal sealed unsafe class D3D12InteropFeature : Feature
 {
@@ -39,7 +40,8 @@ internal sealed unsafe class D3D12InteropFeature : Feature
     private struct Arg
     {
         public D3D12.Sidecar* Sidecar;
-        public KernelTexture* Image;   // its D3D texture is read in the callback (a resize re-creates it in place)
+        public KernelTexture* Image;
+        public D3D12.Parts Parts;   // its D3D texture is read in the callback (a resize re-creates it in place)
     }
 
     private static long lastCpuTicks;   // render thread → main: Stopwatch ticks of the last round trip
@@ -63,8 +65,29 @@ internal sealed unsafe class D3D12InteropFeature : Feature
 
     public override string Id => "d3d12interop";
     public override string Title => "D3D12 interop test";
-    public override string Summary => "Test only: inverts the image on a D3D12 device to measure the cost of sharing frames with D3D12.";
+    public override string Summary => "Test only: sends the image through a D3D12 device and back, unchanged, to measure the cost of sharing frames with D3D12.";
     public override string Status => Enabled ? $"{state}; render thread {cpuMicroseconds:0} µs" : "off";
+
+    /// <summary>Debug: which parts of the round trip run (D3D12.Parts). The default is the handover alone: what any
+    /// D3D12 work in the frame costs at the least.</summary>
+    private D3D12.Parts parts = D3D12.Parts.D3D12 | D3D12.Parts.WaitBack;
+
+    public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
+    {
+        ["parts"] = parts.ToString().Replace(" ", ""),
+    };
+
+    public override bool IsDebugSetting(string name) => true;
+
+    public override string? SetSetting(string name, string value)
+    {
+        if (name != "parts")
+            return $"{Id} has no setting {name}";
+        if (!Enum.TryParse<D3D12.Parts>(value, true, out var p))
+            return "parts: comma list of Copies, D3D12, WaitBack, Work (or All, None)";
+        parts = p;
+        return null;
+    }
 
     public override object DebugState => new
     {
@@ -154,7 +177,7 @@ internal sealed unsafe class D3D12InteropFeature : Feature
             state = $"stopped: a fence or queue call failed (hr 0x{sidecar->Failed:X8})";
             return;
         }
-        if (!RenderHook.PushCallback(context, Key, &Run, new Arg { Sidecar = sidecar, Image = image }))
+        if (!RenderHook.PushCallback(context, Key, &Run, new Arg { Sidecar = sidecar, Image = image, Parts = parts }))
         {
             state = "could not record (command memory)";
             return;
@@ -179,7 +202,7 @@ internal sealed unsafe class D3D12InteropFeature : Feature
     private static nint Create(nint device, string path, uint width, uint height)
     {
         var source = File.ReadAllText(path);
-        var code = D3DCompiler.Compile(source, path, "main", "cs_5_1", [], out var messages)
+        var code = D3DCompiler.Compile(source, path, "main", "cs_5_1", [("INTEROP_NOOP", "1")], out var messages)
                    ?? throw new InvalidOperationException($"invert.hlsl failed: {messages}");
         return (nint)D3D12.Create(device, code, width, height, DxgiR16G16B16A16Float);
     }
@@ -230,7 +253,7 @@ internal sealed unsafe class D3D12InteropFeature : Feature
         if (ctx == 0 || image == 0 || a->Image->AllocatedWidth != s->Width || a->Image->AllocatedHeight != s->Height)
             return;
         var start = Stopwatch.GetTimestamp();
-        if (D3D12.RoundTrip(s, ctx, image))
+        if (D3D12.RoundTrip(s, ctx, image, a->Parts))
             Volatile.Write(ref lastCpuTicks, Stopwatch.GetTimestamp() - start);
     }
 
