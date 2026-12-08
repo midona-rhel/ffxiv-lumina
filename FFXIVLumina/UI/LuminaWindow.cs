@@ -210,12 +210,14 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
                 DrawTunable(f, t);
         }
 
-        // every feature's debug views and debug controls sit in one Debug section, last and closed by default
+        // all debug views and controls go in one Debug section, last and closed by default
         var debug = tunables.Where(IsDebug).ToList();
         if ((debug.Count == 0 && !f.HasDebugControls) || !ImGui.CollapsingHeader("Debug"))
             return;
         foreach (var t in debug)
             DrawTunable(f, t);
+        // indent to line up with the tunables, which start after their reset button
+        using var align = ImRaii.PushIndent(22f + ImGui.GetStyle().ItemSpacing.X, false);
         f.DrawDebug(set);
     }
 

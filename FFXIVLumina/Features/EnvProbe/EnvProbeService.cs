@@ -1003,7 +1003,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     {
         if (readableCameras.Contains((nint)camera))
             return true;
-        var size = (int)((byte*)(&camera->ProjectionMatrix2 + 1) - (byte*)camera);   // through the matrices read
+        var size = (int)((byte*)(&camera->ProjectionMatrix2 + 1) - (byte*)camera);   // up to the end of the last matrix read
         var probe = stackalloc byte[size];
         if (!ModuleInfo.TryRead((nint)camera, size, probe))
             return false;

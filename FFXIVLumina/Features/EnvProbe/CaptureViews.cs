@@ -634,7 +634,7 @@ internal sealed unsafe class CaptureViews : IDisposable
                     clear->Type = RenderCommandType.Clear;
                     clear->ClearFlags = ClearFlags.Color | ClearFlags.Depth | ClearFlags.Stencil;
                     clear->ClearDepth = 0;
-                    clear->StencilReference = byte.MaxValue;   // a null ClearRectanglePtr makes this a full native clear
+                    clear->StencilReference = 0xFF;   // a full native clear, since ClearRectanglePtr is null
                     ctx->PushBackCommand(clear);
                 }
                 s->RecordedFrame = frame;

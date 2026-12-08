@@ -22,7 +22,8 @@ internal sealed class FeatureManager : IDisposable
     private readonly Dictionary<Feature, string> loadErrors = new();
     private Dictionary<string, float> values = new();
     private readonly Dictionary<string, int> paramLayout = new();
-    // debug views chosen this session (tunable name → value): kept out of the config so none comes back after a restart
+    // Debug view choices by tunable name, for this session only.
+    // Kept out of the config so they all reset on restart.
     private readonly Dictionary<string, float> debugValues = new();
 
     public FeatureManager(Configuration config, Action save, string shaderDirectory, IPluginLog log)
@@ -189,8 +190,8 @@ internal sealed class FeatureManager : IDisposable
         return config.Tunables.TryGetValue(f.Id, out var set) && set.TryGetValue(t.Name, out var value) ? value : t.Default;
     }
 
-    /// <summary>A whole-number tunable's current value (a debug view, a choice); <paramref name="fallback"/> if the
-    /// feature's shader files do not list it.</summary>
+    /// <summary>The current value of a whole-number tunable, such as a debug view. Returns <paramref name="fallback"/>
+    /// if the feature's shader files do not define it.</summary>
     public int DebugMode(Feature owner, string name, int fallback = 0)
     {
         var option = tunables.GetValueOrDefault(owner)?.Find(t => t.Name == name);
@@ -325,9 +326,9 @@ internal sealed class FeatureManager : IDisposable
                     log.Warning($"{f.Id}: saved {name}={Format(value)} kept, but its shader files have no such tunable now");
             }
         }
-        // Float tunables and debug views become runtime parameters (debug views first) as far as the buffer goes.
-        // A name kept across a reload keeps its index, as the previous shaders run until the new ones are compiled;
-        // the slots of names that are gone are freed for new ones.
+        // Give float tunables and debug views a slot in the runtime parameter buffer, debug views first, until full.
+        // - A name that survives a reload keeps its slot, because the old shaders still run until the new ones compile.
+        // - Slots of names that are gone are freed for new ones.
         var runtime = features.SelectMany(f => tunables[f]).Where(t => !t.Whole || t.DebugOnly)
                               .OrderByDescending(t => t.DebugOnly).ToList();
         var wanted = runtime.Select(t => t.Name).ToHashSet();
@@ -384,7 +385,7 @@ internal sealed class FeatureManager : IDisposable
                 var value = Value(f, t);
                 if (paramLayout.TryGetValue(t.Name, out var index))
                     Params.Set(index, value);
-                else if (value != t.Default)   // compile-time, also a debug view that found no slot
+                else if (value != t.Default)   // compile-time, or a debug view that got no slot
                     values[t.Name] = value;
             }
         }

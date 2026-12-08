@@ -20,16 +20,18 @@ namespace FFXIVLumina.Features.Sky;
 /// kept with a reference of our own. The map is built at stage 9 order 0x40301 and bound to the water PS at
 /// t<see cref="TextureSlots.SkyMap"/> from 0x403EF to the end of stage 9. Clouds are not in the map: the game draws them
 /// after the sky, into its own target.
-/// Debug views (SKY_DEBUG) at the map's own pass: CS LuminaParams bound around the build (CSSky reads the view), then
-/// the map copied into the scene colour's top-left corner at 0x40304.
+/// Debug views (SKY_DEBUG) run in the map's own pass.
+/// - The tunables buffer LuminaParams is bound for the build's compute shader, so CSSky can read the view.
+/// - At 0x40304 the map is copied into the scene colour's top-left corner.
 /// </summary>
 internal sealed unsafe class SkyMapFeature : Feature
 {
     public const uint Width = 128, Height = 64, Mips = 6;
     private const uint BuildKey = 0xC9040301;
     private const uint ParamsBindKey = BuildKey - 1, ParamsUnbindKey = BuildKey + 1;
-    private const uint ViewKey = BuildKey + 3;   // the debug view: right after the build, before the env cube (0x40310)
-    private const uint FormatRgba16F = 0x2460;   // the scene colour's engine format, the map's own
+    private const uint ViewKey = BuildKey + 3;   // debug view copy: after the build, before the env cube (0x40310)
+    private const int RtmSceneColour = 0x68;
+    private const uint FormatRgba16F = 0x2460;   // the engine format of both the scene colour and the map
     private const uint BindKey = 0xC90403EF;
     private const uint UnbindKey = 0xC9FFFFFF;
     private const string ShaderFile = "Sky/sky_map.hlsl";
@@ -221,7 +223,7 @@ internal sealed unsafe class SkyMapFeature : Feature
         var sky1 = clear ? 0 : held1;
         var sky2 = !clear && two ? held2 : 0;
         var arg = new BuildArg { Pipeline = pipeline, Sky1 = sky1, Sky2 = sky2, Constants = constants };
-        manager.Params.PushBindCompute(context, ParamsBindKey);   // unbound, CSSky reads 0: no debug view
+        manager.Params.PushBindCompute(context, ParamsBindKey);   // if not bound, CSSky reads 0, so no debug view
         var built = RenderHook.PushCallback(context, BuildKey, &OnBuild, arg);
         manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
         if (built)
@@ -243,11 +245,11 @@ internal sealed unsafe class SkyMapFeature : Feature
         readMs = DebugMs(readStart);
     }
 
-    /// <summary>The scene colour, if the map can be copied into its corner (same format, large enough); else null.</summary>
+    /// <summary>The scene colour, or null if it has a different format or is too small for the map.</summary>
     private static Texture* SceneColour()
     {
         var rtm = (byte*)FFXIVClientStructs.FFXIV.Client.Graphics.Render.RenderTargetManager.Instance();
-        var scene = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
+        var scene = rtm == null ? null : *(Texture**)(rtm + RtmSceneColour);
         return scene != null && (uint)scene->TextureFormat == FormatRgba16F && scene->AllocatedWidth >= Width
                && scene->AllocatedHeight >= Height ? scene : null;
     }
@@ -619,7 +621,7 @@ internal sealed unsafe class SkyMapFeature : Feature
         }
     }
 
-    /// <summary>The debug view: the map's mip 0 into the scene colour's top-left corner (same texel format, so a copy).</summary>
+    /// <summary>Debug view: copies the map's top mip into the scene colour's top-left corner.</summary>
     [UnmanagedCallersOnly]
     private static void OnView(void* argument)
     {
