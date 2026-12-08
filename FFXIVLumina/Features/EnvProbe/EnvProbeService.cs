@@ -211,7 +211,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
         public Vector4 Face0, Face1, Face2, Face3, Face4, Face5;
     }
 
-    // up to CaptureViews.MaxSlots faces: their G0..G4 and depth (Kernel textures) and constants; then the relight
+    // up to KernelOffsets.Views.CaptureCount faces: their G0..G4 and depth (Kernel textures) and constants; then the relight
 #pragma warning disable CS0649   // written through pointers
     private struct FrameArg
     {
@@ -219,7 +219,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
         public Cube* Cube;
         public Readback* Readback;
         public int Count;
-        public fixed long Textures[CaptureViews.MaxSlots * GTargets];
+        public fixed long Textures[KernelOffsets.Views.CaptureCount * GTargets];
         public ResolveConstants Ca, Cb, Cc;
         public RelightConstants Relight;
         public AmbientArray Ambient;
@@ -636,7 +636,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
             view.M41 * view.M31 + view.M42 * view.M32 + view.M43 * view.M33);
         var chosen = ChooseFaces(CubeMove, capture.Active, out var n);
         capture.SetFaces(cameraPos, chosen[..n]);
-        filter?.Aim(n > 0 && FilterOn ? CaptureViews.ViewIds[0] : StaticFilter.NoView, cameraPos, near);
+        filter?.Aim(n > 0 && FilterOn ? KernelOffsets.Views.CaptureIds[0] : StaticFilter.NoView, cameraPos, near);
         drawnLast = n;
     }
 
@@ -846,7 +846,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
             if (s->RecordedFrame != capture.Frame)
                 continue;   // not drawn this frame: its G-buffer holds another face
             var k = arg.Count++;
-            for (var t = 0; t < CaptureViews.Targets; t++)
+            for (var t = 0; t < KernelOffsets.Views.GBufferTargets; t++)
                 g[k * GTargets + t] = (KernelTexture*)s->Gbuffer[t];
             g[k * GTargets + 5] = s->Depth;
             cs[k] = new ResolveConstants

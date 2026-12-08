@@ -89,12 +89,13 @@ internal static unsafe class D3D11Views
         return hr < 0 ? 0 : view;
     }
 
-    /// <summary>Trilinear, clamped on every axis (D3D11_FILTER_MIN_MAG_MIP_LINEAR, TEXTURE_ADDRESS_CLAMP).</summary>
-    public static nint CreateLinearClampSampler(nint device)
+    /// <summary>Linear filtering, clamped on every axis. Supply a comparison function for depth filtering.</summary>
+    public static nint CreateLinearClampSampler(nint device, uint comparison = 0)
     {
         var desc = new SamplerDesc
         {
-            Filter = 0x15, AddressU = 3, AddressV = 3, AddressW = 3, MaxAnisotropy = 1, ComparisonFunc = 1,
+            Filter = comparison == 0 ? 0x15u : 0x95u, AddressU = 3, AddressV = 3, AddressW = 3,
+            MaxAnisotropy = 1, ComparisonFunc = comparison == 0 ? 1u : comparison,
             MinLod = 0, MaxLod = float.MaxValue,
         };
         nint sampler = 0;

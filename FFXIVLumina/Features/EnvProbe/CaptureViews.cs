@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.Numerics;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Dalamud.Hooking;
@@ -9,42 +8,30 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.Interop;
+using System.Runtime.CompilerServices;
 using FFXIVLumina.Native;
+using CameraLayout = FFXIVLumina.Native.KernelOffsets.Camera;
+using ViewLayout = FFXIVLumina.Native.KernelOffsets.Views;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.EnvProbe;
 
 /// <summary>
-/// Rasterizes cube faces through the game's own renderer: view slots the game never uses (0x18, 0x1B, 0x1D) are given a
-/// camera each and are then culled and recorded by Render::Manager::Render like any view, drawing BG and terrain into
-/// a small G-buffer of ours (no lighting, water, sky, fog, VFX or characters run in such a view).
-/// Every game function and table used here is found by a byte signature that must match exactly once, and the layouts
-/// are checked before use; if any signature or check fails, no capture view is enabled.
-///
-/// Guards: (1) the scene-colour getter returns null for these views and RendererUtility::RenderView reads
-/// through it: hooked to return our RT0. (2) SubView[12].Camera must be set. (3) only SubView 12 carries visibility.
-/// (4) the category mask is written: 1 = static objects only (BG, terrain, fog plates, decals), so no character, mount
-/// or NPC is ever captured, and the character-only roof pass and character LOD writes never happen. (5) the roof pass
-/// still gets a camera at SubView[5] and a 1×1 sink target. (6) the render-callback dispatcher is given the main
-/// camera's position for these views, so BG LOD is chosen as in the main view. (7) vertical-fog plates queued from
-/// these views are dropped (they would be drawn again in the main view).
-/// Main thread only, except the detours (recording threads) and the render thread reading textures by Kernel pointer.
+/// Renders scenery into separate targets for environment and depth captures.
+/// The game runs scenery callbacks for every visible view. The fog and light-shaft
+/// callbacks share draw queues with the main view, so capture views skip those submissions.
 /// </summary>
 internal sealed unsafe class CaptureViews : IDisposable
 {
-    /// <summary>Unused views walked before the main view 0x1E: culled together in one batch.</summary>
-    public static readonly uint[] ViewIds = [0x18, 0x1B, 0x1D];
-    public const int MaxSlots = 3;
-    public const int Targets = 5;   // G0..G4 as the main G-buffer
-
-    private const int MainCameraSubView = 12;   // the main view's camera slot (checked in Start)
+    private const uint CaptureFlags = ViewLayout.Enabled | ViewLayout.IncludeInCulling;
     private const TextureFlags FlagRenderTarget = TextureFlags.TextureRenderTarget | TextureFlags.UserManaged;
     private const TextureFlags FlagDepth = TextureFlags.TextureDepthStencil | TextureFlags.UserManaged;
 
     private delegate nint SceneColourDelegate(nint a1, byte a2);
     private delegate nint DispatchDelegate(nint cm, nint slot, float* origin, nint a4);
     private delegate nint FogPlateDelegate(nint a1, nint a2, nint a3, nint a4);
+    private delegate void LightShaftSubmitDelegate(nint shaft, uint visibility, float opacity, byte flags, nint transform);
     private delegate void RenderViewDelegate(Manager* manager, byte enabled, uint view);
     private delegate void RenderDelegate(Manager* manager);
 
@@ -52,8 +39,8 @@ internal sealed unsafe class CaptureViews : IDisposable
     {
         public RenderCamera* Camera;
         public KernelTexture* Dummy, Depth;
-        public fixed long Gbuffer[Targets];   // KernelTexture*
-        public uint SavedViewFlags, SavedSub12Flags, SavedSub5Flags, SavedMask;
+        public fixed long Gbuffer[ViewLayout.GBufferTargets];   // KernelTexture*
+        public uint SavedViewFlags, SavedSceneryFlags, SavedRoofFlags, SavedMask;
         public long RecordedFrame;
         // what this slot captures this frame
         public int Face;
@@ -61,14 +48,17 @@ internal sealed unsafe class CaptureViews : IDisposable
         public Vector4 DepthTerms;   // P33, P43, P34, P44 of the camera's projection (row vectors)
     }
 
-    // Not readonly: the detours read them with Volatile.Read (Await). Dalamud's Reloaded backend makes a detour live
-    // for a moment inside HookFromAddress (ReloadedHook's ctor: Activate(), then Disable()), before the hook object is
-    // returned and assigned here, so a call in that window would find its field still null.
     private Hook<SceneColourDelegate>? sceneColourHook;
     private Hook<DispatchDelegate>? dispatchHook;
-    private Hook<FogPlateDelegate>? fogPlateHook;
     private Hook<RenderViewDelegate>? renderViewHook;
     private Hook<RenderDelegate>? renderHook;
+    // Both capture services share the submission hooks and publish their view ownership to the render workers.
+    private static Hook<FogPlateDelegate>? fogPlateHook;
+    private static Hook<LightShaftSubmitDelegate>? lightShaftHook;
+    private static uint ownedCaptureViews;
+    private static int submissionUsers, submissionFault;
+    private bool hasSubmissionHooks;
+    private uint ownedViews;
     private volatile bool disposed;   // set first in Dispose: the detours only pass through from then on
     private int loggedFault;          // a detour's exception is logged once
     private readonly delegate* unmanaged<Manager*, RenderCamera*> createCamera;
@@ -76,7 +66,7 @@ internal sealed unsafe class CaptureViews : IDisposable
     private readonly uint* maskTable;
 
     private readonly Slot* slots;
-    private readonly int firstView;   // slot i uses view ViewIds[firstView + i] (EnvProbe: 0; Skylighting's TopDownCapture: 2)
+    private readonly int firstView;
     private int active;       // slots installed in their views (0: nothing enabled in the game)
     private int retiredCount; // slots Stop left for Release
     private uint size;
@@ -91,46 +81,56 @@ internal sealed unsafe class CaptureViews : IDisposable
     private double captureAccum;
 
     public int Active => active;
+    public bool RenderMainRoof { get; set; }
     public uint Size => size;
     public long Frame => frame;
     public Slot* Slots => slots;
 
-    private CaptureViews(nint sceneColour, nint dispatch, nint fogPlate, nint camera, nint matrices, uint* mask,
+    private CaptureViews(nint sceneColour, nint dispatch, nint fogPlate, nint lightShaft, nint camera, nint matrices, uint* mask,
                          int firstView)
     {
         this.firstView = firstView;
         createCamera = (delegate* unmanaged<Manager*, RenderCamera*>)camera;
         setMatrices = (delegate* unmanaged<RenderCamera*, Matrix4x4*, void>)matrices;
         maskTable = mask;
-        slots = (Slot*)NativeMemory.AllocZeroed((nuint)(sizeof(Slot) * MaxSlots));
-        var interop = Plugin.Interop;
-        sceneColourHook = interop.HookFromAddress<SceneColourDelegate>(sceneColour, SceneColourDetour);
-        dispatchHook = interop.HookFromAddress<DispatchDelegate>(dispatch, DispatchDetour);
-        fogPlateHook = interop.HookFromAddress<FogPlateDelegate>(fogPlate, FogPlateDetour);
-        renderViewHook = interop.HookFromAddress<RenderViewDelegate>(
-            (nint)Manager.MemberFunctionPointers.RenderView, RenderViewDetour);
-        renderHook = interop.HookFromAddress<RenderDelegate>((nint)Manager.MemberFunctionPointers.Render, RenderDetour);
-        sceneColourHook.Enable();
-        dispatchHook.Enable();
-        fogPlateHook.Enable();
-        renderViewHook.Enable();
-        renderHook.Enable();
+        slots = (Slot*)NativeMemory.AllocZeroed((nuint)(sizeof(Slot) * ViewLayout.CaptureCount));
+        try
+        {
+            var interop = Plugin.Interop;
+            sceneColourHook = interop.HookFromAddress<SceneColourDelegate>(sceneColour, SceneColourDetour);
+            dispatchHook = interop.HookFromAddress<DispatchDelegate>(dispatch, DispatchDetour);
+            renderViewHook = interop.HookFromAddress<RenderViewDelegate>(
+                (nint)Manager.MemberFunctionPointers.RenderView, RenderViewDetour);
+            renderHook = interop.HookFromAddress<RenderDelegate>((nint)Manager.MemberFunctionPointers.Render, RenderDetour);
+            AcquireSubmissionHooks(fogPlate, lightShaft);
+            hasSubmissionHooks = true;
+            sceneColourHook.Enable();
+            dispatchHook.Enable();
+            renderViewHook.Enable();
+            renderHook.Enable();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
-    /// <summary>Finds everything and installs the (pass-through) hooks; null and an error when anything is missing.</summary>
+    /// <summary>Installs capture hooks after checking the renderer layout.</summary>
     public static CaptureViews? Create(out string error, int firstView = 0)
     {
         try
         {
-            // each must match exactly once; see the class comment
             var sceneColour = SigScan.FindUnique(KernelOffsets.Signatures.SceneColour);
             var dispatch = SigScan.FindUnique(KernelOffsets.Signatures.CallbackDispatch);
             var fog = SigScan.FindUnique(KernelOffsets.Signatures.FogPlate);
+            var lightShaft = SigScan.FindUnique(KernelOffsets.Signatures.LightShaft);
             var camera = SigScan.FindUnique(KernelOffsets.Signatures.CreateCamera);
             var matrices = SigScan.FindUnique(KernelOffsets.Signatures.SetMatrices);
             var maskSite = SigScan.FindUnique(KernelOffsets.Signatures.MaskTable);
             var missing = (sceneColour == 0 ? " scene-colour getter" : "") + (dispatch == 0 ? " callback dispatcher" : "")
-                          + (fog == 0 ? " fog-plate queue" : "") + (camera == 0 ? " CreateCamera" : "")
+                          + (fog == 0 ? " fog-plate queue" : "") + (lightShaft == 0 ? " light-shaft submission" : "")
+                          + (camera == 0 ? " CreateCamera" : "")
                           + (matrices == 0 ? " SetMatrices" : "") + (maskSite == 0 ? " mask table" : "");
             if (missing.Length > 0)
             {
@@ -140,13 +140,14 @@ internal sealed unsafe class CaptureViews : IDisposable
             var mask = (uint*)(maskSite + KernelOffsets.MaskTableInstructionEnd
                                + SigScan.ReadInt32(maskSite + KernelOffsets.MaskTableDisplacement));
             // the table as the game has it: 3 for the omni views, 2 for 0x14-0x17, 7 from 0x18
-            if (!ModuleInfo.IsWritable((nint)mask, 0x20 * 4) || mask[0] != 3 || mask[0x14] != 2 || mask[0x18] != 7)
+            if (!ModuleInfo.IsWritable((nint)mask, ViewLayout.MaskTableLength * sizeof(uint))
+                || mask[0] != 3 || mask[0x14] != 2 || mask[KernelOffsets.MainView] != ViewLayout.DefaultCaptureMask)
             {
                 error = "mask table not as expected";
                 return null;
             }
             error = "";
-            return new CaptureViews(sceneColour, dispatch, fog, camera, matrices, mask, Math.Clamp(firstView, 0, MaxSlots - 1));
+            return new CaptureViews(sceneColour, dispatch, fog, lightShaft, camera, matrices, mask, Math.Clamp(firstView, 0, ViewLayout.CaptureCount - 1));
         }
         catch (Exception e)
         {
@@ -155,36 +156,49 @@ internal sealed unsafe class CaptureViews : IDisposable
         }
     }
 
-    private static uint* ViewFlags(Manager* m, uint v) => (uint*)Unsafe.AsPointer(ref m->Views[(int)v].Flags);
+    private static View* ViewAt(Manager* m, uint v) => (View*)Unsafe.AsPointer(ref m->Views[(int)v]);
+    private static uint* ViewFlags(Manager* m, uint v) => &ViewAt(m, v)->Flags;
     private static SubView* Sub(Manager* m, uint v, int s) => (SubView*)Unsafe.AsPointer(ref m->Views[(int)v].SubViews[s]);
     private static uint* SubFlags(Manager* m, uint v, int s) => &Sub(m, v, s)->Flags;
     private static RenderCamera** SubCamera(Manager* m, uint v, int s) => &Sub(m, v, s)->Camera;
 
-    /// <summary>
-    /// Creates <paramref name="count"/> cameras and G-buffers of <paramref name="resolution"/>² and enables their views.
-    /// Null when started, else why not (nothing is left enabled then).
-    /// </summary>
+    /// <summary>Creates the capture cameras and targets, then enables their views.</summary>
     public string? Start(int count, uint resolution, float near, float far)
     {
-        if (active != 0)
-            return "already started";
-        if (count < 1 || firstView + count > MaxSlots)
-            return $"{count} slots from view index {firstView}: only {MaxSlots} capture views exist";
+        if (disposed || !hasSubmissionHooks)
+            return "capture hooks unavailable";
+        if (active != 0 || retiredCount != 0)
+            return "previous capture views are still allocated";
+        if (count < 1 || count > ViewLayout.CaptureCount - firstView)
+            return $"{count} slots from view index {firstView}: only {ViewLayout.CaptureCount} capture views exist";
+        if (resolution == 0 || resolution > int.MaxValue)
+            return "invalid capture resolution";
         var m = Manager.Instance();
         if (m == null || m->MainCamera == null)
             return "no render manager";
         var main = (byte*)m->MainCamera;
-        // layout checks on the main camera: the slot formula, the reference view fields and the projection fields
-        if ((byte*)*SubCamera(m, KernelOffsets.MainView, MainCameraSubView) != main
-            || *(int*)(main + KernelOffsets.Camera.ReferenceView) != KernelOffsets.MainView
-            || *(int*)(main + KernelOffsets.Camera.ReferenceSubView) != MainCameraSubView || m->MainCamera->AspectRatio is < 0.3f or > 6f
+        if (!ModuleInfo.IsWritable((nint)ViewAt(m, KernelOffsets.MainView), sizeof(View))
+            || !ModuleInfo.IsWritable((nint)main, CameraLayout.Jitter + sizeof(byte))
+            || *SubCamera(m, KernelOffsets.MainView, ViewLayout.Scenery) != m->MainCamera
+            || *(int*)(main + CameraLayout.ReferenceView) != KernelOffsets.MainView
+            || *(int*)(main + CameraLayout.ReferenceSubView) != ViewLayout.Scenery
+            || m->MainCamera->AspectRatio is < 0.3f or > 6f
             || m->MainCamera->FoV is < 0.2f or > 2.5f)
             return "render manager or camera layout not as expected";
+        uint requestedViews = 0;
         for (var i = 0; i < count; i++)
         {
-            var v = ViewIds[firstView + i];
-            if ((*ViewFlags(m, v) & 1) != 0 || *SubCamera(m, v, 12) != null || *SubCamera(m, v, 5) != null)
-                return $"view 0x{v:X} is in use (another plugin?)";
+            var v = ViewLayout.CaptureIds[firstView + i];
+            if (!ModuleInfo.IsWritable((nint)ViewAt(m, v), sizeof(View)))
+                return $"view 0x{v:X} layout not available";
+            uint bit = 1u << (int)v;
+            if ((Volatile.Read(ref ownedCaptureViews) & bit) != 0
+                || (*ViewFlags(m, v) & ViewLayout.Enabled) != 0
+                || *SubCamera(m, v, ViewLayout.Scenery) != null || *SubCamera(m, v, ViewLayout.Roof) != null)
+                return $"view 0x{v:X} is in use";
+            if (maskTable[v] != ViewLayout.DefaultCaptureMask)
+                return $"view 0x{v:X} has an unexpected culling mask";
+            requestedViews |= bit;
         }
         size = resolution;
         var dims = stackalloc int[2];
@@ -207,18 +221,18 @@ internal sealed unsafe class CaptureViews : IDisposable
             s->Camera->FiniteFarPlane = true;
             s->Camera->StandardZ = false;   // reverse Z, as the G-buffer clear (depth 0) expects
             s->Camera->IsOrtho = false;
-            *(c + KernelOffsets.Camera.Jitter) = 0;   // no TAA/DLSS jitter (CharaView does the same)
-            *(int*)(c + KernelOffsets.Camera.ReferenceView) = (int)ViewIds[firstView + i];   // its own reference: no main-camera history
-            *(int*)(c + KernelOffsets.Camera.ReferenceSubView) = 12;
+            *(c + CameraLayout.Jitter) = 0;           // no TAA/DLSS jitter (CharaView does the same)
+            *(int*)(c + CameraLayout.ReferenceView) = (int)ViewLayout.CaptureIds[firstView + i];   // its own reference: no main-camera history
+            *(int*)(c + CameraLayout.ReferenceSubView) = ViewLayout.Scenery;
             dims[0] = dims[1] = (int)resolution;
             one[0] = one[1] = 1;
-            for (var t = 0; t < Targets; t++)
+            for (var t = 0; t < ViewLayout.GBufferTargets; t++)
                 s->Gbuffer[t] = (long)KernelTexture.CreateTexture2D(dims, 1,
                     t == 3 ? TextureFormat.R16G16B16A16_FLOAT : TextureFormat.B8G8R8A8_UNORM, FlagRenderTarget, 3);
             s->Depth = KernelTexture.CreateTexture2D(dims, 1, TextureFormat.D24_UNORM_S8_UINT_3, FlagDepth, 3);
             s->Dummy = KernelTexture.CreateTexture2D(one, 1, TextureFormat.B8G8R8A8_UNORM, FlagRenderTarget, 3);
             var ok = s->Depth != null && s->Dummy != null;
-            for (var t = 0; t < Targets; t++)
+            for (var t = 0; t < ViewLayout.GBufferTargets; t++)
                 ok &= s->Gbuffer[t] != 0;
             if (!ok)
             {
@@ -229,31 +243,29 @@ internal sealed unsafe class CaptureViews : IDisposable
         // enable: the category mask and the subview cameras first
         for (var i = 0; i < count; i++)
         {
-            var v = ViewIds[firstView + i];
+            var v = ViewLayout.CaptureIds[firstView + i];
             var s = &slots[i];
             s->SavedMask = maskTable[v];
             s->SavedViewFlags = *ViewFlags(m, v);
-            s->SavedSub12Flags = *SubFlags(m, v, 12);
-            s->SavedSub5Flags = *SubFlags(m, v, 5);
-            maskTable[v] = 1;
-            *SubCamera(m, v, 12) = s->Camera;
-            *SubFlags(m, v, 12) |= 3;
-            *SubCamera(m, v, 5) = s->Camera;
-            *SubFlags(m, v, 5) = (*SubFlags(m, v, 5) | 1) & ~2u;
+            s->SavedSceneryFlags = *SubFlags(m, v, ViewLayout.Scenery);
+            s->SavedRoofFlags = *SubFlags(m, v, ViewLayout.Roof);
+            maskTable[v] = ViewLayout.StaticObjects;
+            *SubCamera(m, v, ViewLayout.Scenery) = s->Camera;
+            *SubFlags(m, v, ViewLayout.Scenery) |= CaptureFlags;
+            *SubCamera(m, v, ViewLayout.Roof) = s->Camera;
+            *SubFlags(m, v, ViewLayout.Roof) = (*SubFlags(m, v, ViewLayout.Roof) | ViewLayout.Enabled) & ~ViewLayout.IncludeInCulling;
             s->RecordedFrame = -1;
         }
+        ownedViews = requestedViews;
+        Volatile.Write(ref ownedCaptureViews, ownedCaptureViews | ownedViews);
         active = count;
         // views last: once View.Flags has bits 0 and 1, the next Manager::Render walks it
         for (var i = 0; i < count; i++)
-            *ViewFlags(m, ViewIds[firstView + i]) |= 3;
+            *ViewFlags(m, ViewLayout.CaptureIds[firstView + i]) |= CaptureFlags;
         return null;
     }
 
-    /// <summary>
-    /// Points slot i's camera at <paramref name="faces"/>[i] for this frame and lets the game walk only those views;
-    /// slots beyond the list are switched off (View.Flags bits 0 and 1), so an empty list captures nothing: no culling,
-    /// recording or drawing for them. Main thread, before the game's render update; call once per frame.
-    /// </summary>
+    /// <summary>Aims and enables one view per cube face in the list for this frame.</summary>
     public void SetFaces(Vector3 centre, ReadOnlySpan<int> faces)
     {
         frame++;
@@ -263,8 +275,8 @@ internal sealed unsafe class CaptureViews : IDisposable
             var on = i < faces.Length;
             if (m != null)
             {
-                var flags = ViewFlags(m, ViewIds[firstView + i]);
-                *flags = on ? *flags | 3 : *flags & ~3u;
+                var flags = ViewFlags(m, ViewLayout.CaptureIds[firstView + i]);
+                *flags = on ? *flags | CaptureFlags : *flags & ~CaptureFlags;
             }
             if (!on)
                 continue;
@@ -289,13 +301,8 @@ internal sealed unsafe class CaptureViews : IDisposable
         }
     }
 
-    /// <summary>
-    /// Points slot <paramref name="slot"/>'s camera orthographically along <paramref name="forward"/> from
-    /// <paramref name="eye"/>, covering ±<paramref name="halfSize"/> around the eye's axis (used by Skylighting's
-    /// TopDownCapture). Counts as this frame's aim like <see cref="SetFaces"/>: call one of the two once per frame.
-    /// The projection is read back from the camera (ProjectionMatrix2), so the caller maps with what the game built.
-    /// </summary>
-    public void SetOrtho(int slot, Vector3 eye, Vector3 forward, Vector3 up, float halfSize)
+    /// <summary>Aims the orthographic capture and stores the projection built by the game.</summary>
+    public void SetOrtho(int slot, Vector3 eye, Vector3 forward, Vector3 up, float halfSize, bool snapToTexels = false)
     {
         frame++;
         if (slot < 0 || slot >= active)
@@ -306,6 +313,13 @@ internal sealed unsafe class CaptureViews : IDisposable
         s->Camera->AspectRatio = 1;
         var right = Vector3.Normalize(Vector3.Cross(forward, up));
         up = Vector3.Cross(right, forward);
+        if (snapToTexels)
+        {
+            float texel = 2 * halfSize / size;
+            float x = Vector3.Dot(eye, right), y = Vector3.Dot(eye, up);
+            eye += (texel * MathF.Round(x / texel) - x) * right
+                 + (texel * MathF.Round(y / texel) - y) * up;
+        }
         var view = new Matrix4x4(
             right.X, up.X, -forward.X, 0,
             right.Y, up.Y, -forward.Y, 0,
@@ -321,11 +335,7 @@ internal sealed unsafe class CaptureViews : IDisposable
         s->DepthTerms = new Vector4(p[10], p[14], p[11], p[15]);
     }
 
-    /// <summary>
-    /// Lets the game walk the started views this frame or not (View.Flags bits 0 and 1, as <see cref="Start"/> sets
-    /// them), so a capture can be skipped on frames that need none without releasing anything (used by
-    /// Skylighting's TopDownCapture).
-    /// </summary>
+    /// <summary>Toggles capture views while keeping their cameras and targets allocated.</summary>
     public void SetViewsEnabled(bool on)
     {
         var m = Manager.Instance();
@@ -333,8 +343,8 @@ internal sealed unsafe class CaptureViews : IDisposable
             return;
         for (var i = 0; i < active; i++)
         {
-            var flags = ViewFlags(m, ViewIds[firstView + i]);
-            *flags = on ? *flags | 3 : *flags & ~3u;
+            var flags = ViewFlags(m, ViewLayout.CaptureIds[firstView + i]);
+            *flags = on ? *flags | CaptureFlags : *flags & ~CaptureFlags;
         }
     }
 
@@ -352,31 +362,32 @@ internal sealed unsafe class CaptureViews : IDisposable
         };
     }
 
-    /// <summary>
-    /// Disables the views and gives the game back what it had. The cameras and targets are only released by
-    /// <see cref="Release"/>, later: commands already recorded may still reference them.
-    /// </summary>
+    /// <summary>Restores the game's view settings. Queued draws can still reference the cameras and targets.</summary>
     public void Stop()
     {
+        if (active == 0)
+            return;
         var m = Manager.Instance();
         for (var i = 0; i < active; i++)
         {
-            var v = ViewIds[firstView + i];
+            var v = ViewLayout.CaptureIds[firstView + i];
             var s = &slots[i];
             if (m != null)
             {
                 *ViewFlags(m, v) = s->SavedViewFlags;
-                *SubFlags(m, v, 12) = s->SavedSub12Flags;
-                *SubFlags(m, v, 5) = s->SavedSub5Flags;
-                if (*SubCamera(m, v, 12) == s->Camera)
-                    *SubCamera(m, v, 12) = null;
-                if (*SubCamera(m, v, 5) == s->Camera)
-                    *SubCamera(m, v, 5) = null;
+                *SubFlags(m, v, ViewLayout.Scenery) = s->SavedSceneryFlags;
+                *SubFlags(m, v, ViewLayout.Roof) = s->SavedRoofFlags;
+                if (*SubCamera(m, v, ViewLayout.Scenery) == s->Camera)
+                    *SubCamera(m, v, ViewLayout.Scenery) = null;
+                if (*SubCamera(m, v, ViewLayout.Roof) == s->Camera)
+                    *SubCamera(m, v, ViewLayout.Roof) = null;
             }
             maskTable[v] = s->SavedMask;
         }
         retiredCount = active;
         active = 0;
+        Volatile.Write(ref ownedCaptureViews, ownedCaptureViews & ~ownedViews);
+        ownedViews = 0;
     }
 
     /// <summary>Releases what <see cref="Stop"/> left (call once the recorded commands have run: about 500 ms).</summary>
@@ -387,7 +398,7 @@ internal sealed unsafe class CaptureViews : IDisposable
         for (var i = 0; i < count; i++)
         {
             var s = &slots[i];
-            for (var t = 0; t < Targets; t++)
+            for (var t = 0; t < ViewLayout.GBufferTargets; t++)
                 if (s->Gbuffer[t] != 0)
                     ((KernelTexture*)s->Gbuffer[t])->DecRef();
             if (s->Depth != null)
@@ -404,7 +415,7 @@ internal sealed unsafe class CaptureViews : IDisposable
     private int SlotOf(uint view)
     {
         for (var i = 0; i < active; i++)
-            if (ViewIds[firstView + i] == view)
+            if (ViewLayout.CaptureIds[firstView + i] == view)
                 return i;
         return -1;
     }
@@ -417,26 +428,13 @@ internal sealed unsafe class CaptureViews : IDisposable
     }
 
     // ---- detours (recording threads) ----
-    // Each one passes through to the original exactly once whatever happens in its own code: an exception there is
-    // caught and logged (one escaping a detour unwinds through the game's native frames and ends the process).
-
-    // the hook in field h, waiting out the moment inside HookFromAddress in which the detour is live but h unassigned
-    private static Hook<T> Await<T>(ref Hook<T>? h) where T : Delegate
-    {
-        var spin = new SpinWait();
-        Hook<T>? hook;
-        while ((hook = Volatile.Read(ref h)) == null)
-            spin.SpinOnce();
-        return hook;
-    }
-
     private void Fault(string detour, Exception e)
     {
         if (Interlocked.Exchange(ref loggedFault, 1) == 0)
             Plugin.Log.Error($"capture views: {detour} failed, passing through: {e}");
     }
 
-    // Guard 1: RT0 of the capture view, so RendererUtility::RenderView sizes g_CommonParameter to it
+    // The game reads the scene target size when it sets up the view.
     private nint SceneColourDetour(nint a1, byte a2)
     {
         try
@@ -453,10 +451,10 @@ internal sealed unsafe class CaptureViews : IDisposable
         {
             Fault(nameof(SceneColourDetour), e);
         }
-        return Await(ref sceneColourHook).Original(a1, a2);
+        return sceneColourHook!.OriginalDisposeSafe(a1, a2);
     }
 
-    // Guard 6: the LOD distance origin of a capture view (its SubView[12] camera's position) → the main camera's
+    // Use the main camera's position for scenery LOD in captures.
     private nint DispatchDetour(nint cm, nint slot, float* origin, nint a4)
     {
         try
@@ -468,7 +466,7 @@ internal sealed unsafe class CaptureViews : IDisposable
                     if (origin != (float*)&slots[i].Camera->Origin)
                         continue;
                     var m = Manager.Instance();
-                    var main = m == null ? null : *SubCamera(m, KernelOffsets.MainView, MainCameraSubView);
+                    var main = m == null ? null : *SubCamera(m, KernelOffsets.MainView, ViewLayout.Scenery);
                     if (main != null)
                         origin = (float*)&main->Origin;
                     break;
@@ -479,33 +477,89 @@ internal sealed unsafe class CaptureViews : IDisposable
         {
             Fault(nameof(DispatchDetour), e);
         }
-        return Await(ref dispatchHook).Original(cm, slot, origin, a4);
+        return dispatchHook!.OriginalDisposeSafe(cm, slot, origin, a4);
     }
 
-    // Guard 7: fog plates are only consumed by full views; queued from a capture view they would be drawn twice
-    private nint FogPlateDetour(nint a1, nint a2, nint a3, nint a4)
+    private static void AcquireSubmissionHooks(nint fogPlate, nint lightShaft)
     {
+        if (submissionUsers == 0)
+        {
+            Hook<FogPlateDelegate>? fog = null;
+            Hook<LightShaftSubmitDelegate>? shaft = null;
+            try
+            {
+                var interop = Plugin.Interop;
+                fog = interop.HookFromAddress<FogPlateDelegate>(fogPlate, FogPlateDetour);
+                shaft = interop.HookFromAddress<LightShaftSubmitDelegate>(lightShaft, LightShaftSubmitDetour);
+                fogPlateHook = fog;
+                lightShaftHook = shaft;
+                fog.Enable();
+                shaft.Enable();
+                submissionFault = 0;
+            }
+            catch
+            {
+                fog?.Dispose();
+                shaft?.Dispose();
+                throw;
+            }
+        }
+        submissionUsers++;
+    }
+
+    private static void UninstallSubmissionHooks()
+    {
+        fogPlateHook?.Dispose();
+        lightShaftHook?.Dispose();
+    }
+
+    private static nint FogPlateDetour(nint a1, nint a2, nint a3, nint a4) =>
+        SkipWorldSubmission() ? 0 : fogPlateHook!.OriginalDisposeSafe(a1, a2, a3, a4);
+
+    // Skip before the game writes camera-dependent constants or queues the shaft.
+    private static void LightShaftSubmitDetour(nint shaft, uint visibility, float opacity, byte flags, nint transform)
+    {
+        if (!SkipWorldSubmission())
+            lightShaftHook!.OriginalDisposeSafe(shaft, visibility, opacity, flags, transform);
+    }
+
+    // Apply this check at submission time for effects that use a shared queue.
+    private static bool SkipWorldSubmission()
+    {
+        uint views = Volatile.Read(ref ownedCaptureViews);
+        if (views == 0)
+            return false;
         try
         {
-            if (!disposed && active > 0)
-            {
-                var view = CurrentView();
-                if (view >= 0 && SlotOf((uint)view) >= 0)
-                    return 0;
-            }
+            int view = CurrentView();
+            return (uint)view < ViewLayout.MaskTableLength && (views & (1u << view)) != 0;
         }
         catch (Exception e)
         {
-            Fault(nameof(FogPlateDetour), e);
+            if (Interlocked.Exchange(ref submissionFault, 1) == 0)
+                Plugin.Log.Error($"capture views: could not identify the view for a world effect: {e}");
+            return false;
         }
-        return Await(ref fogPlateHook).Original(a1, a2, a3, a4);
     }
 
     private void RenderDetour(Manager* manager)
     {
         var start = Stopwatch.GetTimestamp();
         captureAccum = 0;
-        Await(ref renderHook).Original(manager);
+        var roofFlags = SubFlags(manager, KernelOffsets.MainView, ViewLayout.Roof);
+        var savedRoofFlags = *roofFlags;
+        var renderRoof = RenderMainRoof;
+        if (renderRoof)
+            *roofFlags = savedRoofFlags | ViewLayout.Enabled | ViewLayout.IncludeInCulling;
+        try
+        {
+            renderHook!.OriginalDisposeSafe(manager);
+        }
+        finally
+        {
+            if (renderRoof)
+                *roofFlags = savedRoofFlags;
+        }
         try
         {
             var ms = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
@@ -519,7 +573,7 @@ internal sealed unsafe class CaptureViews : IDisposable
         }
     }
 
-    // nothing binds targets for these views, so record our own at the view's lowest keys
+    // Bind capture targets before the game's draw commands run.
     private void RenderViewDetour(Manager* manager, byte enabled, uint view)
     {
         var slot = -1;
@@ -533,11 +587,11 @@ internal sealed unsafe class CaptureViews : IDisposable
         }
         if (slot < 0)
         {
-            Await(ref renderViewHook).Original(manager, enabled, view);
+            renderViewHook!.OriginalDisposeSafe(manager, enabled, view);
             return;
         }
         var start = Stopwatch.GetTimestamp();
-        Await(ref renderViewHook).Original(manager, enabled, view);
+        renderViewHook!.OriginalDisposeSafe(manager, enabled, view);
         try
         {
             RecordView(view, slot);
@@ -549,13 +603,11 @@ internal sealed unsafe class CaptureViews : IDisposable
         captureAccum += (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
     }
 
-    // RenderViewDetour's own commands for a capture view, after the game's (the context's view and key restored
-    // whatever happens)
     private void RecordView(uint view, int slot)
     {
         var tls = ThreadLocals.ThreadLocalInstance();
         var ctx = tls == null || !tls->IsInitialized ? null : tls->GraphicsKernelContext;
-        if (ctx != null && *((byte*)ctx + KernelOffsets.ContextSubViewLock) == 0)
+        if (ctx != null && *((byte*)ctx + KernelOffsets.ContextSubViewLock) == 0)   // CharaView's subview lock: never record under it
         {
             var oldView = ctx->ViewIndex;
             var oldKey = ctx->SortKey;
@@ -564,18 +616,17 @@ internal sealed unsafe class CaptureViews : IDisposable
                 ctx->ViewIndex = (int)view;
                 var s = &slots[slot];
                 var dummy = s->Dummy;
-                // a sink below subview C (nothing should draw there; it keeps strays out of the omni-shadow atlas) and
-                // for the roof pass at 5/1/… (guard 5)
+                // Route stray shadow and roof draws to a 1×1 target.
                 ctx->SortKey = 0x00000000;
                 ctx->SetRenderTargets(1, &dummy, null, 0, 0, 0, 0);
                 ctx->SortKey = 0x50000000;
                 ctx->SetRenderTargets(1, &dummy, null, 0, 0, 0, 0);
-                // C/0/0 (stage 0 of subview C is unused): the G-buffer + depth, cleared (reverse Z: depth 0)
+                // Bind and clear the capture targets before the scenery passes.
                 ctx->SortKey = 0xC0000000;
-                var rts = stackalloc KernelTexture*[Targets];
-                for (var t = 0; t < Targets; t++)
+                var rts = stackalloc KernelTexture*[ViewLayout.GBufferTargets];
+                for (var t = 0; t < ViewLayout.GBufferTargets; t++)
                     rts[t] = (KernelTexture*)s->Gbuffer[t];
-                ctx->SetRenderTargets(Targets, rts, s->Depth, 0, 0, 0, 0);
+                ctx->SetRenderTargets(ViewLayout.GBufferTargets, rts, s->Depth, 0, 0, 0, 0);
                 var clear = (RenderCommandClear*)ctx->AllocateCommand((ulong)sizeof(RenderCommandClear));
                 if (clear != null)
                 {
@@ -583,7 +634,7 @@ internal sealed unsafe class CaptureViews : IDisposable
                     clear->Type = RenderCommandType.Clear;
                     clear->ClearFlags = ClearFlags.Color | ClearFlags.Depth | ClearFlags.Stencil;
                     clear->ClearDepth = 0;
-                    clear->StencilReference = 0xFF;   // with ClearRectanglePtr null: a native full clear
+                    clear->StencilReference = byte.MaxValue;   // with ClearRectanglePtr null: a native full clear
                     ctx->PushBackCommand(clear);
                 }
                 s->RecordedFrame = frame;
@@ -598,14 +649,16 @@ internal sealed unsafe class CaptureViews : IDisposable
 
     public void Dispose()
     {
-        // the views are off (Stop) and released by the owner before this; the hooks are pass-through by then, and the
-        // detours stop reading any state of ours from here on
+        if (disposed)
+            return;
+        // The owner stops the views and drains queued draws before disposing the hooks.
         disposed = true;
         sceneColourHook?.Dispose();
         dispatchHook?.Dispose();
-        fogPlateHook?.Dispose();
         renderViewHook?.Dispose();
         renderHook?.Dispose();
+        if (hasSubmissionHooks && --submissionUsers == 0)
+            UninstallSubmissionHooks();
         NativeMemory.Free(slots);
     }
 }
