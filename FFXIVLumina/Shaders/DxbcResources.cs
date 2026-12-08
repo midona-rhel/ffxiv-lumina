@@ -2,7 +2,6 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Text;
-using System.Text.RegularExpressions;
 
 namespace FFXIVLumina.Shaders;
 
@@ -90,27 +89,33 @@ internal static class DxbcResources
         }
     }
 
-    public static void ValidateReplacement(List<Binding> original, byte[] replacement, string source,
+    /// <summary>
+    /// Checks a compiled replacement against the game's shader. A binding at one of Lumina's slots (the SLOT_ defines)
+    /// must not overlap any of the game's bindings; any other binding that overlaps one must have the same type and,
+    /// for textures and UAVs, the same dimension.
+    /// </summary>
+    public static void ValidateReplacement(List<Binding> original, byte[] replacement,
                                            IReadOnlyList<(string Name, string Value)> defines)
     {
-        var slots = new Dictionary<string, string>(StringComparer.Ordinal);
+        var slots = new HashSet<(char Namespace, int Register)>();
         foreach (var (name, value) in defines)
-            if (name.StartsWith("SLOT_", StringComparison.Ordinal))
-                slots[name] = value;
-        var owned = new HashSet<(string Name, string Slot)>();
-        foreach (Match declaration in Regex.Matches(source, @"\b(\w+)(?:\s*\[[^\]\r\n]+\])?\s*:\s*register\s*\(\s*(SLOT_\w+)\s*\)"))
-            if (slots.TryGetValue(declaration.Groups[2].Value, out var slot))
-                owned.Add((declaration.Groups[1].Value, slot));
+            if (name.StartsWith("SLOT_", StringComparison.Ordinal) && value.Length > 1
+                && int.TryParse(value.AsSpan(1), out var register))
+                slots.Add((value[0], register));
         foreach (var binding in Read(replacement))
-        foreach (var stock in original)
         {
-            if (binding.Namespace != stock.Namespace || binding.Register + binding.Count <= stock.Register
-                || stock.Register + stock.Count <= binding.Register)
-                continue;
-            bool resource = binding.Namespace is 't' or 'u';
-            if (owned.Contains((binding.Name, binding.Slot)) || binding.Type != stock.Type
-                || (resource && binding.Dimension != stock.Dimension))
-                throw new FormatException($"{binding.Name} at {binding.Slot} conflicts with the game's {stock.Name} at {stock.Slot}");
+            var owned = false;
+            for (var r = binding.Register; r < binding.Register + binding.Count && !owned; r++)
+                owned = slots.Contains((binding.Namespace, r));
+            foreach (var stock in original)
+            {
+                if (binding.Namespace != stock.Namespace || binding.Register + binding.Count <= stock.Register
+                    || stock.Register + stock.Count <= binding.Register)
+                    continue;
+                bool resource = binding.Namespace is 't' or 'u';
+                if (owned || binding.Type != stock.Type || (resource && binding.Dimension != stock.Dimension))
+                    throw new FormatException($"{binding.Name} at {binding.Slot} conflicts with the game's {stock.Name} at {stock.Slot}");
+            }
         }
     }
 
