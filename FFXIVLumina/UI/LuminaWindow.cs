@@ -19,7 +19,6 @@ namespace FFXIVLumina.UI;
 internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plugin.Services.IPluginLog? log = null)
 {
     private string message = "";
-    private string? selected;   // the feature shown on the right (its id); null: the first
     private bool details;       // the GPU details window open
 
     // a draw over SlowDrawMs is logged with the time of each part (begin, header, list, feature, details), like the
@@ -35,7 +34,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         if (total < SlowDrawMs || log == null)
             return;
         log.Warning($"window draw {total:0.0} ms: begin {Ms(marks[0], marks[1]):0.0}, header {Ms(marks[1], marks[2]):0.0}, " +
-                    $"feature list {Ms(marks[2], marks[3]):0.0}, feature '{selected ?? "(first)"}' {Ms(marks[3], marks[4]):0.0}, " +
+                    $"feature list {Ms(marks[2], marks[3]):0.0}, feature '{features.SelectedFeature ?? "(first)"}' {Ms(marks[3], marks[4]):0.0}, " +
                     $"details {Ms(marks[4], marks[5]):0.0}; message '{message.Split('\n')[0]}'");
     }
 
@@ -113,7 +112,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         Mark(2);
 
         // master: every feature with its switch (and, while timing, the GPU ms of its own passes)
-        var current = features.Find(selected ?? "") ?? features.Features.FirstOrDefault();
+        var current = features.Find(features.SelectedFeature ?? "") ?? features.Features.FirstOrDefault();
         using (var list = ImRaii.Child("list", new Vector2(results != null ? 215 : 160, 0), true))
         {
             if (list.Success)
@@ -126,7 +125,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
                         message = features.SetEnabled(f, on);
                     ImGui.SameLine();
                     if (ImGui.Selectable(f.Title, f == current))
-                        selected = f.Id;
+                        features.SelectedFeature = f.Id;
                     if (results != null)
                         DrawFeatureTime(f, results);
                 }
@@ -192,21 +191,36 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         ImGui.SameLine();
         ImGui.TextDisabled(f.Status);
         ImGui.TextWrapped(f.Summary);
-        f.DrawSettings((name, value) => message = features.ApplySetting(f, name, value) ?? $"{f.Id}: {name} = {value}");
-        if (features.Tunables(f).Count > 0 && ImGui.Button("Reset to defaults"))
+        Action<string, string> set = (name, value) =>
+            message = features.ApplySetting(f, name, value) ?? $"{f.Id}: {name} = {value}";
+        f.DrawSettings(set);
+        var tunables = features.Tunables(f);
+        if (tunables.Count > 0 && ImGui.Button("Reset to defaults"))
             features.Reset(f);
         ImGui.Separator();
 
         if (features.LoadError(f) is { } error)
             ImGui.TextWrapped($"Cannot read {error}");
-        foreach (var section in features.Tunables(f).GroupBy(t => t.Section))
+        foreach (var section in tunables.Where(t => !IsDebug(t)).GroupBy(t => t.Section))
         {
             if (!ImGui.CollapsingHeader(section.Key.Length > 0 ? section.Key : "Other", ImGuiTreeNodeFlags.DefaultOpen))
                 continue;
             foreach (var t in section)
                 DrawTunable(f, t);
         }
+
+        // all debug views and controls go in one Debug section, last and closed by default
+        var debug = tunables.Where(IsDebug).ToList();
+        if ((debug.Count == 0 && !f.HasDebugControls) || !ImGui.CollapsingHeader("Debug"))
+            return;
+        foreach (var t in debug)
+            DrawTunable(f, t);
+        // indent to line up with the tunables, which start after their reset button
+        using var align = ImRaii.PushIndent(22f + ImGui.GetStyle().ItemSpacing.X, false);
+        f.DrawDebug(set);
     }
+
+    private static bool IsDebug(ShaderTunables.Tunable t) => t.DebugOnly || t.Section == "Debug";
 
     private const float TooltipWidth = 450f;
 
@@ -228,7 +242,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         if (DebugViewCache.TryGetValue(t, out var cached))
             return cached;
         List<(int Value, string Name, string Text)>? views = null;
-        if (t.Whole && !t.Toggle && (t.Name.EndsWith("_DEBUG", StringComparison.Ordinal) || t.Name.EndsWith("_VIEW", StringComparison.Ordinal)))
+        if (t.DebugOnly && !t.Toggle)
         {
             views = new List<(int Value, string Name, string Text)>();
             foreach (var part in t.Help.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -270,7 +284,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
             // a combo of the views by name; the selected one's sentence wrapped under it
             var current = (int)MathF.Round(value);
             var selectedView = views.FirstOrDefault(v => v.Value == current);
-            using (var combo = ImRaii.Combo(t.Name, selectedView.Name ?? current.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+            using (var combo = ImRaii.Combo("Debug view", selectedView.Name ?? current.ToString(System.Globalization.CultureInfo.InvariantCulture)))
             {
                 if (combo)
                     foreach (var v in views)

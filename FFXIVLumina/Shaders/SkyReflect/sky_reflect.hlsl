@@ -30,6 +30,12 @@
 #define PROBE_CAPTURE 1
 #include "../Water/EnvProbe/probe.hlsli"
 
+// ## Debug
+// SKYREFLECT_DEBUG: CSLive writes it here into the live slices.
+// - Reflections show it from the next frame on, as the round robin reaches each mip.
+// - To show colour X in the reflection, it writes c = X / D (see above).
+#define SKYREFLECT_DEBUG 0 // [0, 2] 0 Off; 1 Live sky only: Reflections show only the live sky, everything else dark.; 2 Sky share: Reflections show red where they take the live sky.
+
 #define DENOM_MIN   0.02    // smallest D (per channel) the sky is divided by; below it the texel stays baked
 #define SKY_MIN     0.001   // smallest sky share written (else the texel stays baked)
 #define SKY_W       128.0   // the sky map (Shaders/Sky/sky_map.hlsl): longitude × elevation of the upper hemisphere
@@ -202,7 +208,7 @@ void CSLive(uint3 id : SV_DispatchThreadID)
     float3 D = lerp(2.356194 * P, 1.0, Mode);
     if (!sky || Sa < SKY_MIN || RefScale < 1e-3 || (Mode < 1.0 && min(D.x, min(D.y, D.z)) < DENOM_MIN))
     {
-        uOut[texel] = b;
+        uOut[texel] = SKYREFLECT_DEBUG != 0 ? float4(0.0, 0.0, 0.0, 1.0) : b;   // debug: dark, c is just the offset
         return;
     }
     float3 Sk = saturate(float3(dot(R1, SkySh[0]), dot(R1, SkySh[1]), dot(R1, SkySh[2]))) * SkyScale;
@@ -210,6 +216,8 @@ void CSLive(uint3 id : SV_DispatchThreadID)
     float E = lerp(2.356194, 1.0, Mode);
     float3 cb = b.rgb * b.rgb / (b.a + 1e-4) * RefScale + RefOffset;
     float3 c = b.a * cb + S / D + max(1.0 - b.a - Sa, 0.0) * sh * E / D;
+    if (SKYREFLECT_DEBUG != 0)
+        c = max((SKYREFLECT_DEBUG == 1 ? S : float3(Sa, 0.0, 0.0)) / D, RefOffset);
     if (any(c < RefOffset))
     {
         uOut[texel] = b;   // below the offset: not representable with a = 1

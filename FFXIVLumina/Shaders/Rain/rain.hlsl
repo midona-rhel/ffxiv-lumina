@@ -68,7 +68,7 @@
 #define RAIN_SHUTTER 3.0 // [0.5, 20] Changes how long the rain streaks are, like a camera's shutter time in milliseconds.
 #define RAIN_APERTURE 5.0 // [0, 20] Blurs the drops close to you more, like a wider lens opening.
 #define RAIN_FREEZE 0 // [0, 1] Stops the rain in mid-air.
-#define RAIN_DEBUG 0 // [0, 3] Debug view: 1 where the drops are, 2 what the drops refract, 3 the drops' own colour.
+#define RAIN_DEBUG 0 // [0, 3] 0 Off; 1 Drop coverage; 2 Refraction; 3 Drop colour
 
 #define ATMO_FOG_PASS 1   // only the atmosphere's functions and cbuffer FogFrame (no ApplyAtmosphere)
 #include "../Fog/atmosphere.hlsli"
@@ -612,9 +612,10 @@ float SheetSlice(float3 dir, float sceneDist, float d, float cell, float focus, 
 
 float4 PSHaze(float4 pos : SV_Position) : SV_Target
 {
-#if RAIN_DEBUG == 2
-    return float4(tSixteenth.SampleLevel(sLinear, pos.xy * Screen.zw, 0).rgb, 1.0);
-#endif
+    if (RAIN_DEBUG == 2)
+    {
+        return float4(tSixteenth.SampleLevel(sLinear, pos.xy * Screen.zw, 0).rgb, 1.0);
+    }
     bool sky;
     float3 rel = SceneRel(int2(pos.xy), sky);
     float len = length(rel);
@@ -806,9 +807,10 @@ float4 PSDrop(DropVaryings i) : SV_Target
     float alpha = saturate(cover * vis * i.shape.w);
     if (alpha < 1e-4)
         discard;
-#if RAIN_DEBUG == 1
-    return float4(1.0, 0.0, 0.0, 0.9);
-#endif
+    if (RAIN_DEBUG == 1)
+    {
+        return float4(1.0, 0.0, 0.0, 0.9);
+    }
     // along the streak (tau: 0 the oldest, 1 now) the drop's oscillation: faint bands in what it refracts, the glints
     // gathered into beads at the transverse mode's rate, about twice the (2,0) mode's [G06]
     float tau = L > 0.05 ? saturate(s / L) : 0.5;
@@ -818,9 +820,10 @@ float4 PSDrop(DropVaryings i) : SV_Target
     // across: a drop wider than a pixel shows the far side of the scene on each edge
     float t = clamp(x / max(r, 0.5), -1.0, 1.0) * saturate(r);
     float3 C = max((i.mean.rgb + i.side.rgb * t) * (1.0 + 0.12 * osc) + i.glint.rgb * lerp(1.0, bead, 0.7), 0.0);
-#if RAIN_DEBUG == 3
-    return float4(sqrt(C), cover > 0.01 ? 1.0 : 0.0);   // the drop's colour, opaque wherever it covers 1%
-#endif
+    if (RAIN_DEBUG == 3)
+    {
+        return float4(sqrt(C), cover > 0.01 ? 1.0 : 0.0);   // the drop's colour, opaque wherever it covers 1%
+    }
     // blend in linear light: the hardware blends the encoded image (out a + image (1 - a)); with the image estimated
     // from the 1/4 copy here (B), choose the output so the result is sqrt((1 - alpha) B^2 + alpha C)
     float3 B = tQuarter.SampleLevel(sLinear, i.pos.xy * Screen.zw, 0).rgb;
@@ -892,9 +895,10 @@ float4 PSSplash(SplashVaryings i) : SV_Target
     a *= i.colour.a * saturate((scene - i.coord.w + 0.3) / 0.3);
     if (a < 1e-3)
         discard;
-#if RAIN_DEBUG == 1
-    return float4(0.0, 1.0, 0.0, saturate(a * 4.0));
-#endif
+    if (RAIN_DEBUG == 1)
+    {
+        return float4(0.0, 1.0, 0.0, saturate(a * 4.0));
+    }
     return float4(i.colour.rgb, saturate(a));
 }
 

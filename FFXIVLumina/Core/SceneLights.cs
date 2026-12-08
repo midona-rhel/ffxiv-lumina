@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Culling;
+using FFXIVLumina.Native;
 using RenderLight = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Light;
 using SceneLight = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Light;
 
@@ -13,8 +14,7 @@ namespace FFXIVLumina.Core;
 /// </summary>
 internal static unsafe class SceneLights
 {
-    // Each culling table entry stores its type at +0x02. Type 5 identifies a scene light.
-    private const int Entries = 0xA000, Words = Entries / 32, Chunks = 8, EntrySize = 0x10, TypeLight = 5;
+    private const int Words = KernelOffsets.Culling.ObjectCount / 32, Chunks = 8;
     private const float Margin = 10f;
 
     /// <summary>Maximum distance in metres from the camera to the edge of a light's range.</summary>
@@ -77,7 +77,7 @@ internal static unsafe class SceneLights
         consumers |= consumer;
         if (all == null)
         {
-            all = new Light[Entries];
+            all = new Light[KernelOffsets.Culling.ObjectCount];
             frame = -1;
         }
         Get(camera);
@@ -126,7 +126,7 @@ internal static unsafe class SceneLights
             {
                 var slot = w * 32 + BitOperations.TrailingZeroCount(bits);
                 bits &= bits - 1;
-                if (objects[slot * EntrySize + 2] != TypeLight)
+                if (!IsLight(objects, slot))
                     continue;
                 seen++;
                 var light = Render(Owner(objects, slot));
@@ -140,7 +140,7 @@ internal static unsafe class SceneLights
         drop.Clear();
         foreach (var slot in near)
         {
-            if ((mask[slot >> 5] & (1u << (slot & 31))) == 0 || objects[slot * EntrySize + 2] != TypeLight)
+            if ((mask[slot >> 5] & (1u << (slot & 31))) == 0 || !IsLight(objects, slot))
             {
                 drop.Add(slot);
                 continue;
@@ -200,9 +200,11 @@ internal static unsafe class SceneLights
             near.Remove(slot);
     }
 
-    // The owner pointer at +0x08 leads to the light data used by the game's lighting pass.
+    private static bool IsLight(byte* objects, int slot) =>
+        objects[slot * KernelOffsets.Culling.ObjectStride + KernelOffsets.Culling.ObjectType] == KernelOffsets.Culling.LightObjectType;
+
     private static SceneLight* Owner(byte* objects, int slot) =>
-        *(SceneLight**)(objects + slot * EntrySize + 8);
+        *(SceneLight**)(objects + slot * KernelOffsets.Culling.ObjectStride + KernelOffsets.Culling.ObjectOwner);
 
     private static RenderLight* Render(SceneLight* owner)
     {

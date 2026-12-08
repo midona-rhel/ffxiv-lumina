@@ -2,9 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Threading;
-using Dalamud.Bindings.ImGui;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
@@ -37,23 +34,12 @@ internal sealed unsafe class BloomFeature : Feature
     // PS LuminaParams (BLOOM_STRENGTH in the tone map's composite): the tonemap feature binds it only while it is on
     private const uint PsParamsBindKey = 0xCDFFFFFA, SlotUnbindKey = 0xCE000001;
 
-    // RenderTargetManager: scene colour, stage-D entry, render size
-    private const int RtmSceneColor = 0x68, RtmStageD = 0x4D8, RtmRenderSize = 0x428;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRgba16F = 0x2460;
-
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
-
-    public enum BloomMode { Lumina, Game, None }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
     {
         public nint DownFirst, Down, Up, Constants, Sampler;
     }
-
-    private const int PipelineObjects = 5;
 
     /// <summary>D1..D6 and U1..U5 (U6 = D6): texture, SRV, UAV each.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -63,7 +49,7 @@ internal sealed unsafe class BloomFeature : Feature
         public fixed long Objects[(Levels + Levels - 1) * 3];
     }
 
-    private const int TargetObjects = (Levels + Levels - 1) * 3;
+    private const int TargetHeader = 16;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PassConstants
@@ -83,32 +69,22 @@ internal sealed unsafe class BloomFeature : Feature
         public int Run, Isolate, Split;
     }
 
-    private readonly record struct Retired(nint Block, int Offset, int Count, long Frame, long Tick);
-
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly GameBloomSwitch gameSwitch = new();
-    private readonly List<Retired> retired = new();
-    private readonly PipelineBuild build = new();
-    private Pipeline* pipeline;
+    private GameBloomSwitch gameSwitch = null!;
+    private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
-    private string? compiledSource;   // the source the pipeline was built, or is being built, from
-    private string? compileError;
     private string state = "";
     private long frame;
-    private long lastRecordTick;
     private bool tonemapOn;
     private long diagnosticUntil;
     private const long DiagnosticMilliseconds = 60_000;
 
-    public BloomFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
-        manager.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
+        program = AddShaders<Pipeline>(ShaderFile, Build);
+        gameSwitch = new GameBloomSwitch(this);
+        Host.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
     }
 
-    public BloomMode Mode { get; private set; } = BloomMode.Lumina;
     public bool Isolate { get; private set; }
     public bool Split { get; private set; }
     public GameBloomSwitch.Probe Probe { get; private set; } = GameBloomSwitch.Probe.Off;
@@ -128,28 +104,26 @@ internal sealed unsafe class BloomFeature : Feature
         {
             if (!Enabled)
                 return "off (the game's bloom)";
-            if (pipeline == null)
-                return compileError == null ? "on; compiling the shaders (the game's bloom until then)"
-                                            : $"on; shaders failed (the game's bloom): {compileError}";
-            var text = $"{Mode}{(Isolate ? ", isolated" : "")}; {state}";
+            if (program.Current == null)
+                return program.Error == null ? "on; compiling the shaders (the game's bloom until then)"
+                                             : $"on; shaders failed (the game's bloom): {program.Error}";
+            var text = $"on{(Isolate ? ", isolated" : "")}; {state}";
             text += $"; {gameSwitch.State}";
             if (Isolate || Split || Probe != GameBloomSwitch.Probe.Off)
                 text += "; DIAGNOSTIC VIEW ON";
-            return compileError == null ? text : $"{text}; last recompile failed (old shaders kept): {compileError}";
+            return program.Error == null ? text : $"{text}; last recompile failed (old shaders kept): {program.Error}";
         }
     }
 
     public override object? DebugState => new
     {
         state,
-        mode = Mode.ToString(),
-        effective = Mode.ToString(),
         isolate = Isolate,
         split = Split,
         probe = Probe.ToString(),
         tonemapOn,
         game = gameSwitch.State,
-        compileError,
+        compileError = program.Error,
         targets = targets == null ? null : $"{targets->Width}×{targets->Height}",
         keys = $"0x{BloomKey:X8}, slot unbind 0x{SlotUnbindKey:X8}",
         gameTargets = GameTargets(),
@@ -160,7 +134,6 @@ internal sealed unsafe class BloomFeature : Feature
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
     {
-        ["mode"] = Mode.ToString(),
         ["isolate"] = Isolate ? "1" : "0",
         ["split"] = Split ? "1" : "0",
         ["probe"] = Probe.ToString(),
@@ -172,11 +145,6 @@ internal sealed unsafe class BloomFeature : Feature
     {
         switch (name)
         {
-            case "mode":
-                if (!Enum.TryParse<BloomMode>(value, true, out var mode) || !Enum.IsDefined(mode))
-                    return $"mode: {string.Join(", ", Enum.GetNames<BloomMode>())}";
-                Mode = mode;
-                return null;
             // diagnostics: never restored from the saved config (applied before the first frame), off after a minute
             case "isolate":
                 Isolate = frame > 0 && value is "1" or "on" or "true";
@@ -196,173 +164,84 @@ internal sealed unsafe class BloomFeature : Feature
         return $"{Id} has no setting {name}";
     }
 
-    public override void DrawSettings(Action<string, string> set)
-    {
-        ImGui.SetNextItemWidth(220);
-        if (ImGui.BeginCombo("Bloom", Mode.ToString()))
-        {
-            foreach (var v in Enum.GetValues<BloomMode>())
-                if (ImGui.Selectable(v.ToString(), v == Mode))
-                    set("mode", v.ToString());
-            ImGui.EndCombo();
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Picks which glow is drawn around bright lights.");   // Lumina: the lens glow; Game: the game's bloom; None: none (for comparing)
-    }
-
     // ---- lifecycle ----
 
     protected override string? OnEnable()
     {
-        compiledSource = null;
-        compileError = null;
         state = "waiting for the first frame";
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            log.Error($"bloom: {e.Message}");
-            return FirstLine(e.Message);
-        }
         return null;
     }
 
     protected override void OnDisable()
     {
-        build.Cancel();
         gameSwitch.Restore("game's bloom untouched");
-        Retire(ref pipeline);
-        Retire(ref targets);
-        compiledSource = null;
-        compileError = null;
-    }
-
-    public override void ShadersChanged()
-    {
-        if (!Enabled)
-            return;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            log.Error($"bloom: cannot read the shaders, keeping the previous ones: {e.Message}");
-        }
-    }
-
-    // compiles on a worker (PipelineBuild); the old pipeline, or none, is used until TakeBuild swaps the new one in
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        if (source == compiledSource)
-            return;
-        compiledSource = source;
-        var defines = manager.Defines.ToList();
-        var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => ReleaseBlock(b, 0, PipelineObjects));
-    }
-
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            log.Error(pipeline == null ? $"bloom: shaders failed: {error}" : $"bloom: recompile failed, keeping the previous shaders: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            ReleaseBlock(built, 0, PipelineObjects);
-            return;
-        }
-        Retire(ref pipeline);
-        pipeline = (Pipeline*)built;
-        compileError = null;
+        Retire(ref targets, TargetHeader);
     }
 
     public override void Update()
     {
         frame++;
-        TakeBuild();
-        tonemapOn = manager.Find("tonemap")?.Enabled == true;
+        tonemapOn = Host.Find("tonemap")?.Enabled == true;
         if ((Isolate || Split || Probe != GameBloomSwitch.Probe.Off) && Environment.TickCount64 > diagnosticUntil)
         {
             Isolate = Split = false;
             Probe = GameBloomSwitch.Probe.Off;
         }
         if (Enabled)
-            gameSwitch.Update(Mode != BloomMode.Game && pipeline != null, Probe);
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            ReleaseBlock(r.Block, r.Offset, r.Count);
-            retired.RemoveAt(i);
-        }
+            gameSwitch.Update(program.Current != null, Probe);
     }
 
     // ---- main thread: recording ----
 
     public override void Record(nint context)
     {
+        var pipeline = program.Current;
         if (pipeline == null)
             return;
-        var run = Mode == BloomMode.Lumina;
         var arg = new Arg { Pipeline = pipeline, Isolate = Isolate ? 1 : 0, Split = Split ? 1 : 0 };
-        if (run && Prepare(ref arg))
+        if (Prepare(ref arg))
             arg.Run = 1;
         // always recorded: binds the pyramid (or null) at SLOT_BLOOM, so the tone map never reads a stale one
-        var ok = manager.Params.PushBindCompute(context, ParamsBindKey)
+        var ok = Host.Params.PushBindCompute(context, ParamsBindKey)
                  && RenderHook.PushCallback(context, BloomKey, &RunBloom, arg);
-        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
-        manager.Params.PushBind(context, PsParamsBindKey);
+        Host.Params.PushUnbindCompute(context, ParamsUnbindKey);
+        Host.Params.PushBind(context, PsParamsBindKey);
         RenderHook.PushCallback(context, SlotUnbindKey, &UnbindSlot, 0);
         if (!ok)
             state = "could not record (tunables buffer or command memory)";
-        else
-            lastRecordTick = Environment.TickCount64;
     }
 
     private bool Prepare(ref Arg arg)
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var color = *(KernelTexture**)(rtm + RtmStageD);
+        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
         if (color == null)
-            color = *(KernelTexture**)(rtm + RtmSceneColor);
-        if (color == null || *(nint*)((byte*)color + TextureSrv) == 0 || *(nint*)((byte*)color + TextureD3D) == 0)
+            color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var format = *(uint*)((byte*)color + TextureFormat);
-        if (format != FormatRgba16F)
+        var format = color->TextureFormat;
+        if (format != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"scene colour format 0x{format:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"scene colour format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
             return false;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
         if (w < 64 || h < 64)
             return false;
         if (targets == null || targets->Width != allocW || targets->Height != allocH)
         {
-            Retire(ref targets);
+            Retire(ref targets, TargetHeader);
             try
             {
                 targets = CreateTargets(allocW, allocH);
@@ -414,7 +293,7 @@ internal sealed unsafe class BloomFeature : Feature
         nint top = 0;
         if (a->Run != 0)
         {
-            var color = *(nint*)((byte*)a->Color + TextureSrv);
+            var color = (nint)a->Color->D3D11ShaderResourceView;
             if (color != 0)
             {
                 Pyramid(ctx, a, color);
@@ -545,15 +424,15 @@ internal sealed unsafe class BloomFeature : Feature
 
     private static object? GameTargets()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
             return null;
         var result = new Dictionary<string, string>();
         foreach (var off in new[] { 0x68, 0x660, 0x658, 0x280, 0x288, 0x290, 0x298, 0x2A0, 0x2A8, 0x2B0, 0x260 })
         {
-            var t = *(KernelTexture**)(rtm + off);
+            var t = *(KernelTexture**)((byte*)rtm + off);
             result[$"RTM+0x{off:X}"] = t == null ? "-" :
-                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{*(uint*)((byte*)t + TextureFormat):X}";
+                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{(uint)t->TextureFormat:X}";
         }
         return result;
     }
@@ -601,50 +480,18 @@ internal sealed unsafe class BloomFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    private static nint Device3D()
+    // runs on a build worker: touches no feature or manager state
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
+        p->DownFirst = s.Compute("CSMain", ("BLOOM_PASS", "1"));
+        p->Down = s.Compute("CSMain", ("BLOOM_PASS", "2"));
+        p->Up = s.Compute("CSMain", ("BLOOM_PASS", "3"));
+        p->Constants = s.ConstantBuffer((uint)sizeof(PassConstants));
+        p->Sampler = s.LinearClampSampler();
     }
-
-    // worker thread (PipelineBuild): touches no feature or manager state
-    private static Pipeline* Build(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
-        {
-            p->DownFirst = Shader(device, source, path, defines, 1);
-            p->Down = Shader(device, source, path, defines, 2);
-            p->Up = Shader(device, source, path, defines, 3);
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(PassConstants), out var hr), hr, "CreateBuffer");
-            p->Sampler = D3D11Views.CreateLinearClampSampler(device);
-            if (p->Sampler == 0)
-                throw new InvalidOperationException("CreateSamplerState failed");
-            return p;
-        }
-        catch
-        {
-            ReleaseBlock((nint)p, 0, PipelineObjects);
-            throw;
-        }
-    }
-
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> features, int pass)
-    {
-        var defines = features.Append(("BLOOM_PASS", pass.ToString())).ToList();
-        var code = D3DCompiler.Compile(source, path, "CSMain", "cs_5_0", defines, out var messages)
-                   ?? throw new InvalidOperationException($"bloom pass {pass}: {messages}");
-        return Check(D3D11.CreateShader(device, D3D11.CreateComputeShaderIndex, code, out var hr), hr, $"create pass {pass}");
-    }
-
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
 
     private static Targets* CreateTargets(uint width, uint height)
     {
-        var device = Device3D();
         var t = (Targets*)NativeMemory.AllocZeroed((nuint)sizeof(Targets));
         t->Width = width;
         t->Height = height;
@@ -655,74 +502,26 @@ internal sealed unsafe class BloomFeature : Feature
             {
                 w = Half(w);
                 h = Half(h);
-                Make(device, t, (i - 1) * 3, w, h, D3D11.FormatR11G11B10Float);
+                Make(t, (i - 1) * 3, w, h, D3D11.FormatR11G11B10Float);
                 if (i < Levels)
                     // U1 is what the tone map reads: RGBA16F, .a = 1 where written
-                    Make(device, t, (Levels + i - 1) * 3, w, h, i == 1 ? D3D11.FormatR16G16B16A16Float : D3D11.FormatR11G11B10Float);
+                    Make(t, (Levels + i - 1) * 3, w, h, i == 1 ? D3D11.FormatR16G16B16A16Float : D3D11.FormatR11G11B10Float);
             }
             return t;
         }
         catch
         {
-            ReleaseBlock((nint)t, 16, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Targets>(TargetHeader), TargetHeader);
             throw;
         }
     }
 
-    private static void Make(nint device, Targets* t, int at, uint width, uint height, uint format)
-    {
-        var texture = D3D11.CreateTexture2D(device, width, height, format,
-                                            D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out var hr);
-        if (texture == 0)
-            throw new InvalidOperationException($"CreateTexture2D {width}×{height} format {format}: hr 0x{hr:X8}");
-        t->Objects[at] = texture;
-        var srv = D3D11.CreateShaderResourceView(device, texture, out hr);
-        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, texture, out hr);
-        t->Objects[at + 1] = srv;
-        t->Objects[at + 2] = uav;
-        if (srv == 0 || uav == 0)
-            throw new InvalidOperationException($"views of a {width}×{height} format {format} texture: hr 0x{hr:X8}");
-    }
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add(new Retired((nint)p, 0, PipelineObjects, frame, Environment.TickCount64));
-        p = null;
-    }
-
-    private void Retire(ref Targets* t)
-    {
-        if (t != null)
-            retired.Add(new Retired((nint)t, 16, TargetObjects, frame, Environment.TickCount64));
-        t = null;
-    }
-
-    private static void ReleaseBlock(nint block, int offset, int count)
-    {
-        var objects = (nint*)(block + offset);
-        for (var i = 0; i < count; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
-    }
-
-    private static string FirstLine(string text)
-    {
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
-    }
+    private static void Make(Targets* t, int at, uint width, uint height, uint format) =>
+        (t->Objects[at], t->Objects[at + 1], t->Objects[at + 2]) = Gpu.Texture(width, height, format);
 
     public override void Dispose()
     {
-        build.Dispose();
         gameSwitch.Dispose();
-        Retire(ref pipeline);
-        Retire(ref targets);
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            ReleaseBlock(r.Block, r.Offset, r.Count);
-        retired.Clear();
+        Retire(ref targets, TargetHeader);
     }
 }
