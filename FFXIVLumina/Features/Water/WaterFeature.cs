@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -31,9 +32,10 @@ namespace FFXIVLumina.Features.Water;
 /// code only (Water/foam.hlsli).
 /// A part that cannot start (or throws while recording) leaves the rest running; one that could not start is retried
 /// every <see cref="RetryFrames"/> frames.
-/// Debug: the setting "view" (WATER_VIEW, bridge `setting water view=N`; never restored on load), and "zonemap" (the
-/// zone bake's top-down pictures, <see cref="ZoneBakeService.View"/>: shown in the Water tab and written to
-/// dumps/zonebake/; never restored on load).
+/// Debug tools, never saved or restored on load:
+/// - The debug view WATER_VIEW, set in the window or with the bridge command `set WATER_VIEW=N`.
+/// - The setting "zonemap", the zone bake's top-down pictures (<see cref="ZoneBakeService.View"/>). Shown in the Water
+///   tab's Debug section and written to dumps/zonebake/.
 /// </summary>
 internal sealed unsafe class WaterFeature : Feature
 {
@@ -44,21 +46,6 @@ internal sealed unsafe class WaterFeature : Feature
     private const uint BindKey = 0xC90403EC;   // after the water reflection blur, before the surface (0x4070A…)
     private const uint UnbindKey = 0xC9FFFFFF; // end of stage 9
     private const int RetryFrames = 120;       // as FeatureManager's retry of a feature that could not start
-
-    /// <summary>
-    /// WATER_VIEW (water_surface.hlsl, which describes each): 0..6 drawn by the pixel shader; 7..10 the geometry views
-    /// (the waves' gDebug.y, the pixel shader as 0); 11.. drawn by the pixel shader again.
-    /// </summary>
-    private static readonly string[] ViewNames =
-    [
-        "final", "waves normal", "Fresnel", "reflection", "foam coverage (left half)",
-        "caustics added x10 (left half)", "caustics light x pattern (left half)", "flat", "no shore guard",
-        "deep everywhere", "legacy tessellation", "highlights alone", "roughness", "game LightSpecular",
-        "sun glint alone (bands: green 1-10, yellow -100, red -1000, white more)", "foam sources (left half)",
-    ];
-
-    private const int LastPixelView = 6;
-    private const int FirstLatePixelView = 11;   // 11.. are drawn by the pixel shader again (after the geometry views)
 
     private struct Arg
     {
@@ -77,7 +64,7 @@ internal sealed unsafe class WaterFeature : Feature
     private readonly WaterPart[] parts;
     private readonly HashSet<WaterPart> faulted = new();       // threw while recording: not retried until switched again
     private readonly Dictionary<string, string> partErrors = new();
-    private int view, pixelView;
+    private int view;
     private long frame;
     private int retryFrame;
 
@@ -86,8 +73,7 @@ internal sealed unsafe class WaterFeature : Feature
         this.manager = manager;
         this.log = log;
         surface = new ShaderReplacer(manager, "water", "shader/sm5/shpk/water.shpk", 9, "Water/water_surface.hlsl",
-                                     data, chat, log,
-                                     () => [("WATER_VIEW", pixelView.ToString(CultureInfo.InvariantCulture))]);
+                                     data, chat, log);
         gbuffer = new ShaderReplacer(manager, "water G-buffer", "shader/sm5/shpk/water.shpk", 4, "Water/water_gbuffer.hlsl",
                                      data, chat, log);
         waves = new WavesPart(manager, data, log, Tunable);
@@ -107,11 +93,10 @@ internal sealed unsafe class WaterFeature : Feature
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
     {
-        ["view"] = view.ToString(CultureInfo.InvariantCulture),
         ["zonemap"] = waves.ZoneMaps.View.ToString(CultureInfo.InvariantCulture),
     };
 
-    public override bool IsDebugSetting(string name) => name is "view" or "zonemap";
+    public override bool IsDebugSetting(string name) => name is "zonemap";
 
     public override string? SetSetting(string name, string value)
     {
@@ -122,25 +107,12 @@ internal sealed unsafe class WaterFeature : Feature
             waves.ZoneMaps.View = frame > 0 ? m : 0;   // a debug view: never restored on load
             return null;
         }
-        if (name != "view")
-            return $"{Id} has no setting {name}";
-        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) || v < 0 || v >= ViewNames.Length)
-            return "view: " + string.Join(", ", ViewNames.Select((n, i) => $"{i} {n}"));
-        // a debug view: never restored on load (the manager restores saved settings before the first frame)
-        view = frame > 0 ? v : 0;
-        waves.Geometry = view switch { 7 => 15, 8 => 22, 9 => 23, 10 => 21, _ => 0 };
-        var ps = view <= LastPixelView || view >= FirstLatePixelView ? view : 0;
-        if (ps != pixelView)
-        {
-            pixelView = ps;
-            surface.Recompile();
-        }
-        return null;
+        return $"{Id} has no setting {name}";
     }
 
     public override object DebugState => new
     {
-        surface = surface.Status, errors = surface.Errors, gbuffer = gbuffer.Status, gbufferErrors = gbuffer.Errors, view = $"{view} {ViewNames[view]}", materials = Materials(),
+        surface = surface.Status, errors = surface.Errors, gbuffer = gbuffer.Status, gbufferErrors = gbuffer.Errors, view, materials = Materials(),
         updateMs = parts.Select((p, i) => $"{p.Name} {partUpdateMs[i]:0.0000}").Prepend($"cloud shadow read {cloudReadMs:0.0000}").Prepend($"gbuffer {gbufferUpdateMs:0.0000}").Prepend($"surface {surfaceUpdateMs:0.0000}"),
         cloudShadow = cloudState,
         gameLight = lightState,
@@ -149,28 +121,41 @@ internal sealed unsafe class WaterFeature : Feature
         parts = parts.ToDictionary(p => p.Name, p => (object?)new { on = p.Enabled, status = p.Enabled ? p.Status : PartOff(p), state = p.DebugState }),
     };
 
-    /// <summary>Debug: the zone bake's top-down pictures (the Waves' static shore map of this territory).</summary>
-    public override void DrawSettings(Action<string, string> set)
+    public override bool HasDebugControls => true;
+
+    private static readonly string[] ZoneMapNames =
+        ["Off", "Water bodies", "Depth", "Distance to shore", "Waterline", "Wall steepness", "Fetch"];
+
+    /// <summary>Shows the zone bake's top-down pictures, the static shore map the waves use in this zone.</summary>
+    public override void DrawDebug(Action<string, string> set)
     {
         var maps = waves.ZoneMaps;
         var current = maps.View;
         var kind = current >= 6 ? 6 : current;
-        ImGui.SetNextItemWidth(320);
-        if (ImGui.BeginCombo("Zone map (debug)", kind == 6 ? "fetch" : ZoneBakeService.ViewName(kind)))
+        ImGui.SetNextItemWidth(220);
+        if (ImGui.BeginCombo("Zone map", ZoneMapNames[kind]))
         {
-            for (var i = 0; i <= 6; i++)
-                if (ImGui.Selectable(i == 6 ? "fetch" : ZoneBakeService.ViewName(i), i == kind))
+            for (var i = 0; i < ZoneMapNames.Length; i++)
+                if (ImGui.Selectable(ZoneMapNames[i], i == kind))
                     set("zonemap", (i == 6 ? 6 + Math.Max(current - 6, 0) : i).ToString(CultureInfo.InvariantCulture));
             ImGui.EndCombo();
+        }
+        if (kind > 0)
+        {
+            // the picture's legend under the combo, like the debug view combo shows its description
+            using var indent = ImRaii.PushIndent(30f);
+            ImGui.TextDisabled(ZoneMapImages.Names[kind - 1]);
         }
         if (current == 0)
             return;
         if (kind == 6)
         {
             var direction = current - 6;
-            ImGui.SetNextItemWidth(320);
-            if (ImGui.SliderInt("Fetch direction (x 22.5 deg from east toward south)", ref direction, 0, ZoneMap.Directions - 1))
+            ImGui.SetNextItemWidth(220);
+            if (ImGui.SliderInt("Fetch direction", ref direction, 0, ZoneMap.Directions - 1))
                 set("zonemap", (6 + direction).ToString(CultureInfo.InvariantCulture));
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Which way the open-water distance is measured, in 22.5 degree steps from east toward south.");
         }
         ImGui.TextDisabled(maps.PictureError is { } error ? $"{maps.State}; picture: {error}" : maps.State);
         if (maps.PictureWrap is { } picture)
@@ -300,6 +285,9 @@ internal sealed unsafe class WaterFeature : Feature
 
     public override void Update()
     {
+        // WATER_VIEW 7 to 10 change the wave geometry. The pixel shader draws the rest, listed in water_surface.hlsl.
+        view = manager.DebugMode(this, "WATER_VIEW");
+        waves.Geometry = view switch { 7 => 15, 8 => 22, 9 => 23, 10 => 21, _ => 0 };
         frame++;
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         surface.Update();

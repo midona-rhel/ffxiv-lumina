@@ -21,7 +21,10 @@ internal sealed class FeatureManager : IDisposable
     private readonly Dictionary<Feature, List<ShaderTunables.Tunable>> tunables = new();
     private readonly Dictionary<Feature, string> loadErrors = new();
     private Dictionary<string, float> values = new();
-    private Dictionary<string, int> paramLayout = new();
+    private readonly Dictionary<string, int> paramLayout = new();
+    // Debug view choices by tunable name, for this session only.
+    // Kept out of the config so they all reset on restart.
+    private readonly Dictionary<string, float> debugValues = new();
 
     public FeatureManager(Configuration config, Action save, string shaderDirectory, IPluginLog log)
     {
@@ -180,8 +183,20 @@ internal sealed class FeatureManager : IDisposable
 
     public string? LoadError(Feature f) => loadErrors.GetValueOrDefault(f);
 
-    public float Value(Feature f, ShaderTunables.Tunable t) =>
-        config.Tunables.TryGetValue(f.Id, out var set) && set.TryGetValue(t.Name, out var v) ? v : t.Default;
+    public float Value(Feature f, ShaderTunables.Tunable t)
+    {
+        if (t.DebugOnly)
+            return debugValues.TryGetValue(t.Name, out var view) ? view : t.Default;
+        return config.Tunables.TryGetValue(f.Id, out var set) && set.TryGetValue(t.Name, out var value) ? value : t.Default;
+    }
+
+    /// <summary>The current value of a whole-number tunable, such as a debug view. Returns <paramref name="fallback"/>
+    /// if the feature's shader files do not define it.</summary>
+    public int DebugMode(Feature owner, string name, int fallback = 0)
+    {
+        var option = tunables.GetValueOrDefault(owner)?.Find(t => t.Name == name);
+        return option == null ? fallback : (int)MathF.Round(Value(owner, option));
+    }
 
     /// <summary>
     /// Sets one value (the default removes it). A runtime one takes effect on the next frame; <paramref name="commit"/>
@@ -189,15 +204,27 @@ internal sealed class FeatureManager : IDisposable
     /// </summary>
     public void Set(Feature f, ShaderTunables.Tunable t, float value, bool commit, string source = "window")
     {
+        if (t.DebugOnly)
+            value = Math.Clamp(MathF.Round(value), t.Min, t.Max);
         var before = Value(f, t);
         if (before != value)
             pendingChanges.TryAdd((f, t.Name), (before, source));   // logged by the next Commit (a drag: once)
-        if (!config.Tunables.TryGetValue(f.Id, out var set))
-            config.Tunables[f.Id] = set = new Dictionary<string, float>();
-        if (value == t.Default)
-            set.Remove(t.Name);
+        if (t.DebugOnly)
+        {
+            if (value == t.Default)
+                debugValues.Remove(t.Name);
+            else
+                debugValues[t.Name] = value;
+        }
         else
-            set[t.Name] = value;
+        {
+            if (!config.Tunables.TryGetValue(f.Id, out var set))
+                config.Tunables[f.Id] = set = new Dictionary<string, float>();
+            if (value == t.Default)
+                set.Remove(t.Name);
+            else
+                set[t.Name] = value;
+        }
         if (paramLayout.TryGetValue(t.Name, out var index))
             Params.Set(index, value);
         if (commit)
@@ -238,6 +265,8 @@ internal sealed class FeatureManager : IDisposable
             config.Tunables.Clear();
         else
             config.Tunables.Remove(f.Id);
+        foreach (var t in features.Where(x => f == null || x == f).SelectMany(Tunables).Where(t => t.DebugOnly))
+            debugValues.Remove(t.Name);
         Commit();
     }
 
@@ -297,16 +326,29 @@ internal sealed class FeatureManager : IDisposable
                     log.Warning($"{f.Id}: saved {name}={Format(value)} kept, but its shader files have no such tunable now");
             }
         }
-        // every float tunable becomes a runtime parameter, in order, as far as the buffer goes
-        paramLayout = new Dictionary<string, int>();
-        foreach (var t in features.SelectMany(f => tunables[f]).Where(t => !t.Whole))
+        // Give float tunables and debug views a slot in the runtime parameter buffer, debug views first, until full.
+        // - A name that survives a reload keeps its slot, because the old shaders still run until the new ones compile.
+        // - Slots of names that are gone are freed for new ones.
+        var runtime = features.SelectMany(f => tunables[f]).Where(t => !t.Whole || t.DebugOnly)
+                              .OrderByDescending(t => t.DebugOnly).ToList();
+        var wanted = runtime.Select(t => t.Name).ToHashSet();
+        foreach (var name in paramLayout.Keys.Where(n => !wanted.Contains(n)).ToList())
+            paramLayout.Remove(name);
+        var used = paramLayout.Values.ToHashSet();
+        var next = 0;
+        foreach (var t in runtime)
         {
-            if (paramLayout.Count == ParamBuffer.SwitchIndex)
+            if (paramLayout.ContainsKey(t.Name))
+                continue;
+            while (used.Contains(next))
+                next++;
+            if (next >= ParamBuffer.SwitchIndex)
             {
                 log.Warning($"LuminaParams full: {t.Name} stays a compile-time tunable");
                 continue;
             }
-            paramLayout.TryAdd(t.Name, paramLayout.Count);
+            paramLayout[t.Name] = next;
+            used.Add(next);
         }
         RebuildValues();
     }
@@ -338,14 +380,12 @@ internal sealed class FeatureManager : IDisposable
         values = new Dictionary<string, float>();
         foreach (var f in features)
         {
-            config.Tunables.TryGetValue(f.Id, out var set);
             foreach (var t in tunables.GetValueOrDefault(f) ?? [])
             {
-                var changed = set != null && set.TryGetValue(t.Name, out var v);
-                var value = changed ? set![t.Name] : t.Default;
+                var value = Value(f, t);
                 if (paramLayout.TryGetValue(t.Name, out var index))
                     Params.Set(index, value);
-                else if (changed)
+                else if (value != t.Default)   // compile-time, or a debug view that got no slot
                     values[t.Name] = value;
             }
         }

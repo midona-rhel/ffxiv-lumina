@@ -72,6 +72,15 @@ internal abstract class Feature : IDisposable
     /// </summary>
     public virtual void DrawSettings(Action<string, string> set) { }
 
+    /// <summary>True when <see cref="DrawDebug"/> draws anything, so the window shows the Debug section.</summary>
+    public virtual bool HasDebugControls => false;
+
+    /// <summary>
+    /// Debug controls that are not shader debug views (maps, probes), drawn inside the feature's Debug section after its
+    /// debug views. Change a value only through <paramref name="set"/>, as in <see cref="DrawSettings"/>.
+    /// </summary>
+    public virtual void DrawDebug(Action<string, string> set) { }
+
     /// <summary>What the debug bridge shows for this feature (/feature?id=…): anything JSON-serialisable, or null.</summary>
     public virtual object? DebugState => null;
 

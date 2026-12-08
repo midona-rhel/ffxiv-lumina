@@ -23,6 +23,10 @@
 // TM_EXPOSURE_EV: stops on top of the game's auto exposure
 #define TM_EXPOSURE_EV 0.0 // [-2, 2] Changes the overall brightness.
 
+// ## Debug
+// TM_DEBUG: drawn in the tone map pass on the exposed image before the curve. Works only with tone mapping on.
+#define TM_DEBUG 0 // [0, 2] 0 Off; 1 Before tone map: Shows the image with exposure but without the curve.; 2 Over white: Red where a colour channel is brighter than white before the curve.
+
 // registers of ToneMapping.shcd's RDEF (the only variant)
 Texture2D<float4> InputTexture : register(t0);     // sInput: sqrt(linear) * cCommonTexParam.x, bloom added
 Texture2D<float4> ToneMapLut : register(t1);       // sToneMap: ToneMapLut's 1024x1 gain table
@@ -59,6 +63,10 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET0
     float exposure = ToneMapLut.SampleLevel(LutSampler, float2(cToneMapParam[1].x, 0.5), 0).r;
     // LuminaParams is bound around stage D of the main view only; elsewhere it reads 0 (= 0 EV)
     x *= exposure * exp2(TM_EXPOSURE_EV);
+    if (TM_DEBUG == 1)
+        return float4(sqrt(x), s.a);
+    if (TM_DEBUG == 2 && max(x.r, max(x.g, x.b)) > 1.0)
+        return float4(1.0, 0.0, 0.0, s.a);
     return float4(sqrt(Shoulder(x)), s.a);
 #else
     // the game's ToneMapping.shcd, operation for operation (disassembly)

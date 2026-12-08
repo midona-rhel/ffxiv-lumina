@@ -41,7 +41,11 @@ internal sealed unsafe class WetnessFeature : Feature
     private const uint MapKey = 0xC3000010, CopyKey = 0xC3000012, CopyG2Key = 0xC3000014;
     private const uint Key = 0xC3000017;
     private const uint ParamsBindKey = 0xC3000016, ParamsUnbindKey = 0xC3000018;
-    private const uint DebugKey = 0xC6FFFFF4;
+    // Debug views: end of stage 6, right after the composites that turn this pass's G-buffer into the lit image.
+    // - Drawn earlier, they would be overwritten.
+    // - First of the G-buffer features' views, because this pass runs first.
+    // - PSDebug reads WET_DEBUG and the tunables, so the tunables buffer LuminaParams is bound around it.
+    private const uint DebugBindKey = 0xC6FFFFE0, DebugKey = 0xC6FFFFE1, DebugUnbindKey = 0xC6FFFFE2;
 
     private const float TimeWrap = 3600f;
 
@@ -176,6 +180,7 @@ internal sealed unsafe class WetnessFeature : Feature
         manager.Profiler.Add("wetness", "C/3 Lumina wetness G0/G1 copy", CopyKey - 1, CopyKey + 1);
         manager.Profiler.Add("wetness", "C/3 Lumina wetness G2 copy", CopyG2Key - 1, CopyG2Key + 1);
         manager.Profiler.Add("wetness", "C/3 Lumina wetness", ParamsBindKey - 1, ParamsUnbindKey + 1);
+        manager.Profiler.Add("wetness", "C/6 Lumina wetness debug view", DebugBindKey - 1, DebugUnbindKey + 1);
     }
 
     public override string Id => "wetness";
@@ -272,7 +277,6 @@ internal sealed unsafe class WetnessFeature : Feature
             log.Error($"wetness: {e.Message}");
             return FirstLine(e.Message);
         }
-        ReadDebugMode();
         return null;
     }
 
@@ -288,7 +292,6 @@ internal sealed unsafe class WetnessFeature : Feature
 
     public override void ShadersChanged()
     {
-        ReadDebugMode();
         if (!Enabled)
             return;
         try
@@ -413,6 +416,7 @@ internal sealed unsafe class WetnessFeature : Feature
 
     public override void Record(nint context)
     {
+        debugMode = manager.DebugMode(this, "WET_DEBUG");
         drawing = false;
         if (pipeline == null)
             return;
@@ -610,8 +614,11 @@ internal sealed unsafe class WetnessFeature : Feature
             state = bound ? "command memory full" : "could not bind the tunables buffer (LuminaParams)";
             return;
         }
-        if (arg.SceneColour != null)
+        if (arg.SceneColour != null && manager.Params.PushBind(context, DebugBindKey))
+        {
             RenderHook.PushCallback(context, DebugKey, &RunDebug, arg, resetState: true);
+            manager.Params.PushUnbind(context, DebugUnbindKey);
+        }
         lastRecordTick = Environment.TickCount64;
         mapFresh = false;
         (originX, originZ) = (ox, oz);
@@ -1087,12 +1094,6 @@ internal sealed unsafe class WetnessFeature : Feature
         if (m != null)
             retired.Add((nint)m, BlobMapObjects, frame);
         m = null;
-    }
-
-    private void ReadDebugMode()
-    {
-        var t = manager.Tunables(this).FirstOrDefault(x => x.Name == "WET_DEBUG");
-        debugMode = t == null ? 0 : (int)MathF.Round(manager.Value(this, t));
     }
 
     private static string FirstLine(string text)

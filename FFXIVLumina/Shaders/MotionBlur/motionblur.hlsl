@@ -403,22 +403,29 @@ void CSBlur(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float4 center = tPacked.Load(int3(px, 0));
     float2 nm = tNeighborMax.Load(int3(px / TILE, 0));
     float nmLength = length(nm);
-#if MB_DEBUG == 1
-    uOut[px] = float4(Viz(center.xy), color.a);
-    return;
-#elif MB_DEBUG == 2
-    uOut[px] = float4(Viz(nm), color.a);
-    return;
-#elif MB_DEBUG == 3
-    uOut[px] = float4(center.www, color.a);
-    return;
-#elif MB_DEBUG == 4
-    // the part of this pixel's own blur that runs across the neighbour max (what a gather along it alone misplaces)
-    float across = nmLength < 0.5 ? 0 : abs(center.x * nm.y - center.y * nm.x) / nmLength;
-    float grey = 0.25 * dot(color.rgb / (1 + color.rgb), float3(0.3, 0.6, 0.1));
-    uOut[px] = float4(grey + saturate(across / 8.0), grey, grey, color.a);
-    return;
-#endif
+    if (MB_DEBUG == 1)
+    {
+        uOut[px] = float4(Viz(center.xy), color.a);
+        return;
+    }
+    else if (MB_DEBUG == 2)
+    {
+        uOut[px] = float4(Viz(nm), color.a);
+        return;
+    }
+    else if (MB_DEBUG == 3)
+    {
+        uOut[px] = float4(center.www, color.a);
+        return;
+    }
+    else if (MB_DEBUG == 4)
+    {
+        // the part of this pixel's own blur that runs across the neighbour max (what a gather along it alone misplaces)
+        float across = nmLength < 0.5 ? 0 : abs(center.x * nm.y - center.y * nm.x) / nmLength;
+        float grey = 0.25 * dot(color.rgb / (1 + color.rgb), float3(0.3, 0.6, 0.1));
+        uOut[px] = float4(grey + saturate(across / 8.0), grey, grey, color.a);
+        return;
+    }
     if (nmLength < 0.5)
     {
         uOut[px] = color;

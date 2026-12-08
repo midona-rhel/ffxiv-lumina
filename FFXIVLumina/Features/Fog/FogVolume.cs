@@ -99,6 +99,7 @@ internal sealed unsafe class FogVolume : IDisposable
     private Volumes? volumes;
     private int current;            // the light volume written this frame (the other is last frame's)
     private bool historyValid;
+    private int lastDebugMode;
     private long lastHistoryTimestamp;
     private Vector3 lastCamera;
     private float lastFar;
@@ -363,7 +364,9 @@ internal sealed unsafe class FogVolume : IDisposable
         var wSign = ahead.W >= 0 ? 1f : -1f;
 
         // A camera jump or a large change in grid depth makes the previous volume a poor match.
-        var reset = !historyValid || Vector3.Distance(camPos, lastCamera) > 20f || MathF.Abs(far - lastFar) > 0.2f * far;
+        var debug = manager.Find("fog") is { } fog ? manager.DebugMode(fog, "VOL_DEBUG") : 0;
+        var reset = !historyValid || lastDebugMode != debug || Vector3.Distance(camPos, lastCamera) > 20f
+                    || MathF.Abs(far - lastFar) > 0.2f * far;
         long historyTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         float elapsedSeconds = (float)System.Diagnostics.Stopwatch.GetElapsedTime(lastHistoryTimestamp, historyTimestamp).TotalSeconds;
         // Use elapsed time so old light fades at the same rate at different frame rates.
@@ -455,7 +458,6 @@ internal sealed unsafe class FogVolume : IDisposable
             IntegratedUav = volumes.IntegratedUav, Atlas = atlas,
             X = volumes.X, Y = volumes.Y, Z = volumes.Z, Frame = f,
         };
-        var debug = manager.Values.TryGetValue("VOL_DEBUG", out var d) ? (int)d : 0;
         var bind = new BindArg
         {
             Buffer = buffer, IntegratedSrv = volumes.IntegratedSrv, Linear = linear, Compare = compare,
@@ -474,6 +476,7 @@ internal sealed unsafe class FogVolume : IDisposable
         if (RenderHook.PushCallback(context, BindKey, &Bind, bind))
             RenderHook.PushCallback(context, UnbindKey, &Bind, new BindArg());
         historyValid = true;
+        lastDebugMode = debug;
         lastHistoryTimestamp = historyTimestamp;
         state = $"on: {volumes.X}×{volumes.Y}×{volumes.Z} to {far:0} m, {cascades} cascades, {lightCount} lights" +
                 (debug != 0 ? $", debug view {debug}" : "");
