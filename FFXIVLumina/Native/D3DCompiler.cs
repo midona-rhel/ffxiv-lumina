@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using FFXIVLumina.Shaders;
 
 namespace FFXIVLumina.Native;
 
@@ -65,6 +66,16 @@ internal static unsafe partial class D3DCompiler
             }
             var bytes = BlobBytes(code);
             Release(code);
+            try
+            {
+                DxbcResources.ValidateRegisters(bytes);
+            }
+            catch (FormatException e)
+            {
+                messages = $"{path} ({entry}, {target}): {e.Message}\n{messages}";
+                failedCompiles++;
+                return null;
+            }
             return bytes;
         }
         finally
