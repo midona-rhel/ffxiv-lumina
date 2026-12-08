@@ -57,7 +57,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 new SsgiFeature(),
                 new UpscalingFeature(Log));
             features.Add(new Features.MotionBlur.MotionBlurFeature());
-            features.Add(new Features.Sky.SkyMapFeature(features));
+            features.Add(new Features.Sky.SkyMapFeature());
             features.Add(new Features.Fog.FogFeature());
             features.Add(new Features.Tonemap.TonemapFeature());
             features.Add(new Features.DepthOfField.DepthOfFieldFeature());
