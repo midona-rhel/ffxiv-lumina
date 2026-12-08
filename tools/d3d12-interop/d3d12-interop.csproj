@@ -11,6 +11,7 @@
   <ItemGroup>
     <Compile Include="../../FFXIVLumina/Native/D3D12.cs" />
     <Compile Include="../../FFXIVLumina/Native/D3D11.cs" />
+    <Compile Include="../../FFXIVLumina/Native/D3D11Views.cs" />
     <Compile Include="../../FFXIVLumina/Native/D3DCompiler.cs" />
     <Compile Include="../../FFXIVLumina/Native/Fsr4.cs" />
     <Compile Include="../../FFXIVLumina/Native/Fsr4Pass.cs" />

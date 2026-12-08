@@ -1,4 +1,4 @@
-// Lumina FSR 4: the game's inputs, render size, into the textures shared with the D3D12 device (Native/Fsr4Pass.cs).
+// Lumina FSR 4: copies the game's inputs, render size, into the textures shared with the D3D12 device.
 // Velocity: the game's RTM+0x650 is previous UV - current UV of the render size, already without the jitter
 // (the game takes the jitter delta from the matrices, Lumina's included); FSR gets it scaled by the render size.
 
