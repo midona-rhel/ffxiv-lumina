@@ -10,8 +10,7 @@
 //                 through group memory.
 //   BLOOM_PASS 2  D(i-1) -> D(i): the same 13-tap filter with bilinear taps.
 //   BLOOM_PASS 3  U(i) = lerp(D(i), tent3x3(U(i+1)), BLOOM_RADIUS), from level 5 up to 1 (U6 = D6).
-// No threshold: the whole image is convolved; composite.hlsli takes BLOOM_STRENGTH of the light out of the image and
-// puts it back spread, so energy is kept.
+// Weight bloom and material glare before filtering so both use the same mip chain.
 
 #include "composite.hlsli"
 
@@ -74,7 +73,11 @@ void CSMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint index : S
         material += weight * MaterialGlare[q];
         s += weight * Quads[q];
     }
-    Dst[p] = float4(s.rgb / s.w + material / 16.0, 1.0);
+    float3 regular = s.rgb / s.w;
+    float3 glare = material / 16.0;
+    float3 glow = BLOOM_DEBUG == 2 ? regular + glare
+        : regular * BLOOM_STRENGTH + glare * BLOOM_GLARE_STRENGTH;
+    Dst[p] = float4(glow, 1.0);
 }
 
 #elif BLOOM_PASS == 2
