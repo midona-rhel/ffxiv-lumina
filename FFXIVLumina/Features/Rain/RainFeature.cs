@@ -553,7 +553,7 @@ internal sealed unsafe class RainFeature : Feature
         arg.Constants.Haze.Z = arg.Fog != 0 ? 1 : 0;
         // the float tunables (RAIN_VISIBILITY …) for the compute and pixel shaders, around the callback
         var bound = manager.Params.PushBind(context, ParamsBindKey) & manager.Params.PushBindCompute(context, ParamsBindKey);
-        var pushed = bound && PushWrapped(context, Key, &Run, arg);
+        var pushed = bound && RenderHook.PushCallback(context, Key, &Run, arg, resetState: true);
         manager.Params.PushUnbind(context, ParamsUnbindKey);
         manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
         if (!pushed)
@@ -731,24 +731,6 @@ internal sealed unsafe class RainFeature : Feature
 
     /// <summary>RenderHook.PushCallback with flag bit 0: the executor resets its state cache after the callback, so
     /// later draws re-bind what we changed (VS resources included, which D3D11State does not save).</summary>
-    private static bool PushWrapped<T>(nint context, uint key, delegate* unmanaged<void*, void> fn, in T arg)
-        where T : unmanaged
-    {
-        var ctx = (Context*)context;
-        ctx->SortKey = key;
-        var a = (T*)ctx->AllocateCommand((ulong)sizeof(T));
-        var cmd = (RenderCommandCallback*)ctx->AllocateCommand((ulong)sizeof(RenderCommandCallback));
-        if (a == null || cmd == null)
-            return false;
-        *a = arg;
-        cmd->Type = RenderCommandType.Callback;
-        cmd->Function = fn;
-        cmd->Argument = a;
-        cmd->Flags = 1;
-        ctx->PushBackCommand(cmd);
-        return true;
-    }
-
     private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + KernelOffsets.Texture.Srv) != 0;
 
     private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);

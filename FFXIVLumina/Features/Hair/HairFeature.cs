@@ -28,8 +28,7 @@ namespace FFXIVLumina.Features.Hair;
 ///
 /// Callbacks (type 0xE, Flags 0, state put back by D3D11State): the copy at C/3/0x2A; the opaque hair at C/3/0x5F0
 /// (after the lights, the SSS blur, SSGI and Skylighting) into RTM+0x58; the soft-edge layer (semitransparent G-buffer
-/// RTM+0x98.., view position +0x118) at C/5/0xFFFFF0, the end of stage 5, into RTM+0xD0 (see PushWrapped for why not
-/// flag bit 0).
+/// RTM+0x98.., view position +0x118) at C/5/0xFFFFF0, the end of stage 5, into RTM+0xD0.
 /// Debug views (HAIR_DEBUG) write the scene colour at C/6/0xFFFFE8, after the composites.
 /// </summary>
 internal sealed unsafe class HairFeature : Feature
@@ -47,8 +46,6 @@ internal sealed unsafe class HairFeature : Feature
     // ShadowManager: the per-character special-shadow cameras and their viewport share of the map
     private const int SpecialCameras = 32;
 
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
     private const uint FormatR16Unorm = 56, BindShaderResource = 8;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -95,13 +92,12 @@ internal sealed unsafe class HairFeature : Feature
         public Layer Layer;
     }
 
-    private readonly record struct Retired(nint Block, long Frame, long Tick);
 
     private static nint shadowManagerSlot;   // found once per session
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
-    private readonly List<Retired> retired = new();
+    private readonly GpuRetirement retired = new();
     private readonly HashSet<nint> readable = new();
     private readonly Matrix4x4[] shadow = new Matrix4x4[MaxCascades];
     private readonly float[] range = new float[MaxCascades];
@@ -239,7 +235,7 @@ internal sealed unsafe class HairFeature : Feature
         compiledSource = source;
         builtMap = size;
         var defines = manager.Defines.ToList();
-        build.Start(dev, () => (nint)Build(dev, source, path, defines, size.W, size.H), b => ReleaseBlock(b));
+        build.Start(dev, () => (nint)Build(dev, source, path, defines, size.W, size.H), b => GpuRetirement.ReleaseBlock(b, PipelineObjects));
     }
 
     private static (uint W, uint H) SpecialMapSize()
@@ -261,7 +257,7 @@ internal sealed unsafe class HairFeature : Feature
         }
         if (!Enabled)
         {
-            ReleaseBlock(built);
+            GpuRetirement.ReleaseBlock(built, PipelineObjects);
             return;
         }
         Retire(ref pipeline);
@@ -273,15 +269,7 @@ internal sealed unsafe class HairFeature : Feature
     {
         frame++;
         TakeBuild();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            ReleaseBlock(r.Block);
-            retired.RemoveAt(i);
-        }
+        retired.Collect(frame);
     }
 
     public override void Record(nint context)
@@ -465,7 +453,7 @@ internal sealed unsafe class HairFeature : Feature
                 d.Height = (uint)d.Constants.Size.W;
                 if (manager.Params.PushBind(context, DebugBindKey))
                 {
-                    PushWrapped(context, DebugKey, &Run, new Arg { Pipeline = pipeline, Debug = 1, Layer = d });
+                    RenderHook.PushCallback(context, DebugKey, &Run, new Arg { Pipeline = pipeline, Debug = 1, Layer = d });
                     manager.Params.PushUnbind(context, DebugUnbindKey);
                 }
             }
@@ -541,37 +529,19 @@ internal sealed unsafe class HairFeature : Feature
     {
         if (!manager.Params.PushBind(context, bindKey))
             return false;
-        var ok = PushWrapped(context, key, &Run, new Arg { Pipeline = pipeline, Layer = layer });
+        var ok = RenderHook.PushCallback(context, key, &Run, new Arg { Pipeline = pipeline, Layer = layer });
         manager.Params.PushUnbind(context, unbindKey);
         return ok;
     }
 
     private static bool PushCopy(nint context, nint destination, KernelTexture* source) =>
-        PushWrapped(context, CopyKey, &RunCopy, new CopyArg { Destination = destination, Source = source });
+        RenderHook.PushCallback(context, CopyKey, &RunCopy, new CopyArg { Destination = destination, Source = source });
 
     /// <summary>A type-0xE callback with Flags 0: the engine neither saves nor resets state around it, so each body
     /// puts back what it changes (D3D11State). Not flag bit 0 (SetDefaultState around the callback, caches invalidated
     /// after it): with that flag anywhere between stage 4 and the water's stage-9 draws, even a callback that draws
     /// nothing turns the water's surface white (flag 1 at C/5/0x5F0, C/5/0xFFFFF0 or C/6/0x10 does; flag 0 at
     /// C/5/0xFFFFF0 does not).</summary>
-    private static bool PushWrapped<T>(nint context, uint key, delegate* unmanaged<void*, void> fn, in T arg)
-        where T : unmanaged
-    {
-        var ctx = (Context*)context;
-        ctx->SortKey = key;
-        var a = (T*)ctx->AllocateCommand((ulong)sizeof(T));
-        var cmd = (RenderCommandCallback*)ctx->AllocateCommand((ulong)sizeof(RenderCommandCallback));
-        if (a == null || cmd == null)
-            return false;
-        *a = arg;
-        cmd->Type = RenderCommandType.Callback;
-        cmd->Function = fn;
-        cmd->Argument = a;
-        cmd->Flags = 0;
-        ctx->PushBackCommand(cmd);
-        return true;
-    }
-
     // camera objects found readable (cascade and special-shadow cameras live as long as the ShadowManager)
     private bool Readable(byte* camera)
     {
@@ -725,7 +695,7 @@ internal sealed unsafe class HairFeature : Feature
         }
         catch
         {
-            ReleaseBlock((nint)p);
+            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
             throw;
         }
     }
@@ -745,16 +715,8 @@ internal sealed unsafe class HairFeature : Feature
     private void Retire(ref Pipeline* p)
     {
         if (p != null)
-            retired.Add(new Retired((nint)p, frame, Environment.TickCount64));
+            retired.Add((nint)p, PipelineObjects, frame);
         p = null;
-    }
-
-    private static void ReleaseBlock(nint block)
-    {
-        var objects = (nint*)block;
-        for (var i = 0; i < PipelineObjects; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
     }
 
     private void ReadDebugMode()
@@ -773,11 +735,6 @@ internal sealed unsafe class HairFeature : Feature
     {
         build.Dispose();
         Retire(ref pipeline);
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            ReleaseBlock(r.Block);
-        retired.Clear();
+        retired.Drain(lastRecordTick);
     }
 }
