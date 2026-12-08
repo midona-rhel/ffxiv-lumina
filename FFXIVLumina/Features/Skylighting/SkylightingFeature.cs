@@ -182,7 +182,6 @@ internal sealed unsafe class SkylightingFeature : Feature
             log.Error($"skylight: {e.Message}");
             return FirstLine(e.Message);
         }
-        ReadDebugMode();
         return null;
     }
 
@@ -201,7 +200,6 @@ internal sealed unsafe class SkylightingFeature : Feature
 
     public override void ShadersChanged()
     {
-        ReadDebugMode();
         if (!Enabled)
             return;
         try
@@ -260,6 +258,7 @@ internal sealed unsafe class SkylightingFeature : Feature
     /// <summary>Main thread, before the game's render update: the grid's next origin and the shots it needs.</summary>
     public override void Update()
     {
+        debugMode = manager.DebugMode(this, "SKYLIGHT_DEBUG");
         frame++;
         TakeBuild();
         var now = Environment.TickCount64;
@@ -718,12 +717,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         for (var i = 0; i < count; i++)
             D3DCompiler.Release(objects[i]);
         NativeMemory.Free((void*)block);
-    }
-
-    private void ReadDebugMode()
-    {
-        var t = manager.Tunables(this).FirstOrDefault(x => x.Name == "SKYLIGHT_DEBUG");
-        debugMode = t == null ? 0 : (int)MathF.Round(manager.Value(this, t));
     }
 
     private static string FirstLine(string text)

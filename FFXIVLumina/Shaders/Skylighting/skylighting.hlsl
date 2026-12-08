@@ -229,9 +229,8 @@ float SkyVisibility(float3 p, float3 n)
 
 float4 PSApply(float4 position : SV_Position) : SV_Target
 {
-#if SKYLIGHT_DEBUG == 3
-    return float4(1, 1, 0, 1);
-#else
+    if (SKYLIGHT_DEBUG == 3)
+        return float4(1, 1, 0, 1);
     int2 pixel = int2(position.xy);
     float3 v = tViewPosition.Load(int3(pixel, 0)).xyz;
     if (!IsSurface(v))
@@ -243,7 +242,6 @@ float4 PSApply(float4 position : SV_Position) : SV_Target
     if (vis >= 0.999)
         discard;
     return float4(1, 1, SKYLIGHT_MIN_VISIBILITY + (1.0 - SKYLIGHT_MIN_VISIBILITY) * vis, 1);
-#endif
 }
 
 #elif SKY_PASS == PASS_DEBUG
@@ -259,23 +257,25 @@ float4 PSDebug(float4 position : SV_Position) : SV_Target
         return float4(0.5, 0, 0.5, 1);
     float3 n = normalize(g0.xyz * 2.0 - 1.0);
     float3 p = ToWorld(v);
-#if SKYLIGHT_DEBUG == 4
-    uint bw, bh;
-    tBed.GetDimensions(bw, bh);
-    float bed = tBed.Load(int3(int2((p.xz * g_Bed.xy + g_Bed.zw) * bw), 0));
-    if (bw < 2 || bed < -9000.0)
-        return float4(0.3 * DEBUG_SCALE.xxx, 1);
-    float dy = p.y - bed;
-    return float4(DEBUG_SCALE * (abs(dy) < 0.75 ? float3(0, 1, 0) : dy < 0 ? float3(1, 0, 0) : float3(0, 0, 1)), 1);
-#elif SKYLIGHT_DEBUG == 2
-    float seen = CaptureVisible(tCapture, p + n * 0.3);
-    if (seen < 0)
-        return float4(0, 0, DEBUG_SCALE, 1);
-    return float4(DEBUG_SCALE * (0.1 + 0.9 * seen).xxx, 1);
-#else
+    if (SKYLIGHT_DEBUG == 4)
+    {
+        uint bw, bh;
+        tBed.GetDimensions(bw, bh);
+        float bed = tBed.Load(int3(int2((p.xz * g_Bed.xy + g_Bed.zw) * bw), 0));
+        if (bw < 2 || bed < -9000.0)
+            return float4(0.3 * DEBUG_SCALE.xxx, 1);
+        float dy = p.y - bed;
+        return float4(DEBUG_SCALE * (abs(dy) < 0.75 ? float3(0, 1, 0) : dy < 0 ? float3(1, 0, 0) : float3(0, 0, 1)), 1);
+    }
+    if (SKYLIGHT_DEBUG == 2)
+    {
+        float seen = CaptureVisible(tCapture, p + n * 0.3);
+        if (seen < 0)
+            return float4(0, 0, DEBUG_SCALE, 1);
+        return float4(DEBUG_SCALE * (0.1 + 0.9 * seen).xxx, 1);
+    }
     float b = SKYLIGHT_MIN_VISIBILITY + (1.0 - SKYLIGHT_MIN_VISIBILITY) * SkyVisibility(p, n);
     return float4(DEBUG_SCALE * b.xxx, 1);
-#endif
 }
 
 #endif

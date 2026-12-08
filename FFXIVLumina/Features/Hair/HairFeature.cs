@@ -178,7 +178,6 @@ internal sealed unsafe class HairFeature : Feature
                 return "the game's ShadowManager was not found (game patch?): hair light stays off";
             }
         }
-        ReadDebugMode();
         try
         {
             StartBuild();
@@ -201,7 +200,6 @@ internal sealed unsafe class HairFeature : Feature
 
     public override void ShadersChanged()
     {
-        ReadDebugMode();
         if (!Enabled)
             return;
         TryStartBuild();
@@ -275,6 +273,7 @@ internal sealed unsafe class HairFeature : Feature
 
     public override void Record(nint context)
     {
+        debugMode = manager.DebugMode(this, "HAIR_DEBUG");
         if (pipeline == null)
             return;
         var rtm = RenderTargetManager.Instance();
@@ -717,12 +716,6 @@ internal sealed unsafe class HairFeature : Feature
         if (p != null)
             retired.Add((nint)p, PipelineObjects, frame);
         p = null;
-    }
-
-    private void ReadDebugMode()
-    {
-        var t = manager.Tunables(this).FirstOrDefault(x => x.Name == "HAIR_DEBUG");
-        debugMode = t == null ? 0 : (int)MathF.Round(manager.Value(this, t));
     }
 
     private static string FirstLine(string text)
