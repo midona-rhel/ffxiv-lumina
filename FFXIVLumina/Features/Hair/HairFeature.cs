@@ -3,13 +3,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
@@ -51,16 +48,16 @@ internal sealed unsafe class HairFeature : Feature
     // ShadowManager: the per-character special-shadow cameras and their viewport share of the map
     private const int SpecialCameras = 32;
 
-    private const uint FormatR16Unorm = 56, BindShaderResource = 8;
+    private const uint FormatR16Unorm = 56;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
     {
-        public nint Vs, Apply, Debug, BlendAdd, BlendReplace, DepthOff, Rasterizer, Constants, MapCopy, MapCopySrv;
         public uint MapWidth, MapHeight;   // the copy's size (RTM+0x138's when built)
+        public nint Vs, Apply, Debug, BlendAdd, BlendReplace, DepthOff, Rasterizer, Constants, MapCopy, MapCopySrv;
     }
 
-    private const int PipelineObjects = 10;
+    private const int PipelineHeader = 8;   // MapWidth and MapHeight come before the object pointers
 
     /// <summary>cbuffer HairFrame.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -100,34 +97,25 @@ internal sealed unsafe class HairFeature : Feature
 
     private static nint shadowManagerSlot;   // found once per session
 
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly GpuRetirement retired = new();
     private readonly HashSet<nint> readable = new();
     private readonly Matrix4x4[] shadow = new Matrix4x4[MaxCascades];
     private readonly float[] range = new float[MaxCascades];
-    private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
-    private Pipeline* pipeline;
-    private string? compiledSource;   // the source the pipeline was built, or is being built, from
-    private (uint W, uint H) builtMap;   // the special-shadow map size the pipeline's copy was built, or is being built, for
-    private string? compileError;
+    // The variant is the special-shadow map's size, packed as width << 16 | height. The pipeline holds a copy of it.
+    private ShaderProgram<Pipeline> program = null!;
     private string state = "";
     private int debugMode;
     private int cascades;
     private int sunCharacterCameras;
     private float specialTexelMm, specialWidthM;
     private bool boxInView;
-    private long frame;
-    private long lastRecordTick;
 
-    public HairFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
-        manager.Profiler.Add("hair", "C/3 Lumina hair map copy", CopyKey - 1, CopyKey + 1);
-        manager.Profiler.Add("hair", "C/3 Lumina hair", OpaqueBindKey - 1, OpaqueUnbindKey + 1);
-        manager.Profiler.Add("hair", "C/5 Lumina hair edges", EdgeBindKey - 1, EdgeUnbindKey + 1);
-        manager.Profiler.Add("hair", "C/6 Lumina hair debug view", DebugBindKey - 1, DebugUnbindKey + 1);
+        program = AddShaders<Pipeline>(ShaderFile, Build, offset: PipelineHeader);
+        Host.Profiler.Add("hair", "C/3 Lumina hair map copy", CopyKey - 1, CopyKey + 1);
+        Host.Profiler.Add("hair", "C/3 Lumina hair", OpaqueBindKey - 1, OpaqueUnbindKey + 1);
+        Host.Profiler.Add("hair", "C/5 Lumina hair edges", EdgeBindKey - 1, EdgeUnbindKey + 1);
+        Host.Profiler.Add("hair", "C/6 Lumina hair debug view", DebugBindKey - 1, DebugUnbindKey + 1);
     }
 
     public override string Id => "hair";
@@ -136,7 +124,6 @@ internal sealed unsafe class HairFeature : Feature
     // while thick hair, and hair with the head behind it, stays dark. The thickness comes from the game's own shadow
     // map of your character.
     public override string Summary => "Lets sunlight shine through thin hair.";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     public override string Status
     {
@@ -144,17 +131,17 @@ internal sealed unsafe class HairFeature : Feature
         {
             if (!Enabled)
                 return "off";
-            if (pipeline == null)
-                return compileError == null ? "on; compiling the shaders" : $"on; shaders failed: {compileError}";
+            if (program.Current == null)
+                return program.Error == null ? "on; compiling the shaders" : $"on; shaders failed: {program.Error}";
             var text = $"on; {state}";
-            return compileError == null ? text : $"{text}; last recompile failed (old shaders kept): {compileError}";
+            return program.Error == null ? text : $"{text}; last recompile failed (old shaders kept): {program.Error}";
         }
     }
 
     public override object? DebugState => new
     {
         state,
-        compileError,
+        compileError = program.Error,
         debugMode,
         cascades,
         sunCharacterCameras,
@@ -167,8 +154,6 @@ internal sealed unsafe class HairFeature : Feature
 
     protected override string? OnEnable()
     {
-        compiledSource = null;
-        compileError = null;
         state = "waiting for the first frame";
         if (shadowManagerSlot == 0)
         {
@@ -179,106 +164,28 @@ internal sealed unsafe class HairFeature : Feature
             }
             catch (Exception e)
             {
-                log.Warning($"hair: ShadowManager signature not found ({e.Message})");
+                Log.Warning($"hair: ShadowManager signature not found ({e.Message})");
                 return "the game's ShadowManager was not found (game patch?): hair light stays off";
             }
         }
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            log.Error($"hair: {e.Message}");
-            return FirstLine(e.Message);
-        }
+        program.Request(SpecialMapSize());   // the base class rebuilds this size after shader changes
         return null;
     }
 
-    protected override void OnDisable()
-    {
-        build.Cancel();
-        Retire(ref pipeline);
-        compiledSource = null;
-        compileError = null;
-    }
-
-    public override void ShadersChanged()
-    {
-        if (!Enabled)
-            return;
-        TryStartBuild();
-    }
-
-    private void TryStartBuild()
-    {
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            log.Error($"hair: cannot read the shaders, keeping the previous pipeline: {e.Message}");
-        }
-    }
-
-    // builds on a worker (PipelineBuild) for the source and the special-shadow map size now; the old pipeline, or none,
-    // is used until TakeBuild swaps the new one in
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        var size = SpecialMapSize();
-        if (source == compiledSource && size == builtMap)
-            return;
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        var dev = (nint)device->D3D11Forwarder;
-        compiledSource = source;
-        builtMap = size;
-        var defines = manager.Defines.ToList();
-        build.Start(dev, () => (nint)Build(dev, source, path, defines, size.W, size.H), b => GpuRetirement.ReleaseBlock(b, PipelineObjects));
-    }
-
-    private static (uint W, uint H) SpecialMapSize()
+    // the special-shadow map's allocated size, packed as the pipeline's variant
+    private static int SpecialMapSize()
     {
         var rtm = RenderTargetManager.Instance();
         var map = rtm == null ? null : *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SpecialShadow);
-        return map == null ? (0, 0) : (map->AllocatedWidth, map->AllocatedHeight);
+        return map == null ? 0 : Pack(map->AllocatedWidth, map->AllocatedHeight);
     }
 
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            log.Error(pipeline == null ? $"hair: build failed: {error}" : $"hair: rebuild failed, keeping the previous pipeline: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            GpuRetirement.ReleaseBlock(built, PipelineObjects);
-            return;
-        }
-        Retire(ref pipeline);
-        pipeline = (Pipeline*)built;
-        compileError = null;
-    }
-
-    public override void Update()
-    {
-        frame++;
-        TakeBuild();
-        retired.Collect(frame);
-    }
+    private static int Pack(uint width, uint height) => (int)((width & 0xFFFF) << 16 | (height & 0xFFFF));
 
     public override void Record(nint context)
     {
-        debugMode = manager.DebugMode(this, "HAIR_DEBUG");
+        debugMode = Host.DebugMode(this, "HAIR_DEBUG");
+        var pipeline = program.Current;
         if (pipeline == null)
             return;
         var rtm = RenderTargetManager.Instance();
@@ -299,9 +206,8 @@ internal sealed unsafe class HairFeature : Feature
         if (map->AllocatedWidth != pipeline->MapWidth || map->AllocatedHeight != pipeline->MapHeight)
         {
             // the shadow resolution changed: a pipeline with a copy of the new size is built on a worker
-            if (builtMap != (map->AllocatedWidth, map->AllocatedHeight))
-                TryStartBuild();
-            state = build.Pending ? "resizing the map copy: nothing added" : "could not size the map copy: nothing added";
+            state = program.Request(Pack(map->AllocatedWidth, map->AllocatedHeight)) == BuildState.Building
+                ? "resizing the map copy: nothing added" : "could not size the map copy: nothing added";
             return;
         }
         var tiles = (int)Math.Clamp(atlas->AllocatedHeight / atlas->AllocatedWidth, 1, MaxCascades);
@@ -456,14 +362,13 @@ internal sealed unsafe class HairFeature : Feature
                                                rh != 0 ? rh : scene->ActualHeight);
                 d.Width = (uint)d.Constants.Size.Z;
                 d.Height = (uint)d.Constants.Size.W;
-                if (manager.Params.PushBind(context, DebugBindKey))
+                if (Host.Params.PushBind(context, DebugBindKey))
                 {
                     RenderHook.PushCallback(context, DebugKey, &Run, new Arg { Pipeline = pipeline, Debug = 1, Layer = d });
-                    manager.Params.PushUnbind(context, DebugUnbindKey);
+                    Host.Params.PushUnbind(context, DebugUnbindKey);
                 }
             }
         }
-        lastRecordTick = Environment.TickCount64;
         state = $"{opaque.Value.Width}×{opaque.Value.Height}, character map {specialWidthM:0.0} m at " +
                 $"{specialTexelMm:0.0} mm/texel, {cascades} cascades" +
                 (edges ? $", soft edges {edge!.Value.Width}×{edge.Value.Height}" : ", no soft-edge layer") +
@@ -531,10 +436,10 @@ internal sealed unsafe class HairFeature : Feature
 
     private bool PushLayer(nint context, uint bindKey, uint key, uint unbindKey, in Layer layer)
     {
-        if (!manager.Params.PushBind(context, bindKey))
+        if (!Host.Params.PushBind(context, bindKey))
             return false;
-        var ok = RenderHook.PushCallback(context, key, &Run, new Arg { Pipeline = pipeline, Layer = layer });
-        manager.Params.PushUnbind(context, unbindKey);
+        var ok = RenderHook.PushCallback(context, key, &Run, new Arg { Pipeline = program.Current, Layer = layer });
+        Host.Params.PushUnbind(context, unbindKey);
         return ok;
     }
 
@@ -645,94 +550,47 @@ internal sealed unsafe class HairFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    // worker thread (PipelineBuild): touches no feature, manager or game state (the map size is read by StartBuild)
-    private static Pipeline* Build(nint dev, string source, string path, List<(string Name, string Value)> defines,
-                                   uint mapWidth, uint mapHeight)
+    // Runs on a worker thread, so it must not touch the feature or game memory. The map size comes in as the variant.
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
+        p->Vs = s.Vertex("VSFull", ("HAIR_PASS", "1"));
+        p->Apply = s.Pixel("PSApply", ("HAIR_PASS", "1"));
+        p->Debug = s.Pixel("PSDebug", ("HAIR_PASS", "2"));
+
+        // LightDiffuse += ours (RGB; R11G11B10 has no alpha)
+        var blend = new D3D11.BlendDesc
         {
-            p->Vs = Shader(dev, source, path, defines, 1, "VSFull", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->Apply = Shader(dev, source, path, defines, 1, "PSApply", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->Debug = Shader(dev, source, path, defines, 2, "PSDebug", "ps_5_0", D3D11.CreatePixelShaderIndex);
-
-            // LightDiffuse += ours (RGB; R11G11B10 has no alpha)
-            var blend = new D3D11.BlendDesc
+            Rt0 = new D3D11.RenderTargetBlendDesc
             {
-                Rt0 = new D3D11.RenderTargetBlendDesc
-                {
-                    BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendOne, BlendOp = D3D11.BlendOpAdd,
-                    SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
-                    WriteMask = 0x7,
-                },
-            };
-            p->BlendAdd = Check(D3D11.CreateBlendState(dev, blend, out var hr), hr, "CreateBlendState");
-            blend.Rt0 = new D3D11.RenderTargetBlendDesc
-            {
-                BlendEnable = 0, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendZero, BlendOp = D3D11.BlendOpAdd,
-                SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendZero, BlendOpAlpha = D3D11.BlendOpAdd,
-                WriteMask = 0xF,
-            };
-            p->BlendReplace = Check(D3D11.CreateBlendState(dev, blend, out hr), hr, "CreateBlendState");
-            var depth = new D3D11.DepthStencilDesc
-            {
-                DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
-                FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
-                BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
-            };
-            p->DepthOff = Check(D3D11.CreateDepthStencilState(dev, depth, out hr), hr, "CreateDepthStencilState");
-            var raster = new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 };
-            p->Rasterizer = Check(D3D11.CreateRasterizerState(dev, raster, out hr), hr, "CreateRasterizerState");
-            p->Constants = Check(D3D11.CreateConstantBuffer(dev, (uint)sizeof(Constants), out hr), hr, "CreateBuffer");
-
-            // the copy of the special-shadow map, at its size now (Record rebuilds when the shadow resolution changes)
-            if (mapWidth != 0 && mapHeight != 0)
-            {
-                p->MapCopy = Check(D3D11.CreateTexture2D(dev, mapWidth, mapHeight, FormatR16Unorm,
-                                                         BindShaderResource, out hr), hr, "CreateTexture2D");
-                p->MapCopySrv = Check(D3D11.CreateShaderResourceView(dev, p->MapCopy, out hr), hr,
-                                      "CreateShaderResourceView");
-                p->MapWidth = mapWidth;
-                p->MapHeight = mapHeight;
-            }
-            return p;
-        }
-        catch
+                BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendOne, BlendOp = D3D11.BlendOpAdd,
+                SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
+                WriteMask = 0x7,
+            },
+        };
+        p->BlendAdd = s.Blend(blend);
+        blend.Rt0 = new D3D11.RenderTargetBlendDesc
         {
-            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
-            throw;
+            BlendEnable = 0, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendZero, BlendOp = D3D11.BlendOpAdd,
+            SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendZero, BlendOpAlpha = D3D11.BlendOpAdd,
+            WriteMask = 0xF,
+        };
+        p->BlendReplace = s.Blend(blend);
+        p->DepthOff = s.DepthStencil(new D3D11.DepthStencilDesc
+        {
+            DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
+            FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
+            BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
+        });
+        p->Rasterizer = s.Rasterizer(new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 });
+        p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
+
+        // the copy of the special-shadow map, at the size the variant gives (Record rebuilds when it changes)
+        uint mapWidth = (uint)s.Variant >> 16, mapHeight = (uint)s.Variant & 0xFFFF;
+        if (mapWidth != 0 && mapHeight != 0)
+        {
+            (p->MapCopy, p->MapCopySrv, _) = Gpu.Texture(mapWidth, mapHeight, FormatR16Unorm, uav: false);
+            p->MapWidth = mapWidth;
+            p->MapHeight = mapHeight;
         }
-    }
-
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> features, int pass,
-                               string entry, string target, int createIndex)
-    {
-        var defines = features.Append(("HAIR_PASS", pass.ToString())).ToList();
-        var code = D3DCompiler.Compile(source, path, entry, target, defines, out var messages)
-                   ?? throw new InvalidOperationException($"{entry} (pass {pass}): {messages}");
-        return Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");
-    }
-
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add((nint)p, PipelineObjects, frame);
-        p = null;
-    }
-
-    private static string FirstLine(string text)
-    {
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
-    }
-
-    public override void Dispose()
-    {
-        build.Dispose();
-        Retire(ref pipeline);
-        retired.Drain(lastRecordTick);
     }
 }

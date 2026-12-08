@@ -48,11 +48,14 @@ internal abstract unsafe class Feature : IDisposable
     /// <param name="autoBuild">True: built when the feature is switched on and after every shader change, and freed
     /// when it is switched off. False: the feature calls Request itself.</param>
     /// <param name="variantDefines">Extra defines for each variant, if one file is built in several ways.</param>
+    /// <param name="offset">Where the object pointers start in <typeparamref name="T"/>, in bytes. Put plain data, such
+    /// as sizes, before it.</param>
     protected ShaderProgram<T> AddShaders<T>(string file, ShaderProgram<T>.Builder build, bool autoBuild = true,
-                                             Func<int, IEnumerable<(string Name, string Value)>>? variantDefines = null)
+                                             Func<int, IEnumerable<(string Name, string Value)>>? variantDefines = null,
+                                             int offset = 0)
         where T : unmanaged
     {
-        var program = new ShaderProgram<T>(this, file, build, autoBuild, variantDefines);
+        var program = new ShaderProgram<T>(this, file, build, autoBuild, variantDefines, offset);
         programs.Add(program);
         return program;
     }
@@ -135,10 +138,11 @@ internal abstract unsafe class Feature : IDisposable
         return $"{Id} off. {Status}";
     }
 
-    /// <summary>Null when started, else why not.</summary>
-    protected abstract string? OnEnable();
+    /// <summary>Runs when the feature is switched on. Returns null if it started, or why it could not.</summary>
+    protected virtual string? OnEnable() => null;
 
-    protected abstract void OnDisable();
+    /// <summary>Runs when the feature is switched off.</summary>
+    protected virtual void OnDisable() { }
 
     /// <summary>One line on its current state.</summary>
     public virtual string Status => Enabled ? "on" : "off";
