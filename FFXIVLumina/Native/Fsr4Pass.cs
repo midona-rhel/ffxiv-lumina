@@ -146,7 +146,7 @@ internal static unsafe class Fsr4Pass
         hr = ((delegate* unmanaged<nint, nint, ulong, int>)c4[147])(p->Context11, p->Fence11, toD3D12);
         if (hr < 0)
             return Fail(p, hr);
-        ((delegate* unmanaged<nint, void>)D3D12.Vtbl(context11)[111])(context11);   // submit the inputs and the signal now
+        // no Flush: the wait below is queued after the signal in the same context, so D3D11 submits them in order
         p->Value = toD3D12;
         hr = ((delegate* unmanaged<nint, nint, ulong, int>)qv[15])(p->Queue, p->Fence, toD3D12);
         if (hr < 0)

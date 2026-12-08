@@ -16,25 +16,30 @@ namespace FFXIVLumina.Features.Fsr4;
 /// <summary>
 /// FSR 4 in place of the game's FSR 1, through the AMD driver (Native/Native.Fsr4.cs) on a D3D12 device next to the game's
 /// (Native/Fsr4Pass.cs). Runs while the game's upscaler is FSR and its 3D resolution is below 100%, so the game renders
-/// at the lower size; the game's own FSR 1 still runs, its result is overwritten.
+/// at the lower size.
 /// - Jitter: the game jitters only for DLSS, never with FSR 1 (checked at every AA setting and scale). Just before
 ///   RenderView records the main view, the jittered projection (Camera+0x50) gets FSR's Halton offset in M31 / M32;
-///   the previous projection the game keeps (+0xE0) then has last frame's, so its velocity carries the jitter delta,
-///   which fsr4pack.hlsl removes.
-/// - Inputs at E/0 + 1 (after the game's upscale and its copy to RTM+0x370, before the UI): the game's FSR 1 input
-///   (tone mapped, after its AA: RTM+0x258 with FXAA, RTM+0x690 with TSCMAA, stage D of a frame dump), the depth copy
-///   RTM+0x88 and velocity RTM+0x650, packed into the shared textures (fsr4pack.hlsl).
-/// - Output: FSR 4 writes a texture of RTM+0x370's format; it is copied over RTM+0x370, which the UI then draws on.
-/// FXAA is the better AA setting: TSCMAA is temporal and smooths the jitter FSR needs.
+///   the previous projection the game keeps (+0xE0) then has last frame's. The game's velocity comes out without the
+///   jitter (its jitter delta is taken from the matrices): adding the delta back made a still image 4× noisier.
+/// - Input: all of stage D (bloom, tone map, colour filter, AA, FSR 1, the copy to RTM+0x370) is one sort key,
+///   0xCDFFFFFF, and the game's FSR 1 writes its display-size result back over RTM+0x258 and RTM+0x68, so nothing
+///   holds the render-size image by the end of it. After the main view is recorded, the game's dispatches and copies
+///   at that key after its last draw (FXAA, or the colour filter with edge smoothing off: FSR 1 and the copy of its
+///   result) become no-ops (<see cref="DisableGameUpscale"/>), which also saves their GPU time. Lumina's callback at
+///   0xCDFFFFFF runs after them (the engine's sort is stable), with the tone mapped render-size image in RTM+0x258.
+///   It packs that, the depth copy RTM+0x88 and velocity RTM+0x650 into the shared textures (fsr4pack.hlsl) and runs
+///   FSR 4.
+/// - Output: FSR 4 writes a texture of RTM+0x370's format; at E/0 + 1, before the UI, it is copied over RTM+0x370.
+/// Edge smoothing off is the better game setting: with FXAA, FSR 4 gets an image FXAA has already softened.
 /// </summary>
 internal sealed unsafe class Fsr4Feature : Feature
 {
     private const string ShaderFile = "Fsr4/fsr4pack.hlsl";
-    private const uint Key = 0xCE000001;
+    private const uint CaptureKey = 0xCDFFFFFF, Key = 0xCE000001;
 
-    // RenderTargetManager: FSR 1 input with FXAA / with TSCMAA, the display image the UI draws on, depth copy,
-    // velocity, render size; Kernel::Texture: ID3D11Texture2D, SRV; Render::Camera: jittered projection
-    private const int RtmFxaaOut = 0x258, RtmTscmaaOut = 0x690, RtmDisplay = 0x370, RtmDepthCopy = 0x88, RtmVelocity = 0x650;
+    // RenderTargetManager: the tone mapped image (after FXAA if on), the display image the UI draws on, depth
+    // copy, velocity, render size; Kernel::Texture: ID3D11Texture2D, SRV; Render::Camera: jittered projection
+    private const int RtmImage = 0x258, RtmDisplay = 0x370, RtmDepthCopy = 0x88, RtmVelocity = 0x650;
     private const int RtmRenderSize = 0x428;
     private const int TextureD3D = 0x68, TextureSrv = 0x70;
     private const int CamProj = 0x50;
@@ -47,8 +52,7 @@ internal sealed unsafe class Fsr4Feature : Feature
     [StructLayout(LayoutKind.Sequential)]
     private struct PackConstants
     {
-        public uint Width, Height;
-        public float JitterDeltaU, JitterDeltaV;
+        public uint Width, Height, Pad0, Pad1;
     }
 
     /// <summary>The D3D12 pass and the D3D11 objects that fill its inputs.</summary>
@@ -85,53 +89,22 @@ internal sealed unsafe class Fsr4Feature : Feature
     private long frame, lastRecordTick, jitterIndex, lastRecordTimestamp;
     private bool jitterOn, reset = true;
     private (uint W, uint H) render;
-    private (float X, float Y) jitter, prevJitter;
+    private (float X, float Y) jitter;
     private object? formats;
-
-    /// <summary>Debug: which texture is the input ("auto" picks by the game's AA setting).</summary>
-    private string input = "auto";
-    /// <summary>Debug: take this frame's jitter delta out of the velocity (off: as the game wrote it).</summary>
-    private bool mvJitter = true;
 
     public Fsr4Feature(FeatureManager manager, IPluginLog log)
     {
         this.manager = manager;
         this.log = log;
-        manager.Profiler.Add("fsr4", "E Lumina FSR 4", Key - 1, Key + 1);
+        manager.Profiler.Add("fsr4", "D+E post chain and Lumina FSR 4", CaptureKey - 1, Key + 1);
     }
 
     public override string Id => "fsr4";
     public override string Title => "FSR 4";
     public override string Summary =>
         "AMD FSR 4 from the graphics driver in place of the game's FSR 1. Needs a Radeon RX 9000 or later, the game's " +
-        "upscaler set to FSR and 3D resolution below 100%; FXAA works better with it than TSCMAA.";
+        "upscaler set to FSR and 3D resolution below 100%.";
     public override string Status => Enabled ? $"{state}; render thread {cpuMicroseconds:0} µs" : "off";
-
-    public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
-    {
-        ["input"] = input,
-        ["mvjitter"] = mvJitter ? "on" : "off",
-    };
-
-    public override bool IsDebugSetting(string name) => true;
-
-    public override string? SetSetting(string name, string value)
-    {
-        switch (name)
-        {
-            case "input" when value is "auto" or "fxaa" or "tscmaa":
-                input = value;
-                return null;
-            case "input":
-                return "input: auto, fxaa, tscmaa";
-            case "mvjitter" when value is "on" or "off":
-                mvJitter = value == "on";
-                return null;
-            case "mvjitter":
-                return "mvjitter: on, off";
-        }
-        return $"{Id} has no setting {name}";
-    }
 
     public override object DebugState => new
     {
@@ -207,7 +180,6 @@ internal sealed unsafe class Fsr4Feature : Feature
         var camera = MainCamera();
         if (camera == null)
             return;
-        prevJitter = jitter;
         jitter = Native.Fsr4.Jitter(jitterIndex++, render.W, block->Pass->DisplayWidth);
         var proj = (float*)((byte*)camera + CamProj);
         proj[8] = 2 * jitter.X / render.W * proj[11];
@@ -256,8 +228,7 @@ internal sealed unsafe class Fsr4Feature : Feature
             return;
         }
 
-        var useTscmaa = input == "tscmaa" || (input == "auto" && gc->AntiAliasing == 0);
-        var color = *(KernelTexture**)(rtm + (useTscmaa ? RtmTscmaaOut : RtmFxaaOut));
+        var color = *(KernelTexture**)(rtm + RtmImage);
         var depth = *(KernelTexture**)(rtm + RtmDepthCopy);
         var velocity = *(KernelTexture**)(rtm + RtmVelocity);
         var display = *(KernelTexture**)(rtm + RtmDisplay);
@@ -269,7 +240,6 @@ internal sealed unsafe class Fsr4Feature : Feature
         var (outputFormat, outputW, outputH) = Describe(D3D(display));
         formats = new
         {
-            input = useTscmaa ? "RTM+0x690 (TSCMAA)" : "RTM+0x258 (FXAA)",
             inputDxgi = Describe(D3D(color)).Format, displayDxgi = outputFormat, displaySize = $"{outputW}x{outputH}",
         };
         var ffxOutput = outputFormat switch
@@ -332,12 +302,7 @@ internal sealed unsafe class Fsr4Feature : Feature
         var arg = new Arg
         {
             Block = block, Color = color, Depth = depth, Velocity = velocity, Display = display, FfxOutputFormat = ffxOutput,
-            Pack = new PackConstants
-            {
-                Width = renderW, Height = renderH,
-                JitterDeltaU = mvJitter ? (jitter.X - prevJitter.X) / renderW : 0,
-                JitterDeltaV = mvJitter ? (jitter.Y - prevJitter.Y) / renderH : 0,
-            },
+            Pack = new PackConstants { Width = renderW, Height = renderH },
             Dispatch = new Native.Fsr4.DispatchUpscale
             {
                 JitterX = jitter.X, JitterY = jitter.Y, MotionVectorScaleX = renderW, MotionVectorScaleY = renderH,
@@ -347,7 +312,12 @@ internal sealed unsafe class Fsr4Feature : Feature
                 ViewSpaceToMetersFactor = 1,
             },
         };
-        if (!RenderHook.PushCallback(context, Key, &Run, arg))
+        if (DisableGameUpscale((Context*)context) == 0)
+        {
+            state = "the game's upscale pass was not found in this frame";
+            return;
+        }
+        if (!RenderHook.PushCallback(context, CaptureKey, &Run, arg) || !RenderHook.PushCallback(context, Key, &Copy, arg))
         {
             state = "could not record (command memory)";
             return;
@@ -356,6 +326,55 @@ internal sealed unsafe class Fsr4Feature : Feature
         reset = false;
         lastRecordTick = Environment.TickCount64;
         state = $"on: {renderW}x{renderH} → {displayW}x{displayH}";
+    }
+
+    /// <summary>
+    /// Turns the game's dispatches and copies at <see cref="CaptureKey"/> that come after its last draw there into
+    /// no-ops (type 10: ExecuteCommands 0x140234B10 jumps from it straight to the next command, table 0x1402355F8), in
+    /// the main view's recorded entries; how many. The entries (Context::PushBackCommand
+    /// 0x140240CD0, GatherCommands 0x14023BEB0): per view at Ctx + view × 24 + 0x18 the first chunk, + 0x20 the
+    /// write position, + 0x2C the chunk count; a chunk is 0x4000 bytes of 16-byte {u32 key, cmd*} entries, 0x3FF of
+    /// them, and at + 0x3FF0 the next chunk.
+    /// </summary>
+    private static int DisableGameUpscale(Context* ctx)
+    {
+        var v = (byte*)ctx + KernelOffsets.MainView * 24 + 0x18;
+        byte* head = *(byte**)v, write = *(byte**)(v + 8);
+        var chunks = *(int*)(v + 0x14);
+        if (head == null || write == null || chunks <= 0 || chunks > 4096)
+            return 0;
+        var commands = new List<nint>();
+        var lastDraw = -1;
+        var chunk = head;
+        for (var c = 0; c < chunks && chunk != null; c++)
+        {
+            var last = write >= chunk && write < chunk + 0x4000;
+            var end = last ? (int)((write - chunk) / 16) : 0x3FF;
+            for (var i = 0; i < end; i++)
+            {
+                var e = chunk + i * 16;
+                var cmd = *(int**)(e + 8);
+                if (*(uint*)e != CaptureKey || cmd == null)
+                    continue;
+                if (*cmd == 5)   // Draw
+                    lastDraw = commands.Count;
+                commands.Add((nint)cmd);
+            }
+            if (last)
+                break;
+            chunk = *(byte**)(chunk + 0x3FF0);
+        }
+        var disabled = 0;
+        for (var i = lastDraw + 1; lastDraw >= 0 && i < commands.Count; i++)
+        {
+            var type = (int*)commands[i];
+            if (*type is 8 or 9 or 11)   // Dispatch, DispatchIndirect, CopySubresourceRegion
+            {
+                *type = 10;
+                disabled++;
+            }
+        }
+        return disabled;
     }
 
     private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
@@ -503,9 +522,30 @@ internal sealed unsafe class Fsr4Feature : Feature
             D3D11State.Restore(&saved, ctx);   // also unbinds the UAVs before D3D12 reads the textures
         }
 
-        if (Fsr4Pass.Run(p, ctx, &a->Dispatch, a->FfxOutputFormat))
-            D3D11.CopyTopLeft(ctx, display, p->Output11, p->DisplayWidth, p->DisplayHeight);
+        Fsr4Pass.Run(p, ctx, &a->Dispatch, a->FfxOutputFormat);
         Volatile.Write(ref lastCpuTicks, Stopwatch.GetTimestamp() - start);
+    }
+
+    /// <summary>At E/0 + 1: the output over the display image, after the game's (moved) copy to it.</summary>
+    [UnmanagedCallersOnly]
+    private static void Copy(void* argument)
+    {
+        try
+        {
+            var a = (Arg*)argument;
+            var p = a->Block->Pass;
+            var ctx = RenderHook.D3DContext();
+            var display = D3D(a->Display);
+            if (ctx == 0 || display == 0 || p->Failed != 0 || p->Frames == 0)
+                return;
+            var (_, w, h) = Describe(display);
+            if (w >= p->DisplayWidth && h >= p->DisplayHeight)
+                D3D11.CopyTopLeft(ctx, display, p->Output11, p->DisplayWidth, p->DisplayHeight);
+        }
+        catch (Exception e)
+        {
+            NativeGuard.Fault("fsr4", nameof(Copy), e);
+        }
     }
 
     public override void Dispose()
