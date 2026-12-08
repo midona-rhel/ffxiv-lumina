@@ -24,7 +24,7 @@ namespace FFXIVLumina.Features.SSGI;
 /// blur H + V, then a full-screen PS with additive blend into LightDiffuse's RTV. They are pushed in that order and stop
 /// at the first that cannot be pushed, so the apply never reads a texture this frame did not write. Its D3D objects are
 /// Lumina's own; they are re-created when the targets' allocated size changes, and anything a recorded callback may still
-/// use is released only after those callbacks have run (<see cref="RetireFrames"/>).
+/// use is released only after those callbacks have run.
 /// </summary>
 internal sealed unsafe class SsgiFeature : Feature
 {
@@ -45,8 +45,6 @@ internal sealed unsafe class SsgiFeature : Feature
     // Kernel::Texture: engine format at +0x58, SRV +0x70, RTV array +0x80 (8-byte stride).
 
     // Recorded in frame N, executed by the render thread during N+1 (RenderHook.Dispose): released objects wait longer.
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
 
     /// <summary>Shaders and states, in native memory: the render thread reads it through <see cref="Arg"/>.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -95,11 +93,10 @@ internal sealed unsafe class SsgiFeature : Feature
         public Constants Constants;
     }
 
-    private readonly record struct Retired(nint Block, int Offset, int Count, long Frame, long Tick);
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
-    private readonly List<Retired> retired = new();
+    private readonly GpuRetirement retired = new();
     private Pipeline* pipeline;
     private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
     private Targets* targets;
@@ -205,7 +202,7 @@ internal sealed unsafe class SsgiFeature : Feature
         compiledSource = source;
         var defines = manager.Defines.ToList();
         var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => ReleaseBlock(b, 0, PipelineObjects));
+        build.Start(device, () => (nint)Build(device, source, path, defines), b => GpuRetirement.ReleaseBlock(b, PipelineObjects, offset: 0));
     }
 
     private void TakeBuild()
@@ -222,7 +219,7 @@ internal sealed unsafe class SsgiFeature : Feature
         }
         if (!Enabled)
         {
-            ReleaseBlock(built, 0, PipelineObjects);
+            GpuRetirement.ReleaseBlock(built, PipelineObjects, offset: 0);
             return;
         }
         if (pipeline == null)
@@ -236,15 +233,7 @@ internal sealed unsafe class SsgiFeature : Feature
     {
         frame++;
         TakeBuild();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            Release(r);
-            retired.RemoveAt(i);
-        }
+        retired.Collect(frame);
     }
 
     public override void Record(nint context)
@@ -539,7 +528,7 @@ internal sealed unsafe class SsgiFeature : Feature
         }
         catch
         {
-            ReleaseBlock((nint)p, 0, PipelineObjects);
+            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects, offset: 0);
             throw;
         }
     }
@@ -573,7 +562,7 @@ internal sealed unsafe class SsgiFeature : Feature
         }
         catch
         {
-            ReleaseBlock((nint)t, 8, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, TargetObjects, offset: 8);
             throw;
         }
     }
@@ -598,25 +587,15 @@ internal sealed unsafe class SsgiFeature : Feature
     private void Retire(ref Pipeline* p)
     {
         if (p != null)
-            retired.Add(new Retired((nint)p, 0, PipelineObjects, frame, Environment.TickCount64));
+            retired.Add((nint)p, PipelineObjects, frame, offset: 0);
         p = null;
     }
 
     private void Retire(ref Targets* t)
     {
         if (t != null)
-            retired.Add(new Retired((nint)t, 8, TargetObjects, frame, Environment.TickCount64));
+            retired.Add((nint)t, TargetObjects, frame, offset: 8);
         t = null;
-    }
-
-    private static void Release(Retired r) => ReleaseBlock(r.Block, r.Offset, r.Count);
-
-    private static void ReleaseBlock(nint block, int offset, int count)
-    {
-        var objects = (nint*)(block + offset);
-        for (var i = 0; i < count; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
     }
 
     private void ReadDebugMode()
@@ -637,11 +616,6 @@ internal sealed unsafe class SsgiFeature : Feature
         build.Dispose();
         Retire(ref pipeline);
         Retire(ref targets);
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            Release(r);
-        retired.Clear();
+        retired.Drain(lastRecordTick);
     }
 }
