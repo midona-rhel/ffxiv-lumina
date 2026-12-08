@@ -2,19 +2,6 @@
 
 Turn each line into an issue once the repo is on GitHub.
 
-## Crash
-- `Features/EnvProbe/StaticFilter.cs:249-266`: Dispose frees the thunk page even when Restore's swap failed. If another plugin hooked the slot after us, it crashes on unload. Free the page only when the swap succeeded.
-
-## Crash (core review)
-- `Core/DrawConstants.cs:124-158`: after a failed guarded read the entry is cached anyway, and the next frame reads `ps` unguarded.
-- `Native/ShcdShaders.cs:293`: the cache is checked only by count, territory and flag, so it can hand out freed shader pointers that callers then write to.
-- `Core/RenderHook.cs:124`: the unload wait is a fixed 500 ms, not a render-thread fence.
-
-## Crash (weather and post review)
-- Dispose waits only if `lastRecordTick` is recent, but a partly failed Record never sets it, so callbacks can run on freed resources: `WetnessFeature.cs:613,1153`, `SkylightingFeature.cs:418,743`, `MotionBlurFeature.cs:405`, `SsgiFeature.cs:355`, `HairFeature.cs:449`.
-- `Fog/FogFeature.cs:136`: ShadersChanged swaps without checking that the slot still holds our shader (possible double release).
-- `Rain/RainFeature.cs:456,540` → `WetnessFeature.cs:548`: Wetness can bind a roof-map SRV that has already been released after a territory change.
-
 ## Bugs
 - `Core/FeatureManager.cs:390`: a faulted feature can be switched back on, and further faults are then ignored.
 - `Core/FeatureManager.cs:197,220`: a NaN or Inf tunable makes every later config save fail.
