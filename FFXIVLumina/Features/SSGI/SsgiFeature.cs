@@ -3,13 +3,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.SSGI;
@@ -24,7 +21,7 @@ namespace FFXIVLumina.Features.SSGI;
 /// blur H + V, then a full-screen PS with additive blend into LightDiffuse's RTV. They are pushed in that order and stop
 /// at the first that cannot be pushed, so the apply never reads a texture this frame did not write. Its D3D objects are
 /// Lumina's own; they are re-created when the targets' allocated size changes, and anything a recorded callback may still
-/// use is released only after those callbacks have run (<see cref="RetireFrames"/>).
+/// use is released only after those callbacks have run.
 /// </summary>
 internal sealed unsafe class SsgiFeature : Feature
 {
@@ -40,17 +37,11 @@ internal sealed unsafe class SsgiFeature : Feature
 
     // RenderTargetManager. Opaque LightDiffuse is +0x58;
     // +0xD0 is the semitransparent pass-1 LightDiffuse (T size), not what the composites of stage 6 read.
-    private const int RtmG0 = 0x20, RtmG1 = 0x28, RtmG2 = 0x30, RtmG4 = 0x40;
     // RTM+0x88: the opaque depth copy made at C/2/0xFFFFFF, reverse-Z, SRV R24_UNORM_X8.
-    private const int RtmLightDiffuse = 0x58, RtmDepthCopy = 0x88, RtmRenderSize = 0x428;
 
     // Kernel::Texture: engine format at +0x58, SRV +0x70, RTV array +0x80 (8-byte stride).
-    private const int TextureFormat = 0x58, TextureSrv = 0x70, TextureRtvs = 0x80;
-    private const uint FormatR11G11B10F = 0x2350, FormatD24S8 = 0x8250;
 
     // Recorded in frame N, executed by the render thread during N+1 (RenderHook.Dispose): released objects wait longer.
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
 
     /// <summary>Shaders and states, in native memory: the render thread reads it through <see cref="Arg"/>.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -58,8 +49,6 @@ internal sealed unsafe class SsgiFeature : Feature
     {
         public nint Prep, Trace, BlurH, BlurV, Vs, Ps, BlendAdd, BlendReplace, DepthOff, Rasterizer, Constants;
     }
-
-    private const int PipelineObjects = 11;
 
     /// <summary>The half-resolution textures (texture, SRV, UAV each), sized from the allocated full size:
     /// radiance R11G11B10F, view depth R32F, view normal RGBA8, GI + visibility and blur scratch RGBA16F.</summary>
@@ -73,8 +62,6 @@ internal sealed unsafe class SsgiFeature : Feature
         public nint Gi, GiSrv, GiUav;
         public nint Scratch, ScratchSrv, ScratchUav;
     }
-
-    private const int TargetObjects = 15;
 
     /// <summary>cbuffer SsgiFrame (112 bytes).</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -99,39 +86,28 @@ internal sealed unsafe class SsgiFeature : Feature
         public Constants Constants;
     }
 
-    private readonly record struct Retired(nint Block, int Offset, int Count, long Frame, long Tick);
 
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly List<Retired> retired = new();
-    private Pipeline* pipeline;
-    private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
+    private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
-    private string? compiledSource;
-    private string? compileError;
     private string state = "";
     private (uint, uint, int) stateShown;
     private int debugMode;
-    private long frame;
-    private long lastRecordTick;
 
-    public SsgiFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
+        program = AddShaders<Pipeline>(ShaderFile, Build);
         // Everything the game runs at C/3/0 (velocity, depth-history copy, its AO pass, DownScaleDepthNormalZ) sits
         // between the end of stage 2 and order 1; the profiler's own C/3/0 timestamps sort after it.
-        manager.Profiler.Add(null, "C/3/0 velocity + game AO", 0xC2FFFFFF, 0xC3000001);
-        manager.Profiler.Add("ssgi", "C/3 Lumina SSGI prep", PrepKey - 1, PrepKey + 1);
-        manager.Profiler.Add("ssgi", "C/3 Lumina SSGI trace", TraceKey - 1, TraceKey + 1);
-        manager.Profiler.Add("ssgi", "C/3 Lumina SSGI blur", BlurKey - 1, BlurKey + 1);
-        manager.Profiler.Add("ssgi", "C/3 Lumina SSGI apply", ApplyKey - 1, ApplyKey + 1);
+        Host.Profiler.Add(null, "C/3/0 velocity + game AO", 0xC2FFFFFF, 0xC3000001);
+        Host.Profiler.Add("ssgi", "C/3 Lumina SSGI prep", PrepKey - 1, PrepKey + 1);
+        Host.Profiler.Add("ssgi", "C/3 Lumina SSGI trace", TraceKey - 1, TraceKey + 1);
+        Host.Profiler.Add("ssgi", "C/3 Lumina SSGI blur", BlurKey - 1, BlurKey + 1);
+        Host.Profiler.Add("ssgi", "C/3 Lumina SSGI apply", ApplyKey - 1, ApplyKey + 1);
     }
 
     public override string Id => "ssgi";
     public override string Title => "SSGI";
     public override string Summary => "Adds light bounced off nearby surfaces.";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     public override string Status
     {
@@ -139,147 +115,63 @@ internal sealed unsafe class SsgiFeature : Feature
         {
             if (!Enabled)
                 return "off";
-            var text = $"on; {state}";
-            return compileError == null ? text : $"{text}; last recompile failed (old shaders kept): {compileError}";
+            if (program.Current == null && program.Error != null)
+                return $"on; shaders failed: {program.Error}";
+            var text = $"on; {(program.Current == null ? "compiling the shaders" : state)}";
+            return program.Error == null ? text : $"{text}; last recompile failed (old shaders kept): {program.Error}";
         }
     }
 
     public override object? DebugState => new
     {
         state,
-        compileError,
+        compileError = program.Error,
         debugMode,
-        pipeline = pipeline != null,
+        pipeline = program.Current != null,
         halfTargets = targets == null ? null : $"{targets->Width}×{targets->Height}",
-        retired = retired.Count,
         keys = $"0x{PrepKey:X8}..0x{ApplyKey:X8}",
     };
 
     protected override string? OnEnable()
     {
-        compiledSource = null;
-        compileError = null;
-        state = "compiling the shaders";
+        state = "waiting for the first frame";
         stateShown = default;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            log.Error($"ssgi: {e.Message}");
-            return FirstLine(e.Message);
-        }
-        ReadDebugMode();
         return null;
     }
 
-    protected override void OnDisable()
-    {
-        build.Cancel();
-        Retire(ref pipeline);
-        Retire(ref targets);
-        compiledSource = null;
-        compileError = null;
-    }
-
-    public override void ShadersChanged()
-    {
-        ReadDebugMode();
-        if (!Enabled)
-            return;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            log.Error($"ssgi: cannot read the shaders, keeping the previous ones: {e.Message}");
-        }
-    }
-
-    // compiles on a worker (PipelineBuild); the old pipeline, or none, is used until TakeBuild swaps the new one in
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        if (source == compiledSource)
-            return; // another feature switched or another feature's tunable changed: nothing of ours did
-        compiledSource = source;
-        var defines = manager.Defines.ToList();
-        var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => ReleaseBlock(b, 0, PipelineObjects));
-    }
-
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            if (pipeline == null)
-                state = $"shaders failed: {compileError}";
-            log.Error(pipeline == null ? $"ssgi: shaders failed: {error}" : $"ssgi: recompile failed, keeping the previous shaders: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            ReleaseBlock(built, 0, PipelineObjects);
-            return;
-        }
-        if (pipeline == null)
-            state = "waiting for the first frame";
-        Retire(ref pipeline);
-        pipeline = (Pipeline*)built;
-        compileError = null;
-    }
-
-    public override void Update()
-    {
-        frame++;
-        TakeBuild();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            Release(r);
-            retired.RemoveAt(i);
-        }
-    }
+    protected override void OnDisable() => Retire(ref targets, offset: 8);
 
     public override void Record(nint context)
     {
+        debugMode = Host.DebugMode(this, "SSGI_DEBUG");
+        var pipeline = program.Current;
         if (pipeline == null)
             return;
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var g0 = *(KernelTexture**)(rtm + RtmG0);
-        var g1 = *(KernelTexture**)(rtm + RtmG1);
-        var g2 = *(KernelTexture**)(rtm + RtmG2);
-        var g4 = *(KernelTexture**)(rtm + RtmG4);
-        var diffuse = *(KernelTexture**)(rtm + RtmLightDiffuse);
-        var depth = *(KernelTexture**)(rtm + RtmDepthCopy);
+        var g0 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
+        var g1 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G1);
+        var g2 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G2);
+        var g4 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G4);
+        var diffuse = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.Diffuse);
+        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
         if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g4) || !Ready(diffuse) || !Ready(depth)
-            || *(nint*)((byte*)diffuse + TextureRtvs) == 0)
+            || diffuse->MipRenderTargets == null)
         {
             state = "waiting for the render targets";
             return;
         }
         // The layout the notes describe; anything else means this build differs, and nothing is drawn.
-        var diffuseFormat = *(uint*)((byte*)diffuse + TextureFormat);
-        var depthFormat = *(uint*)((byte*)depth + TextureFormat);
-        if (diffuseFormat != FormatR11G11B10F || depthFormat != FormatD24S8)
+        var diffuseFormat = diffuse->TextureFormat;
+        var depthFormat = depth->TextureFormat;
+        if (diffuseFormat != TextureFormat.R11G11B10_FLOAT || depthFormat != TextureFormat.D24_UNORM_S8_UINT_3)
         {
-            state = $"RTM+0x58 format 0x{diffuseFormat:X} / +0x88 format 0x{depthFormat:X}, expected " +
-                    $"0x{FormatR11G11B10F:X} / 0x{FormatD24S8:X}: not drawing";
+            state = $"RTM+0x58 format 0x{(uint)diffuseFormat:X} / +0x88 format 0x{(uint)depthFormat:X}, expected " +
+                    $"0x{(uint)TextureFormat.R11G11B10_FLOAT:X} / 0x{(uint)TextureFormat.D24_UNORM_S8_UINT_3:X}: not drawing";
             return;
         }
         uint allocW = diffuse->AllocatedWidth, allocH = diffuse->AllocatedHeight;
@@ -290,7 +182,7 @@ internal sealed unsafe class SsgiFeature : Feature
             return;
         }
         // Render size under dynamic resolution; targets are allocated at display size.
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(diffuse->ActualWidth, allocW), Math.Min(diffuse->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -307,7 +199,7 @@ internal sealed unsafe class SsgiFeature : Feature
         uint halfAllocW = (allocW + 1) / 2, halfAllocH = (allocH + 1) / 2;
         if (targets == null || targets->Width != halfAllocW || targets->Height != halfAllocH)
         {
-            Retire(ref targets);
+            Retire(ref targets, offset: 8);
             try
             {
                 targets = CreateTargets(halfAllocW, halfAllocH);
@@ -350,7 +242,7 @@ internal sealed unsafe class SsgiFeature : Feature
                 DepthTerms = depthTerms,
             },
         };
-        var bound = manager.Params.PushBind(context, ParamsBindKey) & manager.Params.PushBindCompute(context, ParamsBindKey);
+        var bound = Host.Params.PushBind(context, ParamsBindKey) & Host.Params.PushBindCompute(context, ParamsBindKey);
         // in pass order, stopping at the first that fails: a later pass never runs on inputs this frame did not write
         var pushed = bound;
         arg.Pass = PassPrep;
@@ -361,8 +253,8 @@ internal sealed unsafe class SsgiFeature : Feature
         pushed = pushed && RenderHook.PushCallback(context, BlurKey, &Run, arg);
         arg.Pass = PassApply;
         pushed = pushed && RenderHook.PushCallback(context, ApplyKey, &Run, arg);
-        manager.Params.PushUnbind(context, ParamsUnbindKey);
-        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
+        Host.Params.PushUnbind(context, ParamsUnbindKey);
+        Host.Params.PushUnbindCompute(context, ParamsUnbindKey);
         if (!bound)
         {
             state = "could not bind the tunables buffer (LuminaParams)";
@@ -373,7 +265,6 @@ internal sealed unsafe class SsgiFeature : Feature
             state = "command memory full";
             return;
         }
-        lastRecordTick = Environment.TickCount64;
         var shown = (w, h, debugMode);
         if (shown != stateShown) // no string per frame
         {
@@ -383,7 +274,7 @@ internal sealed unsafe class SsgiFeature : Feature
         }
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     // ---- render thread ----
 
@@ -410,7 +301,7 @@ internal sealed unsafe class SsgiFeature : Feature
         var t = a->Targets;
         nint g0 = Srv(a->G0), g1 = Srv(a->G1), g2 = Srv(a->G2), g4 = Srv(a->G4);
         nint diffuse = Srv(a->LightDiffuse), depth = Srv(a->DepthCopy);
-        var rtvs = *(nint**)((byte*)a->LightDiffuse + TextureRtvs);
+        var rtvs = (nint*)a->LightDiffuse->MipRenderTargets;
         var diffuseRtv = rtvs == null ? 0 : rtvs[0];
         if (g0 == 0 || g1 == 0 || g2 == 0 || g4 == 0 || diffuse == 0 || depth == 0 || diffuseRtv == 0)
             return;
@@ -479,7 +370,7 @@ internal sealed unsafe class SsgiFeature : Feature
         }
     }
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     /// <summary>Inputs off first (a texture written in the previous dispatch is an input now), then outputs, inputs,
     /// shader, dispatch.</summary>
@@ -493,159 +384,58 @@ internal sealed unsafe class SsgiFeature : Feature
         D3D11.Dispatch(ctx, gx, gy, 1);
     }
 
-    // ---- main thread: creating and releasing ----
+    // ---- creating ----
 
-    private static nint Device3D()
+    // runs on a worker thread, so it must not touch the feature's fields
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
-
-    // worker thread (PipelineBuild): touches no feature or manager state
-    private static Pipeline* Build(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
+        p->Prep = s.Compute("CSPrep", ("SSGI_PASS", "1"));
+        p->Trace = s.Compute("CSTrace", ("SSGI_PASS", "2"));
+        p->BlurH = s.Compute("CSBlur", ("SSGI_PASS", "3"));
+        p->BlurV = s.Compute("CSBlur", ("SSGI_PASS", "4"));
+        p->Vs = s.Vertex("VSApply", ("SSGI_PASS", "5"));
+        p->Ps = s.Pixel("PSApply", ("SSGI_PASS", "5"));
+        var blend = new D3D11.BlendDesc
         {
-            p->Prep = Shader(device, source, path, defines, 1, "CSPrep", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Trace = Shader(device, source, path, defines, 2, "CSTrace", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->BlurH = Shader(device, source, path, defines, 3, "CSBlur", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->BlurV = Shader(device, source, path, defines, 4, "CSBlur", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Vs = Shader(device, source, path, defines, 5, "VSApply", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->Ps = Shader(device, source, path, defines, 5, "PSApply", "ps_5_0", D3D11.CreatePixelShaderIndex);
-
-            var blend = new D3D11.BlendDesc
+            Rt0 = new D3D11.RenderTargetBlendDesc
             {
-                Rt0 = new D3D11.RenderTargetBlendDesc
-                {
-                    BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendOne, BlendOp = D3D11.BlendOpAdd,
-                    SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
-                    WriteMask = 0xF,
-                },
-            };
-            p->BlendAdd = Check(D3D11.CreateBlendState(device, blend, out var hr), hr, "CreateBlendState");
-            blend.Rt0.BlendEnable = 0;
-            blend.Rt0.DestBlend = blend.Rt0.DestBlendAlpha = D3D11.BlendZero;
-            p->BlendReplace = Check(D3D11.CreateBlendState(device, blend, out hr), hr, "CreateBlendState");
-            var depth = new D3D11.DepthStencilDesc
-            {
-                DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF, // ALWAYS; stencil off
-                FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8, // KEEP, ALWAYS
-                BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
-            };
-            p->DepthOff = Check(D3D11.CreateDepthStencilState(device, depth, out hr), hr, "CreateDepthStencilState");
-            var raster = new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 }; // SOLID, NONE
-            p->Rasterizer = Check(D3D11.CreateRasterizerState(device, raster, out hr), hr, "CreateRasterizerState");
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(Constants), out hr), hr, "CreateBuffer");
-            return p;
-        }
-        catch
+                BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendOne, BlendOp = D3D11.BlendOpAdd,
+                SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
+                WriteMask = 0xF,
+            },
+        };
+        p->BlendAdd = s.Blend(blend);
+        blend.Rt0.BlendEnable = 0;
+        blend.Rt0.DestBlend = blend.Rt0.DestBlendAlpha = D3D11.BlendZero;
+        p->BlendReplace = s.Blend(blend);
+        p->DepthOff = s.DepthStencil(new D3D11.DepthStencilDesc
         {
-            ReleaseBlock((nint)p, 0, PipelineObjects);
-            throw;
-        }
+            DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF, // ALWAYS; stencil off
+            FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8, // KEEP, ALWAYS
+            BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
+        });
+        p->Rasterizer = s.Rasterizer(new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 }); // SOLID, NONE
+        p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
     }
-
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> features,
-                               int pass, string entry, string target, int createIndex)
-    {
-        var defines = features.Append(("SSGI_PASS", pass.ToString())).ToList();
-        var code = D3DCompiler.Compile(source, path, entry, target, defines, out var messages)
-                   ?? throw new InvalidOperationException($"{entry} (pass {pass}): {messages}");
-        return Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");
-    }
-
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
 
     private static Targets* CreateTargets(uint width, uint height)
     {
-        var device = Device3D();
         var t = (Targets*)NativeMemory.AllocZeroed((nuint)sizeof(Targets));
         t->Width = width;
         t->Height = height;
         try
         {
-            (t->Radiance, t->RadianceSrv, t->RadianceUav) = Texture(device, width, height, D3D11.FormatR11G11B10Float);
-            (t->Depth, t->DepthSrv, t->DepthUav) = Texture(device, width, height, D3D11.FormatR32Float);
-            (t->Normal, t->NormalSrv, t->NormalUav) = Texture(device, width, height, D3D11.FormatR8G8B8A8Unorm);
-            (t->Gi, t->GiSrv, t->GiUav) = Texture(device, width, height, D3D11.FormatR16G16B16A16Float);
-            (t->Scratch, t->ScratchSrv, t->ScratchUav) = Texture(device, width, height, D3D11.FormatR16G16B16A16Float);
+            (t->Radiance, t->RadianceSrv, t->RadianceUav) = Gpu.Texture(width, height, D3D11.FormatR11G11B10Float);
+            (t->Depth, t->DepthSrv, t->DepthUav) = Gpu.Texture(width, height, D3D11.FormatR32Float);
+            (t->Normal, t->NormalSrv, t->NormalUav) = Gpu.Texture(width, height, D3D11.FormatR8G8B8A8Unorm);
+            (t->Gi, t->GiSrv, t->GiUav) = Gpu.Texture(width, height, D3D11.FormatR16G16B16A16Float);
+            (t->Scratch, t->ScratchSrv, t->ScratchUav) = Gpu.Texture(width, height, D3D11.FormatR16G16B16A16Float);
             return t;
         }
         catch
         {
-            ReleaseBlock((nint)t, 8, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Targets>(8), offset: 8);
             throw;
         }
-    }
-
-    private static (nint Texture, nint Srv, nint Uav) Texture(nint device, uint width, uint height, uint format)
-    {
-        var texture = D3D11.CreateTexture2D(device, width, height, format,
-                                            D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out var hr);
-        if (texture == 0)
-            throw new InvalidOperationException($"CreateTexture2D {width}×{height} format {format}: hr 0x{hr:X8}");
-        var srv = D3D11.CreateShaderResourceView(device, texture, out hr);
-        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, texture, out hr);
-        if (srv == 0 || uav == 0)
-        {
-            D3DCompiler.Release(srv);
-            D3DCompiler.Release(texture);
-            throw new InvalidOperationException($"views of a {width}×{height} format {format} texture: hr 0x{hr:X8}");
-        }
-        return (texture, srv, uav);
-    }
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add(new Retired((nint)p, 0, PipelineObjects, frame, Environment.TickCount64));
-        p = null;
-    }
-
-    private void Retire(ref Targets* t)
-    {
-        if (t != null)
-            retired.Add(new Retired((nint)t, 8, TargetObjects, frame, Environment.TickCount64));
-        t = null;
-    }
-
-    private static void Release(Retired r) => ReleaseBlock(r.Block, r.Offset, r.Count);
-
-    private static void ReleaseBlock(nint block, int offset, int count)
-    {
-        var objects = (nint*)(block + offset);
-        for (var i = 0; i < count; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
-    }
-
-    private void ReadDebugMode()
-    {
-        var t = manager.Tunables(this).FirstOrDefault(x => x.Name == "SSGI_DEBUG");
-        debugMode = t == null ? 0 : (int)MathF.Round(manager.Value(this, t));
-    }
-
-    private static string FirstLine(string text)
-    {
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
-    }
-
-    /// <summary>After SetEnabled(false): waits until the callbacks recorded last have run, then releases everything.</summary>
-    public override void Dispose()
-    {
-        build.Dispose();
-        Retire(ref pipeline);
-        Retire(ref targets);
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            Release(r);
-        retired.Clear();
     }
 }

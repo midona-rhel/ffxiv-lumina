@@ -297,20 +297,24 @@ internal static unsafe class FrameDump
         {
             case 0:
             {
-                var n = *(int*)(cmd + 4);
+                var c = (RenderCommandSetTarget*)cmd;
+                var n = c->RenderTargetCount;
                 var rts = new List<string>();
                 for (var i = 0; i < 5; i++)
                 {
-                    var p = *(nint*)(cmd + 8 + i * 8);
+                    var p = (nint)c->RenderTargets[i].Value;
                     if (p != 0 || i < n)
                         rts.Add(labels.Target(p));
                 }
-                return $"n={n} RT=[{string.Join(", ", rts)}] DS={labels.Target(*(nint*)(cmd + 0x30))}";
+                return $"n={n} RT=[{string.Join(", ", rts)}] DS={labels.Target((nint)c->DepthBuffer)}";
             }
             case 1:
                 return $"rect=({*(int*)(cmd + 4)},{*(int*)(cmd + 8)},{*(int*)(cmd + 12)},{*(int*)(cmd + 16)})";
             case 4:
-                return $"flags={*(uint*)(cmd + 4)} color=({*(float*)(cmd + 8):0.###},{*(float*)(cmd + 12):0.###},{*(float*)(cmd + 16):0.###},{*(float*)(cmd + 20):0.###}) depth={*(float*)(cmd + 24)}";
+            {
+                var c = (RenderCommandClear*)cmd;
+                return $"flags={(uint)c->ClearFlags} color=({c->ColorR:0.###},{c->ColorG:0.###},{c->ColorB:0.###},{c->ColorA:0.###}) depth={c->ClearDepth}";
+            }
             case 5:
             case 6:
             case 7:
@@ -332,9 +336,12 @@ internal static unsafe class FrameDump
             case 0xD:
                 return $"+08={labels.Target(*(nint*)(cmd + 8))} +10={labels.Target(*(nint*)(cmd + 0x10))} +18={labels.Target(*(nint*)(cmd + 0x18))} +20={labels.Target(*(nint*)(cmd + 0x20))}";
             case 0xE:
-                return $"fn={ModuleInfo.Describe(*(nint*)(cmd + 8))} arg=0x{*(nint*)(cmd + 0x10):X} flags={*(uint*)(cmd + 0x18)}";
+            {
+                var c = (RenderCommandCallback*)cmd;
+                return $"fn={ModuleInfo.Describe((nint)c->Function)} arg=0x{(nint)c->Argument:X} flags={c->Flags}";
+            }
             case 0x13:
-                return $"list=0x{*(int*)(cmd + 4):X}";
+                return $"list=0x{((RenderCommandExecuteSubCommandList*)cmd)->ListIndex:X}";
             default:
                 return $"raw={*(ulong*)(cmd + 0):X16} {*(ulong*)(cmd + 8):X16} {*(ulong*)(cmd + 0x10):X16}";
         }

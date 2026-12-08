@@ -37,9 +37,6 @@ internal sealed unsafe class BloomFeature : Feature
     private const uint PsParamsBindKey = 0xCDFFFFFA, SlotUnbindKey = 0xCE000001;
 
     // RenderTargetManager: scene colour, stage-D entry, render size
-    private const int RtmSceneColor = 0x68, RtmStageD = 0x4D8, RtmRenderSize = 0x428;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRgba16F = 0x2460;
 
     private const int RetireFrames = 4;
     private const long RetireMilliseconds = 500;
@@ -84,7 +81,7 @@ internal sealed unsafe class BloomFeature : Feature
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
-    private readonly GameBloomSwitch gameSwitch = new();
+    private readonly GameBloomSwitch gameSwitch;
     private readonly List<Retired> retired = new();
     private readonly PipelineBuild build = new();
     private Pipeline* pipeline;
@@ -102,6 +99,7 @@ internal sealed unsafe class BloomFeature : Feature
     {
         this.manager = manager;
         this.log = log;
+        gameSwitch = new GameBloomSwitch(this);
         manager.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
     }
 
@@ -307,28 +305,28 @@ internal sealed unsafe class BloomFeature : Feature
 
     private bool Prepare(ref Arg arg)
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var color = *(KernelTexture**)(rtm + RtmStageD);
+        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
         if (color == null)
-            color = *(KernelTexture**)(rtm + RtmSceneColor);
-        if (color == null || *(nint*)((byte*)color + TextureSrv) == 0 || *(nint*)((byte*)color + TextureD3D) == 0)
+            color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var format = *(uint*)((byte*)color + TextureFormat);
-        if (format != FormatRgba16F)
+        var format = color->TextureFormat;
+        if (format != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"scene colour format 0x{format:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"scene colour format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
             return false;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
         if (w < 64 || h < 64)
@@ -387,7 +385,7 @@ internal sealed unsafe class BloomFeature : Feature
         nint top = 0;
         if (a->Run != 0)
         {
-            var color = *(nint*)((byte*)a->Color + TextureSrv);
+            var color = (nint)a->Color->D3D11ShaderResourceView;
             if (color != 0)
             {
                 Pyramid(ctx, a, color);
@@ -518,15 +516,15 @@ internal sealed unsafe class BloomFeature : Feature
 
     private static object? GameTargets()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
             return null;
         var result = new Dictionary<string, string>();
         foreach (var off in new[] { 0x68, 0x660, 0x658, 0x280, 0x288, 0x290, 0x298, 0x2A0, 0x2A8, 0x2B0, 0x260 })
         {
-            var t = *(KernelTexture**)(rtm + off);
+            var t = *(KernelTexture**)((byte*)rtm + off);
             result[$"RTM+0x{off:X}"] = t == null ? "-" :
-                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{*(uint*)((byte*)t + TextureFormat):X}";
+                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{(uint)t->TextureFormat:X}";
         }
         return result;
     }

@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using Dalamud.Plugin.Services;
 
 namespace FFXIVLumina.Core;
 
@@ -8,9 +10,87 @@ namespace FFXIVLumina.Core;
 /// shader files (a tab in the window, <c>/lumina &lt;id&gt; on|off|status</c>), and every replacement shader is compiled
 /// with FEATURE_&lt;ID&gt; = 1 or 0 for every feature, so a shader of one feature can use another's code when it is on.
 /// Everything here runs on the main thread; <see cref="Record"/> runs inside the main view's recording.
+/// <para>Lifecycle hooks, in the order they run:</para>
+/// <list type="bullet">
+/// <item><see cref="Setup"/>: once, when the feature is added. Register shaders here.</item>
+/// <item><see cref="OnEnable"/> and <see cref="OnDisable"/>: when the feature is switched on or off.</item>
+/// <item><see cref="OnReady"/>: when a new shader build is ready to use.</item>
+/// <item><see cref="Update"/> and <see cref="Record"/>: every frame.</item>
+/// <item><see cref="ShadersChanged"/>: after tunables or shader files change.</item>
+/// <item><see cref="Dispose"/>: when the plugin unloads.</item>
+/// </list>
+/// <para>The base class builds, rebuilds and frees whatever a feature registers through it. Freeing waits until the
+/// render thread is done with the objects.</para>
 /// </summary>
-internal abstract class Feature : IDisposable
+internal abstract unsafe class Feature : IDisposable
 {
+    private readonly List<IShaderProgram> programs = new();
+    private readonly List<GameShaderSwap> swaps = new();
+
+    /// <summary>The feature manager this feature belongs to. Set before <see cref="Setup"/> runs.</summary>
+    public FeatureManager Host { get; private set; } = null!;
+
+    public IPluginLog Log { get; private set; } = null!;
+
+    internal void Attach(FeatureManager manager, IPluginLog log)
+    {
+        Host = manager;
+        Log = log;
+        Setup();
+    }
+
+    /// <summary>Runs once, when the feature is added. Register shaders, game shader swaps and profiler ranges here.</summary>
+    protected virtual void Setup() { }
+
+    /// <summary>Registers the shaders this feature builds from one file.</summary>
+    /// <param name="file">The shader file. Its tunables become this feature's tunables.</param>
+    /// <param name="build">Makes the D3D objects. It runs on a worker thread.</param>
+    /// <param name="autoBuild">True: built when the feature is switched on and after every shader change, and freed
+    /// when it is switched off. False: the feature calls Request itself.</param>
+    /// <param name="variantDefines">Extra defines for each variant, if one file is built in several ways.</param>
+    protected ShaderProgram<T> AddShaders<T>(string file, ShaderProgram<T>.Builder build, bool autoBuild = true,
+                                             Func<int, IEnumerable<(string Name, string Value)>>? variantDefines = null)
+        where T : unmanaged
+    {
+        var program = new ShaderProgram<T>(this, file, build, autoBuild, variantDefines);
+        programs.Add(program);
+        return program;
+    }
+
+    /// <summary>Frees a block of D3D objects once the render thread is done with it, and sets the field to null.</summary>
+    /// <param name="offset">Where the object pointers start in the block, in bytes. Anything before it is plain data.</param>
+    protected void Retire<T>(ref T* block, int offset = 0) where T : unmanaged
+    {
+        RetireBlock((nint)block, GpuRetirement.Objects<T>(offset), offset);
+        block = null;
+    }
+
+    internal void RetireBlock(nint block, int count, int offset) =>
+        Host.Retirement.Add(block, count, Host.Frame, offset);
+
+    /// <summary>Releases one D3D object once the render thread is done with it.</summary>
+    internal void RetireObject(nint com) => Host.Retirement.AddObject(com, Host.Frame);
+
+    /// <summary>Lets this feature swap the game's .shcd shaders for its own. They are put back when it is disposed.</summary>
+    /// <param name="shcd">The game's shader files, by file name.</param>
+    /// <param name="dxbcSize">If set, only a game shader of this size is swapped. Another size means a different
+    /// game build or a mod.</param>
+    internal GameShaderSwap SwapGameShaders(string[] shcd, uint dxbcSize = 0)
+    {
+        var swap = new GameShaderSwap(this, shcd, null, dxbcSize);
+        swaps.Add(swap);
+        return swap;
+    }
+
+    /// <summary>Lets this feature swap game shaders that it finds itself. They are put back when it is disposed.</summary>
+    /// <param name="loaded">Lists the game shaders that are loaded right now.</param>
+    internal GameShaderSwap SwapGameShaders(Func<HashSet<nint>> loaded)
+    {
+        var swap = new GameShaderSwap(this, [], loaded, 0);
+        swaps.Add(swap);
+        return swap;
+    }
+
     /// <summary>Command word and config key, lower case ("water"); FEATURE_WATER in the shaders.</summary>
     public abstract string Id { get; }
 
@@ -20,7 +100,7 @@ internal abstract class Feature : IDisposable
     public abstract string Summary { get; }
 
     /// <summary>The shader files (relative to the plugin's Shaders folder) whose tunables this feature owns.</summary>
-    public virtual IReadOnlyList<string> TunableFiles => [];
+    public virtual IReadOnlyList<string> TunableFiles => programs.Select(p => p.File).Distinct().ToList();
 
     /// <summary>On when the plugin loads.</summary>
     public virtual bool DefaultOn => false;
@@ -35,13 +115,23 @@ internal abstract class Feature : IDisposable
         if (on)
         {
             var error = OnEnable();
+            foreach (var p in programs)
+                if (error == null && p.AutoBuild && p.Rebuild() == BuildState.Failed)
+                    error = p.Error ?? "shaders failed";
             if (error != null)
+            {
+                OnDisable();
+                foreach (var p in programs.Where(p => p.AutoBuild))
+                    p.Drop();
                 return $"{Id}: {error}";
+            }
             Enabled = true;
             return $"{Id} on. {Status}";
         }
         Enabled = false;
         OnDisable();
+        foreach (var p in programs.Where(p => p.AutoBuild))
+            p.Drop();
         return $"{Id} off. {Status}";
     }
 
@@ -72,8 +162,20 @@ internal abstract class Feature : IDisposable
     /// </summary>
     public virtual void DrawSettings(Action<string, string> set) { }
 
+    /// <summary>True when <see cref="DrawDebug"/> draws anything, so the window shows the Debug section.</summary>
+    public virtual bool HasDebugControls => false;
+
+    /// <summary>
+    /// Debug controls that are not shader debug views (maps, probes), drawn inside the feature's Debug section after its
+    /// debug views. Change a value only through <paramref name="set"/>, as in <see cref="DrawSettings"/>.
+    /// </summary>
+    public virtual void DrawDebug(Action<string, string> set) { }
+
     /// <summary>What the debug bridge shows for this feature (/feature?id=…): anything JSON-serialisable, or null.</summary>
     public virtual object? DebugState => null;
+
+    /// <summary>A new shader build is ready to use. Runs on the main thread, before <see cref="Update"/>.</summary>
+    protected virtual void OnReady() { }
 
     /// <summary>Every frame (Framework.Update).</summary>
     public virtual void Update() { }
@@ -85,4 +187,39 @@ internal abstract class Feature : IDisposable
     public virtual void ShadersChanged() { }
 
     public virtual void Dispose() { }
+
+    // ---- called by the feature manager: the base class's own work, then the feature's hook ----
+
+    internal void RunUpdate()
+    {
+        var ready = false;
+        foreach (var p in programs)
+            ready |= p.Take();
+        if (ready)
+            OnReady();
+        Update();
+    }
+
+    internal void RunShadersChanged()
+    {
+        if (Enabled)
+            foreach (var p in programs.Where(p => p.AutoBuild))
+                p.Rebuild();
+        ShadersChanged();
+    }
+
+    internal void RunDispose()
+    {
+        try
+        {
+            Dispose();
+        }
+        finally
+        {
+            foreach (var swap in swaps)
+                swap.Restore();
+            foreach (var p in programs)
+                p.Dispose();
+        }
+    }
 }

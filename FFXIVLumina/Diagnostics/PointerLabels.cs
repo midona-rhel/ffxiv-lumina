@@ -49,12 +49,12 @@ internal sealed unsafe class PointerLabels
             var path = handle->FileName.ToString();
             var name = path[(path.LastIndexOf('/') + 1)..].Replace(".shpk", "");
             Packages.Add($"#{i} {name}");
-            var pkg = (byte*)handle->ShaderPackage;
-            AddVector(pkg + KernelOffsets.PackageVs, name, "vs");
-            AddVector(pkg + KernelOffsets.PackagePs, name, "ps");
-            AddVector(pkg + KernelOffsets.PackageHs, name, "hs");
-            AddVector(pkg + KernelOffsets.PackageDs, name, "ds");
-            AddVector(pkg + KernelOffsets.PackageGs, name, "gs");
+            var pkg = handle->ShaderPackage;
+            AddVector((nint*)pkg->VertexShaders.Vector.First, (nint*)pkg->VertexShaders.Vector.Last, name, "vs");
+            AddVector((nint*)pkg->PixelShaders.Vector.First, (nint*)pkg->PixelShaders.Vector.Last, name, "ps");
+            AddVector((nint*)pkg->HullShaders.Vector.First, (nint*)pkg->HullShaders.Vector.Last, name, "hs");
+            AddVector((nint*)pkg->DomainShaders.Vector.First, (nint*)pkg->DomainShaders.Vector.Last, name, "ds");
+            AddVector((nint*)pkg->GeometryShaders.Vector.First, (nint*)pkg->GeometryShaders.Vector.Last, name, "gs");
         }
     }
 
@@ -100,10 +100,8 @@ internal sealed unsafe class PointerLabels
         }
     }
 
-    private void AddVector(byte* vector, string package, string kind)
+    private void AddVector(nint* begin, nint* end, string package, string kind)
     {
-        var begin = *(nint**)(vector + 8);
-        var end = *(nint**)(vector + 0x10);
         if (begin == null || end < begin || end - begin > 100_000)
             return;
         for (var i = 0; begin + i < end; i++)
@@ -113,10 +111,10 @@ internal sealed unsafe class PointerLabels
 
     private void IndexWaterRenderer()
     {
-        var manager = (byte*)Manager.Instance();
+        var manager = Manager.Instance();
         if (manager == null)
             return;
-        var water = manager + KernelOffsets.ManagerWaterRenderer;
+        var water = (byte*)&manager->WaterRenderer;
         foreach (var (offset, name) in new[] { (KernelOffsets.WaterHs, "WaterHS"), (KernelOffsets.WaterDs, "WaterDS"),
                      (KernelOffsets.RiverHs, "RiverHS"), (KernelOffsets.RiverDs, "RiverDS") })
         {
@@ -140,9 +138,8 @@ internal sealed unsafe class PointerLabels
         var device = Device.Instance();
         if (device != null && device->SwapChain != null)
         {
-            var sc = (byte*)device->SwapChain;
-            targets.TryAdd(*(nint*)(sc + 0x58), "SwapChain.BackBuffer");
-            targets.TryAdd(*(nint*)(sc + 0x60), "SwapChain.DepthStencil");
+            targets.TryAdd((nint)device->SwapChain->BackBuffer, "SwapChain.BackBuffer");
+            targets.TryAdd((nint)device->SwapChain->DepthStencil, "SwapChain.DepthStencil");
         }
     }
 }

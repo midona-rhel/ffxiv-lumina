@@ -74,7 +74,6 @@ float3 LocalLight(uint i, float3 rel, float3 toCam, float g)
     return light.ColourExponent.rgb * (att * PhasePeak(dot(travel, toCam), g));
 }
 
-#if VOL_DEBUG != 1
 #define VOL_BLOCK_DEPTH 4
 static const uint MaskWords = 32;
 groupshared float3 SliceLower[VOL_BLOCK_DEPTH], SliceUpper[VOL_BLOCK_DEPTH];
@@ -127,9 +126,6 @@ void GroupLights(uint3 block, uint lane, uint lightCount)
     }
     GroupMemoryBarrierWithGroupSync();
 }
-#else
-#define VOL_BLOCK_DEPTH 4
-#endif
 
 // Shift the sample depth each frame to cover the slice over time. All slices in a column use the same offset.
 float Jitter(uint3 id)
@@ -141,12 +137,10 @@ float Jitter(uint3 id)
 [numthreads(8, 8, VOL_BLOCK_DEPTH)]
 void CSLight(uint3 id : SV_DispatchThreadID, uint3 block : SV_GroupID, uint3 cell : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
-#if VOL_DEBUG != 1
     uint n = (uint)VolCounts.x;
     // Every thread must finish building the shared list, including threads past the edge of the grid.
-    if (n != 0 && VOL_LOCAL > 0.0)
+    if (VOL_DEBUG != 1 && n != 0 && VOL_LOCAL > 0.0)
         GroupLights(block, lane, n);
-#endif
     if (any(id >= (uint3)VolGrid.xyz))
         return;
     float2 uv = (id.xy + 0.5) / VolGrid.xy;
@@ -182,11 +176,9 @@ void CSLight(uint3 id : SV_DispatchThreadID, uint3 block : SV_GroupID, uint3 cel
 
     float vis = VolCascadeVisibility(tAtlas, sCompare, rel);
     float3 light = 0.0;
-#if VOL_DEBUG != 3
-    light += LUMINA_SUN.rgb * (vis * Phase(dot(-VolSunDir.xyz, toCam), g));
-#endif
-#if VOL_DEBUG != 1
-    if (n != 0 && VOL_LOCAL > 0.0)
+    if (VOL_DEBUG != 3)
+        light += LUMINA_SUN.rgb * (vis * Phase(dot(-VolSunDir.xyz, toCam), g));
+    if (VOL_DEBUG != 1 && n != 0 && VOL_LOCAL > 0.0)
     {
         float3 local = 0.0;
         uint wordCount = min((n + 31) / 32, MaskWords);
@@ -205,7 +197,6 @@ void CSLight(uint3 id : SV_DispatchThreadID, uint3 block : SV_GroupID, uint3 cel
             local += LocalLight(i, rel, toCam, g);
         light += local * VOL_LOCAL;
     }
-#endif
     float4 value = float4(light * sigma * 1000.0, vis);
     if (any(!isfinite(value)))
         value = float4(0.0, 0.0, 0.0, 1.0);

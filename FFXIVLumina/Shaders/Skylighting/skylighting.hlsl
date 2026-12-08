@@ -1,45 +1,27 @@
-// Lumina Skylighting: how much of the sky each BG pixel sees, from orthographic depth captures of the scenery taken
-// along sky directions around the camera, fed into the game's own sky-visibility channel so its ambient (diffuse SH and
-// the probe-modulated environment specular) is occluded under roofs, overhangs, trees and in canyons.
-//
-// The technique:
-// - An orthographic depth map of the static scenery is rendered along one sky direction d at a time, the directions
-//   following an R2 low-discrepancy sequence over a cone around the zenith (here: the game's own renderer draws BG and
-//   terrain into a capture view, Features/EnvProbe/CaptureViews.cs, aimed by TopDownCapture).
-// - A 3D grid of probes around the camera (scrolling: a probe keeps its texel while its cell stays in the window) tests
-//   each new map like a shadow map: V(d) = 1 if nothing in the map is between the probe and the sky along d. V·Y(d)
-//   (L1 spherical harmonics, the sample weighted by the cone's solid angle) is averaged per probe over the captures, so
-//   each probe holds the visible part of the sky as L1 SH. Probes entering the window start as the open sky.
-// - Per pixel: the 8 probes around the point (offset half a cell along the normal), those behind the surface nearly
-//   ignored (they sit inside the ground or wall), trilinear weights; the cosine-lobe irradiance of the probes' SH is
-//   divided by that of the open cone with the same normal (so an open wall keeps the game's ambient as it is), and
-//   remapped as Vmin + (1 − Vmin)·V.
-// Captures are amortised by SkylightingFeature: a burst when the probes are new or the camera has moved, then none
-// while the camera stays (only static scenery is captured, so converged probes stay right).
-//
-// Where it goes in: the game's BG composite (bg_composite/ps0, stage 6) scales each probe's ambient SH and the mode-0
-// environment specular by the G-buffer's baked per-object sky visibility G3.b, and blends towards its occluded ambient
-// colour (g_BGAmbientParameter.rgb) as G3.b falls. A full-screen pass at C/3/0x5E8 (after the sun-mask pass, which also
-// reads G3.b, and after SSGI) writes G3.b = min(G3.b, Vmin + (1 − Vmin)·V) with a MIN blend on blue only. Characters'
-// composite does not read G3 and is not affected. SSGI's AO multiplies on top in the composite; neither touches the other.
+// Depth captures sample the blocked sky at each probe. The game uses the
+// interpolated visibility to shade scenery in its ambient composite.
 
 // ## Skylighting
 // SKYLIGHT_MIN_VISIBILITY: share of the sky light still reaching fully covered surfaces (bounce off the surroundings)
 #define SKYLIGHT_MIN_VISIBILITY 0.15 // [0, 1] Changes how dark fully covered places get.
 // ## Debug
-// SKYLIGHT_DEBUG: 1 sky visibility as grey; 2 the last capture as a shadow map; 3 G3.b = 0 everywhere; 4 the zone bed map (TopDownCapture): green matches, red something above, blue pixel above, grey nothing baked
-#define SKYLIGHT_DEBUG 0 // [0, 4] 0 Off; 1 Sky visibility: Bright where the sky is visible.; 2 Last capture: Dark where something blocks the sky.; 3 No sky light: Removes the sky light everywhere.; 4 Ground map: Green where the ground map matches.
+#define SKYLIGHT_DEBUG 0 // [0, 4] 0 Off; 1 Applied skylight: Shows the ambient multiplier. White leaves ambient lighting at full strength.; 2 Last capture: Holds one sky capture until the view is reopened.; 3 No sky light: Removes the sky light everywhere.; 4 Ground map: Green where the ground map matches.
 
 // SKY_PASS is defined by SkylightingFeature per compiled entry point.
 #define PASS_UPDATE 1
 #define PASS_APPLY 2
 #define PASS_DEBUG 3
 
-// The probe grid (SkylightingFeature.Grid*, Cell*): 128 × 32 × 128 probes, 1.5 yalms apart horizontally, 2 vertically,
-// stored in one R32_UINT atlas: texel (x + 128·y, z + 128·band); band 0 = SH (c0, cx) as two halves, band 1 = (cy, cz),
-// band 2 = the number of captures averaged.
-static const int3 GRID = int3(128, 32, 128);
-static const float3 CELL = float3(1.5, 2.0, 1.5);
+// Match the grid dimensions and spacing in SkylightingFeature.
+static const int3 GRID = int3(128, 128, 128);
+static const int ATLAS_LAYERS_PER_ROW = 32;
+static const int PUBLISHED = 0;
+static const int PREVIOUS = 2;
+static const int WORKING = 4;
+static const int SAMPLE_COUNT = 6;
+static const float3 CELL = float3(3.0, 2.0, 3.0);
+static const float WARMUP_SAMPLES = 20.0;
+static const float SLOPE_BIAS = 1.0;      // capture pixels of slope allowance on top of BIAS
 static const float BIAS = 0.6;            // yalms: a probe this close behind the captured surface still counts as seeing
 static const float MAX_DEPTH = 4000.0;    // view depth beyond this is sky
 static const float Y0 = 0.282095, Y1 = 0.488603;
@@ -52,6 +34,7 @@ cbuffer SkyFrame : register(b0)
     float4 g_InvView1;
     float4 g_InvView2;
     float4 g_ViewT;      // xyz: the main view's translation row
+    float4 g_Camera;     // xyz: camera position in world space
     float4 g_CapRight;   // the capture camera: right, up, forward (it looks along forward = −d), eye position
     float4 g_CapUp;
     float4 g_CapForward;
@@ -62,8 +45,15 @@ cbuffer SkyFrame : register(b0)
     float4 g_Open;       // the open cone's SH (c0, cx, cy, cz)
     int4 g_Origin;       // xyz: the grid's first cell this update; w: 1 = a capture to add
     int4 g_OldOrigin;    // xyz: the grid's first cell at the previous update; w: 1 = reset every probe
-    uint4 g_Size;        // xy render size, z capture resolution, w most captures averaged per probe
+    uint4 g_Size;        // xy render size, z captures per batch
     float4 g_Bed;        // the bed map's uv = world.xz · xy + zw (debug view 4)
+    float4 g_OcclusionPixelScale;
+    float4 g_CaptureCentre;
+    float4 g_PreviousCaptureCentre;
+    float4 g_ProbeUpdate; // x fade blend, y publish flag, z first-capture flag
+    float4 g_DebugOptions;
+    row_major float4x4 g_RoofViewProjection;
+    float4 g_RoofDepthOptions; // x roof depth available, y reversed depth, z depth margin
 };
 
 float3 ToWorld(float3 v)
@@ -86,7 +76,8 @@ bool IsBg(float a)
 int2 Atlas(int3 cell, int band)
 {
     int3 t = cell & (GRID - 1);   // power-of-two sizes: a positive modulo for negative cells too
-    return int2(t.x + GRID.x * t.y, t.z + GRID.z * band);
+    return int2(t.x + GRID.x * (t.y % ATLAS_LAYERS_PER_ROW),
+                t.z + GRID.z * (t.y / ATLAS_LAYERS_PER_ROW + band * (GRID.y / ATLAS_LAYERS_PER_ROW)));
 }
 
 bool InGrid(int3 cell, int3 origin)
@@ -100,45 +91,50 @@ float4 Unpack(uint a, uint b)
     return float4(f16tof32(a), f16tof32(a >> 16), f16tof32(b), f16tof32(b >> 16));
 }
 
+uint2 Pack(float4 c)
+{
+    uint4 h = f32tof16(c);
+    return h.xz | (h.yw << 16);
+}
+
 // Cosine-lobe irradiance of L1 SH c around n (π·Y0·c0 + 2π/3·Y1·c1·n)
 float Irradiance(float4 c, float3 n)
 {
     return PI * Y0 * c.x + (2.0 * PI / 3.0) * Y1 * dot(c.yzw, n);
 }
 
-// Sky visibility for normal n from the probes' SH: their irradiance over the open cone's, faded to 1 where the open
-// cone barely reaches the normal (L1 of a cap is no good for downward normals; the game's own value stays there).
+// Use the total blocked fraction where directional irradiance is unreliable,
+// including on undersides with little direct exposure to the sky.
 float Visibility(float4 c, float3 n)
 {
     float open = Irradiance(g_Open, n);
     float up = Irradiance(g_Open, float3(0, 1, 0));
-    float ratio = saturate(Irradiance(c, n) / max(open, 1e-4));
-    return lerp(1.0, ratio, saturate(open / (0.4 * up)));
+    float blocked = saturate(c.x / g_Open.x);
+    float directional = saturate(Irradiance(c, n) / max(open, 0.25 * up));
+    return 1.0 - lerp(blocked, directional, smoothstep(0.25, 0.55, open / up));
 }
 
-// The capture's depth map as a shadow map: 1 = nothing between p and the sky along d (2×2 texels, filtered),
-// -1 = p is outside the capture.
+SamplerComparisonState sCapture : register(s0);
+
+// Compare the probe against the captured depth. A negative value marks an out-of-bounds probe.
 float CaptureVisible(Texture2D<float> depth, float3 p)
 {
     float3 r = p - g_CapEye.xyz;
     float2 v = float2(dot(r, g_CapRight.xyz), dot(r, g_CapUp.xyz));
-    float vz = -dot(r, g_CapForward.xyz);
     float2 ndc = v * g_CapProj.xy + g_CapProj.zw;
     if (any(abs(ndc) > 0.995))
         return -1;
-    float2 st = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * g_Size.z - 0.5;
-    int2 i = int2(floor(st));
-    float2 f = st - i;
-    float4 seen;
-    [unroll] for (int k = 0; k < 4; k++)
-    {
-        int2 o = int2(k & 1, k >> 1);
-        float z = depth.Load(int3(clamp(i + o, 0, int(g_Size.z) - 1), 0));
-        // reverse Z, finite far: a cleared texel (0) is the far plane, nothing there
-        float sz = (g_CapDepth.y - z * g_CapDepth.w) / (z * g_CapDepth.z - g_CapDepth.x);
-        seen[k] = vz >= sz - BIAS ? 1.0 : 0.0;
-    }
-    return lerp(lerp(seen.x, seen.y, f.x), lerp(seen.z, seen.w, f.x), f.y);
+    // Allow for slope as well as a fixed margin.
+    // - The capture looks down at a slant, up to 70 degrees from straight down.
+    // - One capture pixel then spans a range of depths on flat ground: its width times the slant.
+    // - Without this, flat ground hides behind its own neighbouring pixels and shows dark stripes.
+    uint width, height;
+    depth.GetDimensions(width, height);
+    float pixelYalms = 2.0 / (abs(g_CapProj.x) * width);
+    float slant = sqrt(saturate(1.0 - g_CapForward.y * g_CapForward.y)) / max(abs(g_CapForward.y), 0.2);
+    float vz = -dot(r, g_CapForward.xyz) + BIAS + SLOPE_BIAS * pixelYalms * slant;
+    float reference = (vz * g_CapDepth.x + g_CapDepth.y) / (vz * g_CapDepth.z + g_CapDepth.w);
+    return depth.SampleCmpLevelZero(sCapture, ndc * float2(0.5, -0.5) + 0.5, reference);
 }
 
 #if SKY_PASS == PASS_UPDATE
@@ -146,41 +142,67 @@ float CaptureVisible(Texture2D<float> depth, float3 p)
 Texture2D<float> tCapture : register(t0);
 RWTexture2D<uint> uProbes : register(u0);
 
-// One thread per probe (GRID.x·GRID.y × GRID.z): reset probes whose cell entered the window, add this capture.
 [numthreads(8, 8, 1)]
 void CSUpdate(uint3 id : SV_DispatchThreadID)
 {
-    int3 t = int3(id.x % GRID.x, id.x / GRID.x, id.y);
-    if (t.y >= GRID.y || t.z >= GRID.z)
-        return;
+    int3 t = int3(id.x, id.z, id.y);
     int3 cell = g_Origin.xyz + ((t - g_Origin.xyz) & (GRID - 1));
-    int2 a0 = Atlas(cell, 0), a1 = Atlas(cell, 1), a2 = Atlas(cell, 2);
-    float4 c;
-    float n;
-    if (g_OldOrigin.w != 0 || !InGrid(cell, g_OldOrigin.xyz))
-    {
-        c = g_Open;
-        n = 0;
-    }
-    else
-    {
-        c = Unpack(uProbes[a0], uProbes[a1]);
-        n = asfloat(uProbes[a2]);
-    }
+    int2 work0 = Atlas(cell, WORKING), work1 = Atlas(cell, WORKING + 1);
+    int2 countSlot = Atlas(cell, SAMPLE_COUNT);
+    bool keepHistory = g_OldOrigin.w == 0 && InGrid(cell, g_OldOrigin.xyz);
+    bool publish = g_ProbeUpdate.y != 0.0;
+    float4 c = 0;
+    float n = keepHistory ? asfloat(uProbes[countSlot]) : 0;
+    bool updated = !keepHistory;
     if (g_Origin.w != 0)
     {
-        float v = CaptureVisible(tCapture, (cell + 0.5) * CELL);
-        if (v >= 0)
+        float3 position = (cell + 0.5) * CELL;
+        if (g_ProbeUpdate.z != 0.0)
         {
-            float4 s = g_Dir.w * v * float4(Y0, Y1 * g_Dir.xyz);
-            // a running mean that starts from the open sky as if it had 3 samples, capped so it keeps following
-            n = min(n + 1, (float)g_Size.w);
-            c += (s - c) / (n + 3.0 * saturate(1.0 - n / 16.0));
+            // Reuse a full estimate until the probe enters the area near the player.
+            float3 offset = position - g_CaptureCentre.xyz;
+            float3 oldOffset = position - g_PreviousCaptureCentre.xyz;
+            bool approached = dot(offset, offset) < 64.0 * 64.0 && dot(oldOffset, oldOffset) >= 64.0 * 64.0;
+            if (n < g_Size.z || approached)
+            {
+                n = 0;
+                updated = true;
+            }
+        }
+        if (n < g_Size.z)
+        {
+            float v = CaptureVisible(tCapture, position);
+            if (v >= 0)
+            {
+                float4 s = g_Dir.w * (1.0 - v) * float4(Y0, Y1 * g_Dir.xyz);
+                if (n > 0)
+                    c = Unpack(uProbes[work0], uProbes[work1]);
+                n += 1;
+                c = lerp(c, s, rcp(n));
+                updated = true;
+            }
         }
     }
-    uProbes[a0] = f32tof16(c.x) | (f32tof16(c.y) << 16);
-    uProbes[a1] = f32tof16(c.z) | (f32tof16(c.w) << 16);
-    uProbes[a2] = asuint(n);
+    if (updated)
+    {
+        uint2 work = Pack(c);
+        uProbes[work0] = work.x;
+        uProbes[work1] = work.y;
+        uProbes[countSlot] = asuint(n);
+    }
+
+    if (publish || !keepHistory)
+    {
+        int2 current0 = Atlas(cell, PUBLISHED), current1 = Atlas(cell, PUBLISHED + 1);
+        // The visible estimates stay untouched until a whole batch has completed.
+        uProbes[Atlas(cell, PREVIOUS)] = keepHistory ? uProbes[current0] : 0;
+        uProbes[Atlas(cell, PREVIOUS + 1)] = keepHistory ? uProbes[current1] : 0;
+        if (publish && !updated)
+            c = Unpack(uProbes[work0], uProbes[work1]);
+        uint2 published = publish ? Pack(c * smoothstep(0.0, WARMUP_SAMPLES, n)) : 0;
+        uProbes[current0] = published.x;
+        uProbes[current1] = published.y;
+    }
 }
 
 #else   // full-screen passes
@@ -190,6 +212,7 @@ Texture2D<float4> tViewPosition : register(t1);
 Texture2D<uint> tProbes : register(t2);
 Texture2D<float> tCapture : register(t3);
 Texture2D<float> tBed : register(t4);
+Texture2D<float> tRoof : register(t5);
 
 void VSFull(uint vertex : SV_VertexID, out float4 position : SV_Position)
 {
@@ -197,59 +220,136 @@ void VSFull(uint vertex : SV_VertexID, out float4 position : SV_Position)
     position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
-// The probes' sky visibility at world point p with normal n; 1 outside the grid (faded over its outer 8 cells)
+float StandardRoofDepth(float z)
+{
+    return g_RoofDepthOptions.y != 0.0 ? 1.0 - z : z;
+}
+
+void RoofCoverage(float3 p, out float4 depths, out float4 covered)
+{
+    depths = 1.0;
+    covered = 0.0;
+    if (g_RoofDepthOptions.x == 0.0)
+        return;
+    float3 clip = mul(float4(p, 1), g_RoofViewProjection).xyz;
+    float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
+    if (any(uv <= 0.0) || any(uv >= 1.0) || clip.z <= 0.0 || clip.z >= 1.0)
+        return;
+    uint width, height;
+    tRoof.GetDimensions(width, height);
+    float2 texel = uv * float2(width, height) - 0.5;
+    int2 base = int2(floor(texel));
+    float2 f = frac(texel);
+    float margin = g_RoofDepthOptions.z;
+    float receiver = StandardRoofDepth(clip.z);
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        int2 offset = int2(k & 1, k >> 1);
+        float2 w = lerp(1.0 - f, f, float2(offset));
+        depths[k] = StandardRoofDepth(tRoof.Load(int3(clamp(base + offset, 0, int2(width, height) - 1), 0)));
+        covered[k] = w.x * w.y * smoothstep(margin, 3.0 * margin, receiver - depths[k]);
+    }
+}
+
+// Use the camera position for a smooth fade as the probe grid scrolls.
 float SkyVisibility(float3 p, float3 n)
 {
+    float3 distance = abs(p - g_Camera.xyz);
+    // Fade over the outer third of the volume. The atlas extends beyond that fade.
+    float reach = max(max(distance.x, distance.z) / 168.0, distance.y / 96.0);
+    if (reach >= 1.0)
+        return 1.0;
+
+    // Blend the 27 nearest probes with smooth weights, not just the 8 corners.
+    // - Each probe's weight falls off over one and a half cells.
+    // - This hides the cell grid, so slopes and eaves don't show blocks or streaks.
     float3 g = (p + n * 0.5 * CELL) / CELL - 0.5;
-    int3 base = int3(floor(g));
-    float3 f = g - base;
+    int3 base = int3(floor(g + 0.5));
+    float3 t = g - base;
+    float3 weights[3] = { 0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t) };
     float4 c = 0;
     float wsum = 0;
-    [unroll] for (int k = 0; k < 8; k++)
+    float blend = smoothstep(0.0, 1.0, g_ProbeUpdate.x);
+    float4 roofDepths, roofCoverage;
+    RoofCoverage(p, roofDepths, roofCoverage);
+    bool covered = any(roofCoverage > 0.0);
+    [unroll] for (int k = 0; k < 27; k++)
     {
-        int3 o = int3(k & 1, (k >> 1) & 1, k >> 2);
-        int3 cell = base + o;
+        int3 o = int3(k % 3, (k / 3) % 3, k / 9);
+        int3 cell = base + o - 1;
         if (!InGrid(cell, g_Origin.xyz))
             continue;
-        float3 tri = lerp(1.0 - f, f, float3(o));
-        float w = tri.x * tri.y * tri.z;
-        // a probe behind the surface is inside the ground or wall: it sees no sky, nearly ignored
-        w *= dot((cell + 0.5) * CELL - p, n) > 0 ? 1.0 : 0.02;
-        c += w * Unpack(tProbes.Load(int3(Atlas(cell, 0), 0)), tProbes.Load(int3(Atlas(cell, 1), 0)));
+        float w = weights[o.x].x * weights[o.y].y * weights[o.z].z;
+        // A probe across the surface may be inside the wall or ground.
+        float3 probe = (cell + 0.5) * CELL;
+        float side = dot(probe - p, n);
+        w *= lerp(0.02, 1.0, smoothstep(-0.5, 0.5, side));
+        if (covered)
+        {
+            // An open probe above the roof should contribute little to a surface underneath.
+            float probeDepth = StandardRoofDepth(mul(float4(probe, 1), g_RoofViewProjection).z);
+            float margin = g_RoofDepthOptions.z;
+            float acrossRoof = dot(roofCoverage, smoothstep(-margin, margin, roofDepths - probeDepth));
+            w *= lerp(1.0, 0.001, saturate(acrossRoof));
+        }
+        float4 published = Unpack(tProbes.Load(int3(Atlas(cell, PUBLISHED), 0)),
+                                  tProbes.Load(int3(Atlas(cell, PUBLISHED + 1), 0)));
+        if (blend < 1.0)
+        {
+            float4 previous = Unpack(tProbes.Load(int3(Atlas(cell, PREVIOUS), 0)),
+                                     tProbes.Load(int3(Atlas(cell, PREVIOUS + 1), 0)));
+            published = lerp(previous, published, blend);
+        }
+        c += w * published;
         wsum += w;
     }
     if (wsum < 1e-4)
-        return 1;
-    float3 edge = min(g - g_Origin.xyz, g_Origin.xyz + GRID - 1 - g);
-    float fade = saturate((min(min(edge.x, edge.z), edge.y * 2.0) - 2.0) / 8.0);
+        return 1.0;
+    float3 edge = min(g - g_Origin.xyz, g_Origin.xyz + GRID - 1 - g) * CELL;
+    float fade = 1.0 - smoothstep(2.0 / 3.0, 1.0, reach);
+    float boundary = min(min(edge.x, edge.z) / 56.0, edge.y / 32.0);
+    fade = min(fade, smoothstep(0.0, 1.0, boundary));
     return lerp(1.0, Visibility(c / wsum, n), fade);
+}
+
+float AmbientMultiplier(float2 aoPosition)
+{
+    int2 pixel = min(int2(aoPosition * g_OcclusionPixelScale.xy), int2(g_Size.xy) - 1);
+    float3 v = tViewPosition.Load(int3(pixel, 0)).xyz;
+    float4 g0 = tG0.Load(int3(pixel, 0));
+    if (!IsSurface(v) || !IsBg(g0.a))
+        return 1.0;
+    if (g_DebugOptions.x == 3)
+        return 0.0;
+    float visibility = SkyVisibility(ToWorld(v), normalize(g0.xyz * 2.0 - 1.0));
+    return lerp(SKYLIGHT_MIN_VISIBILITY, 1.0, visibility);
 }
 
 #if SKY_PASS == PASS_APPLY
 
 float4 PSApply(float4 position : SV_Position) : SV_Target
 {
-#if SKYLIGHT_DEBUG == 3
-    return float4(1, 1, 0, 1);
-#else
-    int2 pixel = int2(position.xy);
-    float3 v = tViewPosition.Load(int3(pixel, 0)).xyz;
-    if (!IsSurface(v))
+    float multiplier = AmbientMultiplier(position.xy);
+    if (multiplier >= 1.0)
         discard;
-    float4 g0 = tG0.Load(int3(pixel, 0));
-    if (!IsBg(g0.a))
-        discard;
-    float vis = SkyVisibility(ToWorld(v), normalize(g0.xyz * 2.0 - 1.0));
-    if (vis >= 0.999)
-        discard;
-    return float4(1, 1, SKYLIGHT_MIN_VISIBILITY + (1.0 - SKYLIGHT_MIN_VISIBILITY) * vis, 1);
-#endif
+    // The composite squares the AO channel before applying it to ambient light.
+    return float4(sqrt(multiplier), 1, 1, 1);
 }
 
 #elif SKY_PASS == PASS_DEBUG
 
 float4 PSDebug(float4 position : SV_Position) : SV_Target
 {
+    if (g_DebugOptions.x == 1)
+    {
+        float2 scale = g_OcclusionPixelScale.xy;
+        if (any(scale <= 0))
+            return 1.0;
+        // Inspect the same AO pixel that the lighting pass writes.
+        float2 aoPosition = floor(position.xy / scale) + 0.5;
+        return float4(AmbientMultiplier(aoPosition).xxx, 1);
+    }
+
     int2 pixel = int2(position.xy);
     float3 v = tViewPosition.Load(int3(pixel, 0)).xyz;
     if (!IsSurface(v))
@@ -259,23 +359,28 @@ float4 PSDebug(float4 position : SV_Position) : SV_Target
         return float4(0.5, 0, 0.5, 1);
     float3 n = normalize(g0.xyz * 2.0 - 1.0);
     float3 p = ToWorld(v);
-#if SKYLIGHT_DEBUG == 4
-    uint bw, bh;
-    tBed.GetDimensions(bw, bh);
-    float bed = tBed.Load(int3(int2((p.xz * g_Bed.xy + g_Bed.zw) * bw), 0));
-    if (bw < 2 || bed < -9000.0)
-        return float4(0.3 * DEBUG_SCALE.xxx, 1);
-    float dy = p.y - bed;
-    return float4(DEBUG_SCALE * (abs(dy) < 0.75 ? float3(0, 1, 0) : dy < 0 ? float3(1, 0, 0) : float3(0, 0, 1)), 1);
-#elif SKYLIGHT_DEBUG == 2
-    float seen = CaptureVisible(tCapture, p + n * 0.3);
-    if (seen < 0)
-        return float4(0, 0, DEBUG_SCALE, 1);
-    return float4(DEBUG_SCALE * (0.1 + 0.9 * seen).xxx, 1);
-#else
-    float b = SKYLIGHT_MIN_VISIBILITY + (1.0 - SKYLIGHT_MIN_VISIBILITY) * SkyVisibility(p, n);
-    return float4(DEBUG_SCALE * b.xxx, 1);
-#endif
+    if (g_DebugOptions.x == 4)
+    {
+        uint bw, bh;
+        tBed.GetDimensions(bw, bh);
+        float bed = tBed.Load(int3(int2((p.xz * g_Bed.xy + g_Bed.zw) * bw), 0));
+        if (bw < 2 || bed < -9000.0)
+            return float4(0.3 * DEBUG_SCALE.xxx, 1);
+        float dy = p.y - bed;
+        return float4(DEBUG_SCALE * (abs(dy) < 0.75 ? float3(0, 1, 0) : dy < 0 ? float3(1, 0, 0) : float3(0, 0, 1)), 1);
+    }
+    else if (g_DebugOptions.x == 2)
+    {
+        uint width, height;
+        tCapture.GetDimensions(width, height);
+        if (width == 0)
+            return float4(0, 0, DEBUG_SCALE, 1);
+        float seen = CaptureVisible(tCapture, p + n * 0.3);
+        if (seen < 0)
+            return float4(0, 0, DEBUG_SCALE, 1);
+        return float4(DEBUG_SCALE * (0.1 + 0.9 * seen).xxx, 1);
+    }
+    return 1.0;
 }
 
 #endif
