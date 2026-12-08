@@ -66,7 +66,7 @@ public sealed partial class Plugin : IDalamudPlugin
             features.Add(new Features.Rain.RainFeature(features, Log));
             features.Add(new Features.Wetness.WetnessFeature());
             features.Add(new Features.Hair.HairFeature());
-            features.Add(new Features.SkyReflect.SkyReflectFeature(features, Log));
+            features.Add(new Features.SkyReflect.SkyReflectFeature());
             window = new LuminaWindow(features, Log);
             renderHook = new RenderHook(Interop, Log);
             renderHook.MainViewRecorders += features.Record;
