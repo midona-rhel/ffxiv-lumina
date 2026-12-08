@@ -27,6 +27,7 @@ static const float3 CELL = float3(3.0, 2.0, 3.0);
 static const float3 NEAR_CELL = float3(1.5, 2.0, 1.5);
 static const float NEAR_SKIP = 18.0;   // yalms: matches MoveDistance in SkylightingFeature
 static const float WARMUP_SAMPLES = 20.0;
+static const float SLOPE_BIAS = 1.0;      // capture pixels of slope allowance on top of BIAS
 static const float BIAS = 0.6;            // yalms: a probe this close behind the captured surface still counts as seeing
 static const float MAX_DEPTH = 4000.0;    // view depth beyond this is sky
 static const float Y0 = 0.282095, Y1 = 0.488603;
@@ -131,7 +132,15 @@ float CaptureVisible(Texture2D<float> depth, float3 p)
     float2 ndc = v * g_CapProj.xy + g_CapProj.zw;
     if (any(abs(ndc) > 0.995))
         return -1;
-    float vz = -dot(r, g_CapForward.xyz) + BIAS;
+    // Allow for slope as well as a fixed margin.
+    // - The capture looks down at a slant, up to 70 degrees from straight down.
+    // - One capture pixel then spans a range of depths on flat ground: its width times the slant.
+    // - Without this, flat ground hides behind its own neighbouring pixels and shows dark stripes.
+    uint width, height;
+    depth.GetDimensions(width, height);
+    float pixelYalms = 2.0 / (abs(g_CapProj.x) * width);
+    float slant = sqrt(saturate(1.0 - g_CapForward.y * g_CapForward.y)) / max(abs(g_CapForward.y), 0.2);
+    float vz = -dot(r, g_CapForward.xyz) + BIAS + SLOPE_BIAS * pixelYalms * slant;
     float reference = (vz * g_CapDepth.x + g_CapDepth.y) / (vz * g_CapDepth.z + g_CapDepth.w);
     return depth.SampleCmpLevelZero(sCapture, ndc * float2(0.5, -0.5) + 0.5, reference);
 }
