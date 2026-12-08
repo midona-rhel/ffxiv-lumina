@@ -211,7 +211,8 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
         public Vector4 Face0, Face1, Face2, Face3, Face4, Face5;
     }
 
-    // up to KernelOffsets.Views.CaptureCount faces: their G0..G4 and depth (Kernel textures) and constants; then the relight
+    // Inputs for one frame's probe resolve and relight.
+    // - Holds up to KernelOffsets.Views.CaptureCount faces, each with G-buffer targets G0..G4, depth and constants.
 #pragma warning disable CS0649   // written through pointers
     private struct FrameArg
     {

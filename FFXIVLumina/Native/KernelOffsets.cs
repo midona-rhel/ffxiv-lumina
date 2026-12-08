@@ -81,12 +81,12 @@ internal static class KernelOffsets
         public const int ReferenceView = 0x1E0, ReferenceSubView = 0x1E4, Jitter = 0x206;
     }
 
-    // Render::Manager views beyond ClientStructs: the capture views Lumina borrows and the subview roles
+    // Render::Manager view fields missing from ClientStructs, used by the capture views Lumina borrows.
     public static class Views
     {
-        public const int Scenery = 12, Roof = 5;                 // subview indices: BG/terrain and the roof pass
+        public const int Scenery = 12, Roof = 5;                 // subview indices of the scenery and roof passes
         public const uint Enabled = 1, IncludeInCulling = 2;     // View/SubView flag bits
-        public const uint StaticObjects = 1;                     // mask table: static objects only (no characters)
+        public const uint StaticObjects = 1;                     // mask table value that draws static objects only, no characters
         public const int MaskTableLength = 0x20;
         public const uint DefaultCaptureMask = 7;                // mask table value of the unused capture views
         public const int CaptureCount = 3, GBufferTargets = 5;

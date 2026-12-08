@@ -49,10 +49,10 @@ cbuffer SkyFrame : register(b0)
     float4 g_OcclusionPixelScale;
     float4 g_CaptureCentre;
     float4 g_PreviousCaptureCentre;
-    float4 g_ProbeUpdate; // blend, publish, first capture
+    float4 g_ProbeUpdate; // x fade blend, y publish flag, z first-capture flag
     float4 g_DebugOptions;
     row_major float4x4 g_RoofViewProjection;
-    float4 g_RoofDepthOptions; // available, reverse Z, depth margin
+    float4 g_RoofDepthOptions; // x roof depth available, y reversed depth, z depth margin
 };
 
 float3 ToWorld(float3 v)

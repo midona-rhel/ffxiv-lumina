@@ -29,9 +29,9 @@ internal sealed unsafe class SkylightingFeature : Feature
     private const uint RestoreOcclusionKey = 0xC6FFFFE0;
     private const uint ParamsBindKey = 0xC30005E7, ParamsUnbindKey = 0xC30005E9;
     private const uint ProbesKey = 0xC30005E1;   // the probe update, its own profiler range
-    // the debug views that show in the scene colour: end of stage 6, right after the composites that turn this pass's
-    // G3.b into the lit image (drawn earlier, they would be overwritten); after Wetness's and Clustered lighting's
-    // views and before Hair's, in the order the passes run
+    // Draws the debug views into the scene colour at the end of stage 6.
+    // - They must follow the composites that turn this pass's output (G-buffer 3, blue) into the lit image, or get overwritten.
+    // - They run after the Wetness and Clustered lighting views and before Hair's, in pass order.
     private const uint DebugKey = 0xC6FFFFF0;
     private const uint DebugParamsBindKey = DebugKey - 1, DebugParamsUnbindKey = DebugKey + 1;
 
