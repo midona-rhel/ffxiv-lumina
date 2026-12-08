@@ -59,6 +59,8 @@ internal static class KernelOffsets
 
     // ImmediateContext: 5 × Kernel::Texture* bound as render targets (ClientStructs keeps this array internal)
     public const int IcRenderTargets = 0x28;
+    // ImmediateContext: byte flag, 1 while reverse depth (greater-equal) is active
+    public const int IcReverseDepth = 0x17B2;
 
     public static class RenderTargets
     {
@@ -70,6 +72,8 @@ internal static class KernelOffsets
         public const int CloudShadow = 0x250;   // the cloud-shadow map, 256² B8G8R8A8
         public const int TransparentDepth = 0xE8, StageB = 0x4C8, StageC = 0x4D0, StageD = 0x4D8;
         public const int CurrentHeight = 0x700; // 16-bit, kept equal to RenderHeight (+0x702) by the resize callbacks
+        public const int RoofMask = 0x140;       // the roof pass's 256² mask (ClientStructs: Unk140)
+        public const int AmbientOcclusion = 0x5F0;   // the AO target, also the game's AO history (ClientStructs: Unk5F0)
     }
 
     // Render::Camera fields beyond ClientStructs
@@ -80,6 +84,18 @@ internal static class KernelOffsets
         // - ReferenceView, ReferenceSubView: whose history temporal anti-aliasing (TAA) and motion vectors reuse.
         // - Jitter: byte flag that turns projection jitter on.
         public const int ReferenceView = 0x1E0, ReferenceSubView = 0x1E4, Jitter = 0x206;
+    }
+
+    // Render::Manager view fields missing from ClientStructs, used by the capture views Lumina borrows.
+    public static class Views
+    {
+        public const int Scenery = 12, Roof = 5;                 // subview indices of the scenery and roof passes
+        public const uint Enabled = 1, IncludeInCulling = 2;     // View/SubView flag bits
+        public const uint StaticObjects = 1;                     // mask table value that draws static objects only, no characters
+        public const int MaskTableLength = 0x20;
+        public const uint DefaultCaptureMask = 7;                // mask table value of the unused capture views
+        public const int CaptureCount = 3, GBufferTargets = 5;
+        public static System.ReadOnlySpan<uint> CaptureIds => [0x18, 0x1B, 0x1D];   // view slots the game never uses
     }
 
     // Kernel::Context subview lock, set while CharaView (a UI character preview) renders.
@@ -148,12 +164,16 @@ internal static class KernelOffsets
         public const string CallbackDispatch =
             "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D AC 24 90 40 FC FF";
         public const string FogPlate = "41 F7 C0 00 00 00 03 0F 84 ?? ?? ?? ?? 41 54 48";
+        public const string LightShaft = "4C 8B DC 55 53 56 57 41 54 49 8D 6B B1 48 81 EC D0 00 00 00 45 0F 29 43 A8";
         public const string CreateCamera = "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? BA 90 02";
         public const string SetMatrices =
             "48 89 5C 24 10 57 48 81 EC E0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 D0 00 00 00 0F";
         // Manager::Render's view walk: `lea r8, [mask table]` at +6 (see MaskTableDisplacement)
         public const string MaskTable =
             "41 BE 01 00 00 00 4C 8D 05 ?? ?? ?? ?? 66 66 0F 1F 84 00 00 00 00 00 8D 5D 18 B8 03 99 14 2F";
+        // Kernel SetDepthStencilState (Features/Skylighting/RoofDepthCapture.cs)
+        public const string SetDepthStencilState =
+            "48 83 EC 28 80 B9 B2 17 00 00 00 74 ?? 45 33 D2 44 8B CA 41 83 E1 14";
         // Dlss UpdateSettings: mov qword ptr [rdi+0C4h], <preset>; mov [rdi+0C0h], ebp
         public const string DlssPreset = "48 C7 87 C4 00 00 00 ?? 00 00 00 89 AF C0 00 00 00";
     }
