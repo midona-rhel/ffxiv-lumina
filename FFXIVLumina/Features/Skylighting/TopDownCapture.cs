@@ -338,7 +338,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
         {
             try
             {
-                var device = Device3D();
+                var device = Gpu.Device();
                 build.Start(device, () => (nint)Build(device), b => ReleaseBlock(b, PipelineObjects));
             }
             catch (Exception e)
@@ -705,14 +705,6 @@ internal sealed unsafe class TopDownCapture : IDisposable
         public uint Pitch, SlicePitch;
     }
 
-    private static nint Device3D()
-    {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
-
     private static nint CreateTexture(nint device, uint size, uint usage, uint bind, uint cpu, void* data)
     {
         var desc = new Texture2DDesc
@@ -731,7 +723,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
 
     private static (nint, nint) CreateBedTexture(float[] initial)
     {
-        var device = Device3D();
+        var device = Gpu.Device();
         fixed (float* data = initial)
         {
             var texture = CreateTexture(device, BedSize, 0, D3D11.BindShaderResource, 0, data);
@@ -754,10 +746,10 @@ internal sealed unsafe class TopDownCapture : IDisposable
             var code = D3DCompiler.Compile(ResolveShader, "topdown_bed.hlsl", "CSBed", "cs_5_0",
                            new List<(string, string)>(), out var messages)
                        ?? throw new InvalidOperationException(messages);
-            p->Resolve = Check(D3D11.CreateShader(device, D3D11.CreateComputeShaderIndex, code, out var hr), hr, "CSBed");
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(ResolveConstants), out hr), hr, "constants");
+            p->Resolve = Gpu.Check(D3D11.CreateShader(device, D3D11.CreateComputeShaderIndex, code, out var hr), hr, "CSBed");
+            p->Constants = Gpu.Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(ResolveConstants), out hr), hr, "constants");
             p->Tile = CreateTexture(device, TileTexels, 0, D3D11.BindShaderResource | D3D11.BindUnorderedAccess, 0, null);
-            p->TileUav = Check(D3D11.CreateUnorderedAccessView(device, p->Tile, out hr), hr, "tile UAV");
+            p->TileUav = Gpu.Check(D3D11.CreateUnorderedAccessView(device, p->Tile, out hr), hr, "tile UAV");
             var stagings = &p->Staging0;
             for (var i = 0; i < StagingSlots; i++)
                 stagings[i] = CreateTexture(device, TileTexels, 3 /* STAGING */, 0, 0x20000 /* CPU READ */, null);
@@ -769,9 +761,6 @@ internal sealed unsafe class TopDownCapture : IDisposable
             throw;
         }
     }
-
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
 
     private static void ReleaseBlock(nint block, int count)
     {
