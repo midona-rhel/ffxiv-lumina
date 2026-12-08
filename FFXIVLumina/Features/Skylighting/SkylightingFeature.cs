@@ -35,15 +35,11 @@ internal sealed unsafe class SkylightingFeature : Feature
     private const uint DebugKey = 0xC6FFFFF0;
     private const uint DebugParamsBindKey = DebugKey - 1, DebugParamsUnbindKey = DebugKey + 1;
 
-    // Keep GRID, CELL, NEAR_GRID and NEAR_CELL in skylighting.hlsl in sync with these values.
-    // - The far grid covers a large area with coarse cells.
-    // - The near grid follows the player with cells half as wide, so small details like eaves stay sharp.
+    // Keep GRID and CELL in skylighting.hlsl in sync with these values.
     public const int GridX = 128, GridY = 128, GridZ = 128;
-    public const int NearGridX = 128, NearGridY = 64, NearGridZ = 128;
     private const int AtlasLayersPerRow = 32;
     private const int AtlasBands = 7;
     public static readonly Vector3 CellSize = new(3f, 2f, 3f);
-    public static readonly Vector3 NearCellSize = new(1.5f, 2f, 1.5f);
     private const float MoveDistance = 18f;
     private const float CameraAnchorDistance = 30f;
     private const int ProbeFadeMilliseconds = 350;
@@ -66,11 +62,10 @@ internal sealed unsafe class SkylightingFeature : Feature
     private struct Targets
     {
         public nint Probes, ProbesSrv, ProbesUav, OcclusionBackup, DebugDepth, DebugDepthSrv;
-        public nint NearProbes, NearProbesSrv, NearProbesUav;
         public uint OcclusionWidth, OcclusionHeight;
     }
 
-    private const int TargetObjects = 9;
+    private const int TargetObjects = 6;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Constants
@@ -87,8 +82,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         public Vector4 DebugOptions;
         public Matrix4x4 RoofViewProjection;
         public Vector4 RoofDepthOptions;
-        public int NearOriginX, NearOriginY, NearOriginZ, NearPadding;
-        public int NearOldOriginX, NearOldOriginY, NearOldOriginZ, NearOldPadding;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -128,7 +121,6 @@ internal sealed unsafe class SkylightingFeature : Feature
     private uint observedTerritory;
     private long observedTerritoryAt, initialLightingMilliseconds;
     private int gx, gy, gz, nx, ny, nz;
-    private int ngx, ngy, ngz, nnx, nny, nnz;   // the near grid's current and next origin
     private Vector3 burstAt, previousBurstAt;
     private uint territory;
     private long shots;
@@ -175,7 +167,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         captureError,
         debugMode,
         grid = haveGrid ? $"{gx},{gy},{gz}" : null,
-        nearGrid = haveGrid ? $"{ngx},{ngy},{ngz}" : null,
         publishedBatches,
         captureMilliseconds,
         initialCaptureMilliseconds,
@@ -350,9 +341,6 @@ internal sealed unsafe class SkylightingFeature : Feature
                     previousBurstAt = newScene ? anchor : burstAt;
                     burstAt = anchor;
                     (nx, ny, nz) = (nextX, nextY, nextZ);
-                    nnx = (int)MathF.Floor(anchor.X / NearCellSize.X) - NearGridX / 2;
-                    nny = (int)MathF.Floor(anchor.Y / NearCellSize.Y) - NearGridY / 2;
-                    nnz = (int)MathF.Floor(anchor.Z / NearCellSize.Z) - NearGridZ / 2;
                     resetPending |= newScene;
                     if (newScene)
                     {
@@ -462,8 +450,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         var runUpdate = addSample || reset;
         var (ox, oy, oz) = haveGrid ? (gx, gy, gz) : (nx, ny, nz);
         var (x, y, z) = runUpdate ? (nx, ny, nz) : (gx, gy, gz);
-        var (nox, noy, noz) = haveGrid ? (ngx, ngy, ngz) : (nnx, nny, nnz);
-        var (nearX, nearY, nearZ) = runUpdate ? (nnx, nny, nnz) : (ngx, ngy, ngz);
 
         var view = *(Matrix4x4*)&camera->ViewMatrix;
         var maxZenith = TopDownCapture.SkyMaxZenith;
@@ -505,8 +491,6 @@ internal sealed unsafe class SkylightingFeature : Feature
                 RoofViewProjection = roofViewProjection,
                 RoofDepthOptions = new Vector4(roofDepth != 0 ? 1 : 0, roofReverseZ ? 1 : 0,
                     MathF.Max(1e-6f, MathF.Abs(roofViewProjection.M23) * 0.3f), 0),
-                NearOriginX = nearX, NearOriginY = nearY, NearOriginZ = nearZ,
-                NearOldOriginX = nox, NearOldOriginY = noy, NearOldOriginZ = noz,
             },
         };
         SetCapture(ref arg.Constants, s);
@@ -516,7 +500,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         {
             resetPending = false;
             (gx, gy, gz) = (x, y, z);
-            (ngx, ngy, ngz) = (nearX, nearY, nearZ);
             haveGrid = true;
             if (publish)
             {
@@ -558,7 +541,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             }
             manager.Params.PushUnbind(context, DebugParamsUnbindKey);
         }
-        state = $"{w}×{h}, probes {GridX}×{GridY}×{GridZ} + near {NearGridX}×{NearGridY}×{NearGridZ}, {shots} shots ({capture.SkyPending} pending)" +
+        state = $"{w}×{h}, probes {GridX}×{GridY}×{GridZ}, {shots} shots ({capture.SkyPending} pending)" +
                 (arg.Occlusion == null ? ", waiting for ambient occlusion" : "") +
                 (debugMode != 0 ? $", debug view {debugMode}" : "");
     }
@@ -692,12 +675,9 @@ internal sealed unsafe class SkylightingFeature : Feature
             D3D11Views.CsSetSampler(ctx, 0, p->DepthSampler);
             D3D11Views.CsSetShaderResource(ctx, 0, a->Constants.AddShot != 0 ? Srv(a->Capture) : 0);
             D3D11Views.CsSetUnorderedAccessView(ctx, 0, a->Targets->ProbesUav);
-            D3D11Views.CsSetUnorderedAccessView(ctx, 1, a->Targets->NearProbesUav);
             D3D11State.CsSetShader(ctx, p->Update);
-            // One dispatch covers both grids: the far grid's layers, then the near grid's.
-            D3D11.Dispatch(ctx, GridX / 8, GridZ / 8, GridY + NearGridY);
+            D3D11.Dispatch(ctx, GridX / 8, GridZ / 8, GridY);
             D3D11Views.CsSetUnorderedAccessView(ctx, 0, 0);
-            D3D11Views.CsSetUnorderedAccessView(ctx, 1, 0);
             D3D11Views.CsSetShaderResource(ctx, 0, 0);
         }
         finally
@@ -756,17 +736,16 @@ internal sealed unsafe class SkylightingFeature : Feature
         D3D11State.PsSetConstantBuffer(ctx, p->Constants);
         if (ps == p->Debug)
             D3D11Views.PsSetSampler(ctx, 0, p->DepthSampler);
-        var srv = stackalloc nint[7];
+        var srv = stackalloc nint[6];
         srv[0] = Srv(a->G0); srv[1] = Srv(a->ViewPosition); srv[2] = a->Targets->ProbesSrv; srv[3] = a->DebugDepthSrv;
         srv[4] = a->Bed;
         srv[5] = a->RoofDepthSrv;
-        srv[6] = a->Targets->NearProbesSrv;
-        D3D11State.PsSetShaderResources(ctx, 7, srv);
+        D3D11State.PsSetShaderResources(ctx, 6, srv);
         var viewport = new D3D11.Viewport { Width = width, Height = height, MaxDepth = 1 };
         D3D11State.SetDrawState(ctx, p->Rasterizer, blend, p->DepthOff, viewport);
         D3D11.Draw(ctx, 3, 0);
-        srv[0] = srv[1] = srv[2] = srv[3] = srv[4] = srv[5] = srv[6] = 0;
-        D3D11State.PsSetShaderResources(ctx, 7, srv);
+        srv[0] = srv[1] = srv[2] = srv[3] = srv[4] = srv[5] = 0;
+        D3D11State.PsSetShaderResources(ctx, 6, srv);
     }
 
     // ---- main thread: creating and releasing ----
@@ -851,8 +830,6 @@ internal sealed unsafe class SkylightingFeature : Feature
             {
                 (t->Probes, t->ProbesSrv, t->ProbesUav) = Texture(device, GridX * AtlasLayersPerRow,
                     GridZ * (GridY / AtlasLayersPerRow) * AtlasBands, DxgiR32Uint);
-                (t->NearProbes, t->NearProbesSrv, t->NearProbesUav) = Texture(device, NearGridX * AtlasLayersPerRow,
-                    NearGridZ * (NearGridY / AtlasLayersPerRow) * AtlasBands, DxgiR32Uint);
                 t->DebugDepth = Check(D3D11.CreateTexture2D(device, TopDownCapture.Resolution, TopDownCapture.Resolution,
                     DxgiR24G8Typeless, D3D11.BindShaderResource, out var captureHr), captureHr, "create debug depth");
                 t->DebugDepthSrv = Check(D3D11.CreateShaderResourceView(device, t->DebugDepth, out captureHr,
@@ -866,17 +843,11 @@ internal sealed unsafe class SkylightingFeature : Feature
                 t->ProbesUav = previous->ProbesUav;
                 t->DebugDepth = previous->DebugDepth;
                 t->DebugDepthSrv = previous->DebugDepthSrv;
-                t->NearProbes = previous->NearProbes;
-                t->NearProbesSrv = previous->NearProbesSrv;
-                t->NearProbesUav = previous->NearProbesUav;
                 D3DCompiler.AddRef(t->Probes);
                 D3DCompiler.AddRef(t->ProbesSrv);
                 D3DCompiler.AddRef(t->ProbesUav);
                 D3DCompiler.AddRef(t->DebugDepth);
                 D3DCompiler.AddRef(t->DebugDepthSrv);
-                D3DCompiler.AddRef(t->NearProbes);
-                D3DCompiler.AddRef(t->NearProbesSrv);
-                D3DCompiler.AddRef(t->NearProbesUav);
             }
             if (aoWidth != 0 && aoHeight != 0)
             {

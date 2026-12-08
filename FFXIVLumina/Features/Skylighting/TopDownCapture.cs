@@ -23,7 +23,8 @@ namespace FFXIVLumina.Features.Skylighting;
 /// </summary>
 internal sealed unsafe class TopDownCapture : IDisposable
 {
-    // Sky capture size in pixels. About 0.6 yalms per pixel, fine enough for the near probe grid.
+    // Sky capture size in pixels. About 0.6 yalms per pixel.
+    // - Smaller pixels keep the slope allowance in the depth test small, so less light leaks under overhangs.
     public const uint Resolution = 1024;
     public const float Near = 1, Far = 4000, EyeDistance = 2000;
     public const int MinInterval = 1, MaxInterval = 30;   // frames between shots (adapted to the CPU budget)

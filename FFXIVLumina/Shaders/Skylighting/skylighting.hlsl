@@ -13,19 +13,13 @@
 #define PASS_DEBUG 3
 
 // Match the grid dimensions and spacing in SkylightingFeature.
-// - The far grid covers a large area with coarse cells.
-// - The near grid sits around the player with cells half as wide, for small details like eaves.
-// - Its cells stay 2 yalms tall. Shorter cells put probes right on the ground, where they see the ground itself and go dark.
 static const int3 GRID = int3(128, 128, 128);
-static const int3 NEAR_GRID = int3(128, 64, 128);
 static const int ATLAS_LAYERS_PER_ROW = 32;
 static const int PUBLISHED = 0;
 static const int PREVIOUS = 2;
 static const int WORKING = 4;
 static const int SAMPLE_COUNT = 6;
 static const float3 CELL = float3(3.0, 2.0, 3.0);
-static const float3 NEAR_CELL = float3(1.5, 2.0, 1.5);
-static const float NEAR_SKIP = 18.0;   // yalms: matches MoveDistance in SkylightingFeature
 static const float WARMUP_SAMPLES = 20.0;
 static const float SLOPE_BIAS = 1.0;      // capture pixels of slope allowance on top of BIAS
 static const float BIAS = 0.6;            // yalms: a probe this close behind the captured surface still counts as seeing
@@ -60,8 +54,6 @@ cbuffer SkyFrame : register(b0)
     float4 g_DebugOptions;
     row_major float4x4 g_RoofViewProjection;
     float4 g_RoofDepthOptions; // x roof depth available, y reversed depth, z depth margin
-    int4 g_NearOrigin;    // the near grid's first cell this update
-    int4 g_NearOldOrigin; // the near grid's first cell at the previous update
 };
 
 float3 ToWorld(float3 v)
@@ -81,17 +73,17 @@ bool IsBg(float a)
     return a * 255.0 >= 127.5;
 }
 
-int2 Atlas(int3 cell, int band, int3 grid)
+int2 Atlas(int3 cell, int band)
 {
-    int3 t = cell & (grid - 1);   // power-of-two sizes: a positive modulo for negative cells too
-    return int2(t.x + grid.x * (t.y % ATLAS_LAYERS_PER_ROW),
-                t.z + grid.z * (t.y / ATLAS_LAYERS_PER_ROW + band * (grid.y / ATLAS_LAYERS_PER_ROW)));
+    int3 t = cell & (GRID - 1);   // power-of-two sizes: a positive modulo for negative cells too
+    return int2(t.x + GRID.x * (t.y % ATLAS_LAYERS_PER_ROW),
+                t.z + GRID.z * (t.y / ATLAS_LAYERS_PER_ROW + band * (GRID.y / ATLAS_LAYERS_PER_ROW)));
 }
 
-bool InGrid(int3 cell, int3 origin, int3 grid)
+bool InGrid(int3 cell, int3 origin)
 {
     int3 r = cell - origin;
-    return all(r >= 0) && all(r < grid);
+    return all(r >= 0) && all(r < GRID);
 }
 
 float4 Unpack(uint a, uint b)
@@ -149,22 +141,22 @@ float CaptureVisible(Texture2D<float> depth, float3 p)
 
 Texture2D<float> tCapture : register(t0);
 RWTexture2D<uint> uProbes : register(u0);
-RWTexture2D<uint> uNearProbes : register(u1);
 
-// Updates one probe of a grid: resets it when it enters the grid, and adds this frame's capture.
-void UpdateProbe(RWTexture2D<uint> probes, int3 t, int3 grid, float3 cellSize, int3 origin, int3 oldOrigin)
+[numthreads(8, 8, 1)]
+void CSUpdate(uint3 id : SV_DispatchThreadID)
 {
-    int3 cell = origin + ((t - origin) & (grid - 1));
-    int2 work0 = Atlas(cell, WORKING, grid), work1 = Atlas(cell, WORKING + 1, grid);
-    int2 countSlot = Atlas(cell, SAMPLE_COUNT, grid);
-    bool keepHistory = g_OldOrigin.w == 0 && InGrid(cell, oldOrigin, grid);
+    int3 t = int3(id.x, id.z, id.y);
+    int3 cell = g_Origin.xyz + ((t - g_Origin.xyz) & (GRID - 1));
+    int2 work0 = Atlas(cell, WORKING), work1 = Atlas(cell, WORKING + 1);
+    int2 countSlot = Atlas(cell, SAMPLE_COUNT);
+    bool keepHistory = g_OldOrigin.w == 0 && InGrid(cell, g_OldOrigin.xyz);
     bool publish = g_ProbeUpdate.y != 0.0;
     float4 c = 0;
-    float n = keepHistory ? asfloat(probes[countSlot]) : 0;
+    float n = keepHistory ? asfloat(uProbes[countSlot]) : 0;
     bool updated = !keepHistory;
     if (g_Origin.w != 0)
     {
-        float3 position = (cell + 0.5) * cellSize;
+        float3 position = (cell + 0.5) * CELL;
         if (g_ProbeUpdate.z != 0.0)
         {
             // Reuse a full estimate until the probe enters the area near the player.
@@ -184,7 +176,7 @@ void UpdateProbe(RWTexture2D<uint> probes, int3 t, int3 grid, float3 cellSize, i
             {
                 float4 s = g_Dir.w * (1.0 - v) * float4(Y0, Y1 * g_Dir.xyz);
                 if (n > 0)
-                    c = Unpack(probes[work0], probes[work1]);
+                    c = Unpack(uProbes[work0], uProbes[work1]);
                 n += 1;
                 c = lerp(c, s, rcp(n));
                 updated = true;
@@ -194,35 +186,23 @@ void UpdateProbe(RWTexture2D<uint> probes, int3 t, int3 grid, float3 cellSize, i
     if (updated)
     {
         uint2 work = Pack(c);
-        probes[work0] = work.x;
-        probes[work1] = work.y;
-        probes[countSlot] = asuint(n);
+        uProbes[work0] = work.x;
+        uProbes[work1] = work.y;
+        uProbes[countSlot] = asuint(n);
     }
 
     if (publish || !keepHistory)
     {
-        int2 current0 = Atlas(cell, PUBLISHED, grid), current1 = Atlas(cell, PUBLISHED + 1, grid);
+        int2 current0 = Atlas(cell, PUBLISHED), current1 = Atlas(cell, PUBLISHED + 1);
         // The visible estimates stay untouched until a whole batch has completed.
-        probes[Atlas(cell, PREVIOUS, grid)] = keepHistory ? probes[current0] : 0;
-        probes[Atlas(cell, PREVIOUS + 1, grid)] = keepHistory ? probes[current1] : 0;
+        uProbes[Atlas(cell, PREVIOUS)] = keepHistory ? uProbes[current0] : 0;
+        uProbes[Atlas(cell, PREVIOUS + 1)] = keepHistory ? uProbes[current1] : 0;
         if (publish && !updated)
-            c = Unpack(probes[work0], probes[work1]);
+            c = Unpack(uProbes[work0], uProbes[work1]);
         uint2 published = publish ? Pack(c * smoothstep(0.0, WARMUP_SAMPLES, n)) : 0;
-        probes[current0] = published.x;
-        probes[current1] = published.y;
+        uProbes[current0] = published.x;
+        uProbes[current1] = published.y;
     }
-}
-
-// One dispatch updates both grids.
-// - Layers below GRID.y belong to the far grid, the rest to the near grid.
-[numthreads(8, 8, 1)]
-void CSUpdate(uint3 id : SV_DispatchThreadID)
-{
-    if (id.z < uint(GRID.y))
-        UpdateProbe(uProbes, int3(id.x, id.z, id.y), GRID, CELL, g_Origin.xyz, g_OldOrigin.xyz);
-    else
-        UpdateProbe(uNearProbes, int3(id.x, id.z - GRID.y, id.y), NEAR_GRID, NEAR_CELL,
-                    g_NearOrigin.xyz, g_NearOldOrigin.xyz);
 }
 
 #else   // full-screen passes
@@ -233,7 +213,6 @@ Texture2D<uint> tProbes : register(t2);
 Texture2D<float> tCapture : register(t3);
 Texture2D<float> tBed : register(t4);
 Texture2D<float> tRoof : register(t5);
-Texture2D<uint> tNearProbes : register(t6);
 
 void VSFull(uint vertex : SV_VertexID, out float4 position : SV_Position)
 {
@@ -272,28 +251,37 @@ void RoofCoverage(float3 p, out float4 depths, out float4 covered)
     }
 }
 
-// Blends the 8 probes of one grid around a surface point.
-// - Returns the summed weight. Zero means no usable probe.
-float SampleGrid(Texture2D<uint> probes, int3 grid, float3 cellSize, int3 origin, float3 p, float3 n,
-                 float4 roofDepths, float4 roofCoverage, out float4 c, out float3 g)
+// Use the camera position for a smooth fade as the probe grid scrolls.
+float SkyVisibility(float3 p, float3 n)
 {
-    g = (p + n * 0.5 * cellSize) / cellSize - 0.5;
-    int3 base = int3(floor(g));
-    float3 f = g - base;
-    c = 0;
+    float3 distance = abs(p - g_Camera.xyz);
+    // Fade over the outer third of the volume. The atlas extends beyond that fade.
+    float reach = max(max(distance.x, distance.z) / 168.0, distance.y / 96.0);
+    if (reach >= 1.0)
+        return 1.0;
+
+    // Blend the 27 nearest probes with smooth weights, not just the 8 corners.
+    // - Each probe's weight falls off over one and a half cells.
+    // - This hides the cell grid, so slopes and eaves don't show blocks or streaks.
+    float3 g = (p + n * 0.5 * CELL) / CELL - 0.5;
+    int3 base = int3(floor(g + 0.5));
+    float3 t = g - base;
+    float3 weights[3] = { 0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t) };
+    float4 c = 0;
     float wsum = 0;
     float blend = smoothstep(0.0, 1.0, g_ProbeUpdate.x);
+    float4 roofDepths, roofCoverage;
+    RoofCoverage(p, roofDepths, roofCoverage);
     bool covered = any(roofCoverage > 0.0);
-    [unroll] for (int k = 0; k < 8; k++)
+    [unroll] for (int k = 0; k < 27; k++)
     {
-        int3 o = int3(k & 1, (k >> 1) & 1, k >> 2);
-        int3 cell = base + o;
-        if (!InGrid(cell, origin, grid))
+        int3 o = int3(k % 3, (k / 3) % 3, k / 9);
+        int3 cell = base + o - 1;
+        if (!InGrid(cell, g_Origin.xyz))
             continue;
-        float3 tri = lerp(1.0 - f, f, float3(o));
-        float w = tri.x * tri.y * tri.z;
+        float w = weights[o.x].x * weights[o.y].y * weights[o.z].z;
         // A probe across the surface may be inside the wall or ground.
-        float3 probe = (cell + 0.5) * cellSize;
+        float3 probe = (cell + 0.5) * CELL;
         float side = dot(probe - p, n);
         w *= lerp(0.02, 1.0, smoothstep(-0.5, 0.5, side));
         if (covered)
@@ -304,58 +292,24 @@ float SampleGrid(Texture2D<uint> probes, int3 grid, float3 cellSize, int3 origin
             float acrossRoof = dot(roofCoverage, smoothstep(-margin, margin, roofDepths - probeDepth));
             w *= lerp(1.0, 0.001, saturate(acrossRoof));
         }
-        float4 published = Unpack(probes.Load(int3(Atlas(cell, PUBLISHED, grid), 0)),
-                                  probes.Load(int3(Atlas(cell, PUBLISHED + 1, grid), 0)));
+        float4 published = Unpack(tProbes.Load(int3(Atlas(cell, PUBLISHED), 0)),
+                                  tProbes.Load(int3(Atlas(cell, PUBLISHED + 1), 0)));
         if (blend < 1.0)
         {
-            float4 previous = Unpack(probes.Load(int3(Atlas(cell, PREVIOUS, grid), 0)),
-                                     probes.Load(int3(Atlas(cell, PREVIOUS + 1, grid), 0)));
+            float4 previous = Unpack(tProbes.Load(int3(Atlas(cell, PREVIOUS), 0)),
+                                     tProbes.Load(int3(Atlas(cell, PREVIOUS + 1), 0)));
             published = lerp(previous, published, blend);
         }
         c += w * published;
         wsum += w;
     }
-    return wsum;
-}
-
-// Use the camera position for a smooth fade as the probe grid scrolls.
-float SkyVisibility(float3 p, float3 n)
-{
-    float3 distance = abs(p - g_Camera.xyz);
-    // Fade over the outer third of the volume. The atlas extends beyond that fade.
-    float reach = max(max(distance.x, distance.z) / 168.0, distance.y / 96.0);
-    if (reach >= 1.0)
-        return 1.0;
-
-    float4 roofDepths, roofCoverage;
-    RoofCoverage(p, roofDepths, roofCoverage);
-    float4 c;
-    float3 g;
-    float wsum = SampleGrid(tProbes, GRID, CELL, g_Origin.xyz, p, n, roofDepths, roofCoverage, c, g);
     if (wsum < 1e-4)
         return 1.0;
-    c /= wsum;
     float3 edge = min(g - g_Origin.xyz, g_Origin.xyz + GRID - 1 - g) * CELL;
     float fade = 1.0 - smoothstep(2.0 / 3.0, 1.0, reach);
     float boundary = min(min(edge.x, edge.z) / 56.0, edge.y / 32.0);
     fade = min(fade, smoothstep(0.0, 1.0, boundary));
-
-    // Near the player, use the finer grid instead.
-    // - It fades into the far grid before its own edge, so there is no visible seam.
-    // - Its outer 18 yalms are skipped. When the grid moves, probes there are new and stay empty until the next
-    //   batch of captures finishes. Using them would flash a bright band ahead of the player.
-    float4 nearC;
-    float3 nearG;
-    float nearSum = SampleGrid(tNearProbes, NEAR_GRID, NEAR_CELL, g_NearOrigin.xyz, p, n,
-                               roofDepths, roofCoverage, nearC, nearG);
-    if (nearSum >= 1e-4)
-    {
-        float3 nearEdge = min(nearG - g_NearOrigin.xyz, g_NearOrigin.xyz + NEAR_GRID - 1 - nearG) * NEAR_CELL;
-        float nearBlend = smoothstep(NEAR_SKIP, NEAR_SKIP + 24.0, min(nearEdge.x, nearEdge.z))
-                        * smoothstep(NEAR_SKIP, NEAR_SKIP + 8.0, nearEdge.y);
-        c = lerp(c, nearC / nearSum, nearBlend);
-    }
-    return lerp(1.0, Visibility(c, n), fade);
+    return lerp(1.0, Visibility(c / wsum, n), fade);
 }
 
 float AmbientMultiplier(float2 aoPosition)
