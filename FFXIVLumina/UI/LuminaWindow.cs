@@ -216,6 +216,8 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
             return;
         foreach (var t in debug)
             DrawTunable(f, t);
+        // in line with the tunables, which start after their reset button
+        using var align = ImRaii.PushIndent(22f + ImGui.GetStyle().ItemSpacing.X, false);
         f.DrawDebug(set);
     }
 

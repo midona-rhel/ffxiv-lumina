@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -123,6 +124,9 @@ internal sealed unsafe class WaterFeature : Feature
 
     public override bool HasDebugControls => true;
 
+    private static readonly string[] ZoneMapNames =
+        ["Off", "Water bodies", "Depth", "Distance to shore", "Waterline", "Wall steepness", "Fetch"];
+
     /// <summary>The zone bake's top-down pictures (the Waves' static shore map of this territory).</summary>
     public override void DrawDebug(Action<string, string> set)
     {
@@ -130,12 +134,18 @@ internal sealed unsafe class WaterFeature : Feature
         var current = maps.View;
         var kind = current >= 6 ? 6 : current;
         ImGui.SetNextItemWidth(220);
-        if (ImGui.BeginCombo("Zone map", kind == 6 ? "fetch" : ZoneBakeService.ViewName(kind)))
+        if (ImGui.BeginCombo("Zone map", ZoneMapNames[kind]))
         {
-            for (var i = 0; i <= 6; i++)
-                if (ImGui.Selectable(i == 6 ? "fetch" : ZoneBakeService.ViewName(i), i == kind))
+            for (var i = 0; i < ZoneMapNames.Length; i++)
+                if (ImGui.Selectable(ZoneMapNames[i], i == kind))
                     set("zonemap", (i == 6 ? 6 + Math.Max(current - 6, 0) : i).ToString(CultureInfo.InvariantCulture));
             ImGui.EndCombo();
+        }
+        if (kind > 0)
+        {
+            // the picture's legend under the combo, as the debug view combo shows its view's sentence
+            using var indent = ImRaii.PushIndent(30f);
+            ImGui.TextDisabled(ZoneMapImages.Names[kind - 1]);
         }
         if (current == 0)
             return;
