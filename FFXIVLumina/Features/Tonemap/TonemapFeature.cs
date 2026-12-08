@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Threading;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 
@@ -33,7 +32,7 @@ internal sealed unsafe class TonemapFeature : Feature
 
     // The variant is the mode. 1 is the game's curve, used for Bloom. 2 is Lumina's curve.
     private ShaderProgram<Pipeline> shader = null!;
-    private nint kernel, original, mine;   // the swapped Kernel shader, the game's object, ours in the slot
+    private GameShaderSwap swap = null!;
     private int frame;
     private string state = "off";
     private int mode;                      // in the slot: 0 nothing (the game's shader), 1 the game's curve, 2 Lumina's
@@ -49,7 +48,7 @@ internal sealed unsafe class TonemapFeature : Feature
     public override string Status => Enabled ? state
         : mode == 1 ? "off (the game's tone curve, run in Lumina's shader so Bloom can mix in linear)"
         : "off (the game's tone curve)";
-    public override object DebugState => new { state, mode, kernel = $"0x{kernel:X}", replaced = mine != 0 };
+    public override object DebugState => new { state, mode, replaced = swap.Count > 0 };
 
     /// <summary>
     /// The swap is shared with the Bloom feature, whose glow is mixed in linear inside this shader
@@ -60,9 +59,12 @@ internal sealed unsafe class TonemapFeature : Feature
     private int Wanted => Enabled ? 2 : BloomOn ? 1 : 0;
 
     // Built on request rather than on switch-on, because Bloom needs the game's curve even while the tone map is off.
-    protected override void Setup() =>
+    protected override void Setup()
+    {
         shader = AddShaders<Pipeline>(SourceFile, (s, p) => p->Ps = s.Pixel("main"), autoBuild: false,
                                       variantDefines: want => [("TM_LUMINA_CURVE", want == 2 ? "1" : "0")]);
+        swap = SwapGameShaders([ShaderName], DxbcSize);
+    }
 
     /// <summary>Only starts the build. The shader is swapped in later on the main thread, because this can run on
     /// Dalamud's load thread. The game's curve stays until then.</summary>
@@ -106,7 +108,7 @@ internal sealed unsafe class TonemapFeature : Feature
         if (want == 0)
         {
             shader.Cancel();
-            Restore();
+            swap.Restore();
             mode = 0;
             state = "off";
             return null;
@@ -121,15 +123,8 @@ internal sealed unsafe class TonemapFeature : Feature
                 return shader.Current == null ? state = "compiling the shader (the game's tone curve until then)" : null;
         }
         var compiled = shader.Current->Ps;
-        if (mine != 0 && !(StillLoaded() && *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject) == mine))
-            ForgetUnloaded();   // unloaded, or recreated at the same address
-        if (mine == 0)
-        {
-            if (!Apply(compiled))
-                return state;
-        }
-        else if (mine != compiled)
-            Swap(compiled);
+        if (swap.Apply(_ => compiled) == 0)
+            return state = swap.Problem ?? $"{ShaderName} not loaded yet";
         mode = want;
         state = want == 2 ? "on: game's tone curve replaced" : "game's curve in Lumina's shader (for Bloom)";
         return null;
@@ -137,81 +132,9 @@ internal sealed unsafe class TonemapFeature : Feature
 
     public override void Record(nint context)
     {
-        if (mine == 0)
+        if (swap.Count == 0)
             return;
         Host.Params.PushBind(context, ParamsBindKey);
         Host.Params.PushUnbind(context, ParamsUnbindKey);
     }
-
-    /// <summary>Finds the loaded ToneMapping.shcd and puts ours in its slot.</summary>
-    private bool Apply(nint compiled)
-    {
-        var found = ShcdShaders.Find([ShaderName]);
-        if (found.Count == 0)
-        {
-            state = "ToneMapping.shcd not loaded yet";
-            return false;
-        }
-        var (path, kernelShader) = found[0];
-        var size = *(uint*)(kernelShader + KernelOffsets.PixelShaderDxbcSize);
-        if (size != DxbcSize)
-        {
-            state = $"{path}: DXBC size {size}, expected {DxbcSize} (modded or a new build?): left alone";
-            return false;
-        }
-        var slot = (nint*)(kernelShader + KernelOffsets.PixelShaderDirectXObject);
-        var current = *slot;
-        nint vtable = 0;
-        if (current == 0 || !ModuleInfo.TryRead(current, 8, &vtable) || vtable != *(nint*)compiled)
-        {
-            state = $"{path}: unexpected object at +0x60, left alone";
-            return false;
-        }
-        kernel = kernelShader;
-        original = current;
-        mine = 0;
-        Swap(compiled);
-        state = "on: game's tone curve replaced";
-        return true;
-    }
-
-    private void Swap(nint compiled)
-    {
-        D3DCompiler.AddRef(compiled);   // the slot's reference
-        Interlocked.Exchange(ref *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject), compiled);
-        RetireObject(mine);   // the slot's reference of the previous one (or of this one, put in again)
-        mine = compiled;
-    }
-
-    private bool StillLoaded()
-    {
-        foreach (var (_, found) in ShcdShaders.Find([ShaderName]))
-            if (found == kernel)
-                return true;
-        return false;
-    }
-
-    /// <summary>Unloaded or recreated: the game released the slot's reference; the original's is ours to drop.</summary>
-    private void ForgetUnloaded()
-    {
-        D3DCompiler.Release(original);
-        kernel = original = mine = 0;
-        state = "ToneMapping.shcd was reloaded by the game; replacing again";
-    }
-
-    private void Restore()
-    {
-        if (mine == 0)
-            return;
-        if (StillLoaded() && *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject) == mine)
-        {
-            Interlocked.Exchange(ref *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject), original);
-            RetireObject(mine);   // the slot's reference
-        }
-        else
-            D3DCompiler.Release(original);
-        kernel = original = mine = 0;
-    }
-
-    public override void Dispose() => Restore();
 }

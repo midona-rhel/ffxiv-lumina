@@ -142,7 +142,7 @@ internal sealed unsafe class RainFeature : Feature
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
     private readonly List<Retired> retired = new();
-    private readonly GameRainSwitch gameRain = new();
+    private readonly GameRainSwitch gameRain;
     private readonly GameRainGeometry gameFall = new();
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private Pipeline* pipeline;
@@ -185,6 +185,7 @@ internal sealed unsafe class RainFeature : Feature
     {
         this.manager = manager;
         this.log = log;
+        gameRain = new GameRainSwitch(this);
         manager.Profiler.Add("rain", "C/C Lumina rain", Key - 2, Key + 2);
         // the signature search takes about 130 ms, so it runs once at load on a worker, over the loaded module (the site
         // is mid-function, where no hook writes); Record waits for it

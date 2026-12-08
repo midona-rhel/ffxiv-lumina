@@ -84,7 +84,7 @@ internal sealed unsafe class BloomFeature : Feature
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
-    private readonly GameBloomSwitch gameSwitch = new();
+    private readonly GameBloomSwitch gameSwitch;
     private readonly List<Retired> retired = new();
     private readonly PipelineBuild build = new();
     private Pipeline* pipeline;
@@ -102,6 +102,7 @@ internal sealed unsafe class BloomFeature : Feature
     {
         this.manager = manager;
         this.log = log;
+        gameSwitch = new GameBloomSwitch(this);
         manager.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
     }
 

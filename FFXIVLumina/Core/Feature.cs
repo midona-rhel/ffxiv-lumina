@@ -25,6 +25,7 @@ namespace FFXIVLumina.Core;
 internal abstract unsafe class Feature : IDisposable
 {
     private readonly List<IShaderProgram> programs = new();
+    private readonly List<GameShaderSwap> swaps = new();
 
     /// <summary>The feature manager this feature belongs to. Set before <see cref="Setup"/> runs.</summary>
     public FeatureManager Host { get; private set; } = null!;
@@ -38,7 +39,7 @@ internal abstract unsafe class Feature : IDisposable
         Setup();
     }
 
-    /// <summary>Runs once, when the feature is added. Register shaders and profiler ranges here.</summary>
+    /// <summary>Runs once, when the feature is added. Register shaders, game shader swaps and profiler ranges here.</summary>
     protected virtual void Setup() { }
 
     /// <summary>Registers the shaders this feature builds from one file.</summary>
@@ -68,7 +69,27 @@ internal abstract unsafe class Feature : IDisposable
         Host.Retirement.Add(block, count, Host.Frame, offset);
 
     /// <summary>Releases one D3D object once the render thread is done with it.</summary>
-    protected void RetireObject(nint com) => Host.Retirement.AddObject(com, Host.Frame);
+    internal void RetireObject(nint com) => Host.Retirement.AddObject(com, Host.Frame);
+
+    /// <summary>Lets this feature swap the game's .shcd shaders for its own. They are put back when it is disposed.</summary>
+    /// <param name="shcd">The game's shader files, by file name.</param>
+    /// <param name="dxbcSize">If set, only a game shader of this size is swapped. Another size means a different
+    /// game build or a mod.</param>
+    internal GameShaderSwap SwapGameShaders(string[] shcd, uint dxbcSize = 0)
+    {
+        var swap = new GameShaderSwap(this, shcd, null, dxbcSize);
+        swaps.Add(swap);
+        return swap;
+    }
+
+    /// <summary>Lets this feature swap game shaders that it finds itself. They are put back when it is disposed.</summary>
+    /// <param name="loaded">Lists the game shaders that are loaded right now.</param>
+    internal GameShaderSwap SwapGameShaders(Func<HashSet<nint>> loaded)
+    {
+        var swap = new GameShaderSwap(this, [], loaded, 0);
+        swaps.Add(swap);
+        return swap;
+    }
 
     /// <summary>Command word and config key, lower case ("water"); FEATURE_WATER in the shaders.</summary>
     public abstract string Id { get; }
@@ -195,6 +216,8 @@ internal abstract unsafe class Feature : IDisposable
         }
         finally
         {
+            foreach (var swap in swaps)
+                swap.Restore();
             foreach (var p in programs)
                 p.Dispose();
         }

@@ -105,7 +105,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         public Constants Constants;
     }
 
-    private readonly GameDofSwitch gameDof = new();
+    private GameDofSwitch gameDof = null!;
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
@@ -128,6 +128,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     protected override void Setup()
     {
         program = AddShaders<Pipeline>(ShaderFile, Build);
+        gameDof = new GameDofSwitch(this);
         var key = Slots[(int)Slot].Key;
         Host.Profiler.Add("dof", "Lumina depth of field", key - 2, key + 1);
     }
