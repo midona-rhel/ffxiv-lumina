@@ -89,11 +89,12 @@ internal static class DxbcResources
         }
     }
 
-    /// <summary>
-    /// Checks a compiled replacement against the game's shader. A binding at one of Lumina's slots (the SLOT_ defines)
-    /// must not overlap any of the game's bindings; any other binding that overlaps one must have the same type and,
-    /// for textures and UAVs, the same dimension.
-    /// </summary>
+    /// <summary>Checks that a compiled replacement shader's bindings don't clash with the game's shader.</summary>
+    /// <remarks>
+    /// - A binding on one of Lumina's own slots, the SLOT_ defines, must not overlap any game binding.
+    /// - Any other binding that overlaps a game binding must have the same type.
+    /// - Textures and unordered access views (UAVs) must also have the same dimension.
+    /// </remarks>
     public static void ValidateReplacement(List<Binding> original, byte[] replacement,
                                            IReadOnlyList<(string Name, string Value)> defines)
     {
