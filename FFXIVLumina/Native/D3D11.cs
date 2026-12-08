@@ -59,7 +59,7 @@ internal static unsafe class D3D11
     }
 
     // D3D11_BLEND / D3D11_BLEND_OP
-    public const int BlendZero = 1, BlendOne = 2, BlendSrcAlpha = 5, BlendInvSrcAlpha = 6, BlendOpAdd = 1;
+    public const int BlendZero = 1, BlendOne = 2, BlendSrcColor = 3, BlendSrcAlpha = 5, BlendInvSrcAlpha = 6, BlendOpAdd = 1;
 
     /// <summary>D3D11_DEPTH_STENCIL_DESC (52 bytes).</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -104,12 +104,18 @@ internal static unsafe class D3D11
     }
 
     /// <summary>A view of the whole resource in its own format (null desc; CreateShaderResourceView, 7).</summary>
-    public static nint CreateShaderResourceView(nint device, nint resource, out int hr)
+    public static nint CreateShaderResourceView(nint device, nint resource, out int hr, uint format = 0)
     {
+        // A typed view of mip 0 of a typeless 2D texture.
+        uint* desc = stackalloc uint[6] { format, 4, 0, 1, 0, 0 };
         nint view = 0;
-        hr = ((delegate* unmanaged<nint, nint, void*, nint*, int>)Vtbl(device)[7])(device, resource, null, &view);
+        hr = ((delegate* unmanaged<nint, nint, void*, nint*, int>)Vtbl(device)[7])(device, resource, format == 0 ? null : desc, &view);
         return hr < 0 ? 0 : view;
     }
+
+    public static void CopyResource(nint context, nint destination, nint source) =>
+        ((delegate* unmanaged<nint, nint, nint, void>)Vtbl(context)[47])(context, destination, source);
+
 
     /// <summary>A UAV of mip 0 in the resource's format (null desc; CreateUnorderedAccessView, 8).</summary>
     public static nint CreateUnorderedAccessView(nint device, nint resource, out int hr)

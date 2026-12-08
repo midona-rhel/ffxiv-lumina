@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -22,15 +24,14 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     private const uint PunctualKey = 0xC3000430;
     // Opaque local lights have finished. Run before SSGI reads the diffuse target at C/3/0x5C4.
     private const uint BuildKey = 0xC30005B8, ShadeKey = 0xC30005BC;
-    // Overlay the lit scene after Lumina's bloom capture and before the stage-D post-processing draws.
-    private const uint GridKey = 0xCDFFFFFC;
+    // The grid view is drawn over the scene colour at the end of stage 6.
+    // - That is the first point after this pass where the scene colour holds the lit image.
+    // - Anything drawn earlier is overwritten by the stage-6 composites.
+    // - It runs after Wetness's debug view and before Skylighting's and Hair's, matching the pass order.
+    private const uint GridKey = 0xC6FFFFE5;
     private const uint TileSize = 32, Slices = 24, MaxLights = 1024;
     private const int ClusteredView = 0, ReferenceView = 1, DifferenceView = 2, GridView = 3;
     private const int RetireFrames = 4, RetireMilliseconds = 500;
-    private const int RtmNormal = 0x20, RtmDiffuse = 0x58, RtmDepth = 0x88, RtmRenderSize = 0x428;
-    private const int RtmSceneColor = 0x68, RtmStageD = 0x4D8;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70, TextureRtvs = 0x80;
-    private const uint DiffuseFormat = 0x2350, DepthFormat = 0x8250, SceneColorFormat = 0x2460;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Frame
@@ -121,7 +122,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         manager.Profiler.Add(Id, "C/3 clustered punctual copy", PunctualKey - 1, PunctualKey + 1);
         manager.Profiler.Add(Id, "C/3 clustered light lists", BuildKey - 1, BuildKey + 1);
         manager.Profiler.Add(Id, "C/3 clustered opaque shading", ShadeKey - 1, ShadeKey + 1);
-        manager.Profiler.Add(Id, "clustered light grid overlay", GridKey - 1, GridKey + 1);
+        manager.Profiler.Add(Id, "C/6 clustered light grid overlay", GridKey - 1, GridKey + 1);
     }
 
     public override string Id => "clusteredlighting";
@@ -136,6 +137,38 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         keys = $"0x{CaptureKey:X8}, 0x{PunctualKey:X8}, 0x{BuildKey:X8}, 0x{ShadeKey:X8}, 0x{GridKey:X8}",
     };
 
+    public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
+    {
+        ["slice"] = debugSlice.ToString(CultureInfo.InvariantCulture),
+    };
+
+    public override bool IsDebugSetting(string name) => name is "slice";
+
+    /// <summary>"slice": the depth slice the cluster grid view shows; -1 shows every slice and the contributing lights.</summary>
+    public override string? SetSetting(string name, string value)
+    {
+        if (name != "slice")
+            return $"{Id} has no setting {name}";
+        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var s) || s < -1 || s >= Slices)
+            return $"slice: -1 to {Slices - 1}";
+        debugSlice = s;
+        return null;
+    }
+
+    public override bool HasDebugControls => true;
+
+    public override void DrawDebug(Action<string, string> set)
+    {
+        if (mode != GridView)
+            return;
+        var slice = debugSlice;
+        ImGui.SetNextItemWidth(220);
+        if (ImGui.SliderInt("Grid depth slice", ref slice, -1, (int)Slices - 1, slice < 0 ? "All" : "%d"))
+            set("slice", slice.ToString(CultureInfo.InvariantCulture));
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Shows the lights listed for one depth slice. All also marks which lights actually light each tile.");
+    }
+
     protected override string? OnEnable()
     {
         state = "compiling";
@@ -149,18 +182,8 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             ReloadPipeline();
     }
 
-    private int ReadChoice(string name, int min, int max, int fallback)
-    {
-        foreach (var tunable in manager.Tunables(this))
-            if (tunable.Name == name)
-                return Math.Clamp((int)MathF.Round(manager.Value(this, tunable)), min, max);
-        return fallback;
-    }
-
     private void ReloadPipeline()
     {
-        mode = ReadChoice("CLUSTERED_LIGHTS_VIEW", 0, GridView, ClusteredView);
-        debugSlice = ReadChoice("CLUSTERED_LIGHTS_SLICE", -1, (int)Slices - 1, -1);
         try
         {
             var path = manager.ShaderPath(ShaderFile);
@@ -221,9 +244,10 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
 
     public override void Record(nint context)
     {
+        mode = Math.Clamp(manager.DebugMode(this, "CLUSTERED_LIGHTS_VIEW", ClusteredView), ClusteredView, GridView);
         if (pipeline == null)
             return;
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         var renderer = Manager.Instance();
         var camera = renderer == null ? null : renderer->MainCamera;
         if (rtm == null || camera == null || camera->IsOrtho)
@@ -232,18 +256,18 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             return;
         }
 
-        var normal = *(KernelTexture**)(rtm + RtmNormal);
-        var diffuse = *(KernelTexture**)(rtm + RtmDiffuse);
-        var depth = *(KernelTexture**)(rtm + RtmDepth);
+        var normal = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
+        var diffuse = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.Diffuse);
+        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
         if (Srv(normal) == 0 || Srv(depth) == 0 || Rtv(diffuse) == 0
-            || *(uint*)((byte*)diffuse + TextureFormat) != DiffuseFormat
-            || *(uint*)((byte*)depth + TextureFormat) != DepthFormat
+            || diffuse->TextureFormat != TextureFormat.R11G11B10_FLOAT
+            || depth->TextureFormat != TextureFormat.D24_UNORM_S8_UINT_3
             || !SameSize(normal, diffuse) || !SameSize(depth, diffuse))
         {
             state = "waiting for matching opaque targets";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > diffuse->AllocatedWidth || h > diffuse->AllocatedHeight)
             (w, h) = (Math.Min(diffuse->ActualWidth, diffuse->AllocatedWidth),
                       Math.Min(diffuse->ActualHeight, diffuse->AllocatedHeight));
@@ -252,10 +276,10 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         var target = diffuse;
         if (mode == GridView)
         {
-            target = *(KernelTexture**)(rtm + RtmStageD);
+            target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
             if (target == null)
-                target = *(KernelTexture**)(rtm + RtmSceneColor);
-            if (!ReadyTarget(target, w, h, SceneColorFormat))
+                target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+            if (!ReadyTarget(target, w, h, TextureFormat.R16G16B16A16_FLOAT))
             {
                 state = "waiting for the scene color target";
                 return;
@@ -378,13 +402,13 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     private static bool SameSize(KernelTexture* a, KernelTexture* b) =>
         a->AllocatedWidth == b->AllocatedWidth && a->AllocatedHeight == b->AllocatedHeight;
     private static bool UsesStockDiffuse(int view) => view is ClusteredView or ReferenceView;
-    private static bool ReadyTarget(KernelTexture* t, uint width, uint height, uint format) =>
+    private static bool ReadyTarget(KernelTexture* t, uint width, uint height, TextureFormat format) =>
         Rtv(t) != 0 && width <= t->AllocatedWidth && height <= t->AllocatedHeight
-        && *(uint*)((byte*)t + TextureFormat) == format;
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+        && t->TextureFormat == format;
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
     private static nint Rtv(KernelTexture* t)
     {
-        var views = t == null ? null : *(nint**)((byte*)t + TextureRtvs);
+        var views = t == null ? null : (nint*)t->MipRenderTargets;
         return views == null ? 0 : views[0];
     }
 
@@ -398,9 +422,9 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             var ctx = RenderHook.D3DContext();
             uint w = work->Frame.Width, h = work->Frame.Height;
             var target = work->Target;
-            if (ctx == 0 || !ReadyTarget(target, w, h, DiffuseFormat))
+            if (ctx == 0 || !ReadyTarget(target, w, h, TextureFormat.R11G11B10_FLOAT))
                 return;
-            nint source = *(nint*)((byte*)target + TextureD3D);
+            nint source = (nint)target->D3D11Texture2D;
             if (source == 0)
                 return;
 
@@ -481,12 +505,12 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             bool grid = work->Mode == GridView;
             var target = work->Target;
             uint w = work->Frame.Width, h = work->Frame.Height;
-            if (!ReadyTarget(target, w, h, grid ? SceneColorFormat : DiffuseFormat))
+            if (!ReadyTarget(target, w, h, grid ? TextureFormat.R16G16B16A16_FLOAT : TextureFormat.R11G11B10_FLOAT))
                 return;
             nint normal = grid ? 0 : Srv(work->Normal), depth = grid ? 0 : Srv(work->Depth);
             if (!grid && (normal == 0 || depth == 0 || !SameSize(work->Normal, target) || !SameSize(work->Depth, target)))
                 return;
-            nint source = mixStock ? *(nint*)((byte*)target + TextureD3D) : 0;
+            nint source = mixStock ? (nint)target->D3D11Texture2D : 0;
             if (mixStock && source == 0)
                 return;
             D3D11State saved;

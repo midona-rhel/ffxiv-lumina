@@ -40,7 +40,7 @@
 #define SSGI_STEPS 8 // [2, 16] Samples per side of a direction
 #define SSGI_THICKNESS 0.5 // [0.05, 4] Assumed thickness of everything in front, in yalms (thinner lets light pass behind)
 // ## Debug
-#define SSGI_DEBUG 0 // [0, 3] 0 off; 1 bounce light only; 2 the trace's visibility (not applied; compare with the game's AO); 3 view normals (1-3 replace LightDiffuse)
+#define SSGI_DEBUG 0 // [0, 3] 0 Off; 1 Bounce light; 2 Trace visibility; 3 View normals
 
 // Float tunables are runtime parameters (cbuffer LuminaParams, b13, bound by SsgiFeature for CS and PS); whole ones
 // are compile-time. Fixed choices that are not worth a slider:
@@ -372,9 +372,10 @@ float4 PSApply(float4 position : SV_Position) : SV_Target
     // full-res pixel p is half-res coordinate p/2 (see below), so HalfViewPosition places it the same way
     float3 p = HalfViewPosition(pixel * 0.5, d);
     float3 n = normalize(ToView(tG0.Load(int3(pixel, 0)).rgb - 0.5));
-#if SSGI_DEBUG == 3
-    return float4(n * 0.5 + 0.5, 0);
-#endif
+    if (SSGI_DEBUG == 3)
+    {
+        return float4(n * 0.5 + 0.5, 0);
+    }
     float2 f = pixel * 0.5;
     int2 i0 = int2(floor(f));
     float2 fr = f - i0;
@@ -400,11 +401,14 @@ float4 PSApply(float4 position : SV_Position) : SV_Target
         weightSum += w;
     }
     float4 gi = sum / max(weightSum, 1e-6);
-#if SSGI_DEBUG == 2
-    return float4(saturate(gi.aaa), 0);   // the trace's visibility (diagnostic: not applied anywhere)
-#else
-    return float4(gi.rgb * SSGI_INTENSITY, 0);
-#endif
+    if (SSGI_DEBUG == 2)
+    {
+        return float4(saturate(gi.aaa), 0);   // the trace's visibility (diagnostic: not applied anywhere)
+    }
+    else
+    {
+        return float4(gi.rgb * SSGI_INTENSITY, 0);
+    }
 }
 
 #endif

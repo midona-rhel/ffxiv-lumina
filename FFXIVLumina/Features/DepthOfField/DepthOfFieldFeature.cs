@@ -4,8 +4,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -15,8 +13,8 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.DepthOfField;
 
@@ -48,23 +46,15 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     private static readonly SlotInfo[] Slots =
     [
-        new(0xCB7FFFFE, 0x4C8, 0xE8, "B/0x7FFFFE, stage-B image, depth +0xE8"),
-        new(0xCC000080, 0x4D0, 0x88, "C/C/0x80, stage-C image, depth +0x88"),
+        new(0xCB7FFFFE, KernelOffsets.RenderTargets.StageB, KernelOffsets.RenderTargets.TransparentDepth, "B/0x7FFFFE, stage-B image, depth +0xE8"),
+        new(0xCC000080, KernelOffsets.RenderTargets.StageC, KernelOffsets.RenderTargets.DepthCopy, "C/C/0x80, stage-C image, depth +0x88"),
     ];
 
     /// <summary>The one switch for where the pass runs and which depth it reads.</summary>
     private const DofSlot Slot = DofSlot.Transparent;
 
-    private const int RtmSceneColor = 0x68, RtmMainDepth = 0x70, RtmRenderSize = 0x428;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRgba16F = 0x2460;
     private const uint DxgiR16G16Float = 34;
-    private const int CamView = 0x10, CamProj = 0x50;
-    private const int PemFlags = 0x4470, FlagDof = 1 << 7;
-    private const int EnvDofOwner = 0x453;   // EnvManager override-block owner byte of effect 7
 
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
@@ -73,7 +63,6 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         public nint ArgsBuffer, ArgsUav;
     }
 
-    private const int PipelineObjects = 13;
 
     /// <summary>Views of the game's textures: a render target view of the image (the composite draws into it) and
     /// stencil views of the two depths (DOF_DEBUG 3). Re-created when the game's textures change.</summary>
@@ -83,7 +72,6 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         public nint ImageRtv, Stencil, StencilMain;
     }
 
-    private const int ViewObjects = 3;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Targets
@@ -96,7 +84,6 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         public nint Near, NearSrv, NearUav;
     }
 
-    private const int TargetObjects = 15;
     private const int TargetHeader = 32;
 
     /// <summary>cbuffer DofFrame (80 bytes).</summary>
@@ -118,23 +105,15 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         public Constants Constants;
     }
 
-    private readonly record struct Retired(nint Block, int Offset, int Count, long Frame, long Tick);
-
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly GameDofSwitch gameDof = new();
-    private readonly List<Retired> retired = new();
-    private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
+    private GameDofSwitch gameDof = null!;
     private readonly Stopwatch clock = Stopwatch.StartNew();
-    private Pipeline* pipeline;
+    private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
     private Views* views;
     private (nint Image, nint Depth, nint Main) viewKeys;
     private string viewState = "";
-    private string? compiledSource;   // the source the pipeline was built, or is being built, from
-    private string? compileError;
     private string state = "";
-    private long frame, lastRecordTick;
+    private long frame;
     private double lastFocusTime;
 
     // lens of the last frame (debug state)
@@ -146,12 +125,12 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     private bool recorded;   // the pass was recorded since the last Update
     private string gameDofParams = "";
 
-    public DepthOfFieldFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
+        program = AddShaders<Pipeline>(ShaderFile, Build);
+        gameDof = new GameDofSwitch(this);
         var key = Slots[(int)Slot].Key;
-        manager.Profiler.Add("dof", "Lumina depth of field", key - 2, key + 1);
+        Host.Profiler.Add("dof", "Lumina depth of field", key - 2, key + 1);
     }
 
     public override string Id => "dof";
@@ -160,7 +139,6 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     // replacing the game's. Focus: the game's own focus while its DoF runs (GPose, cutscenes), else the GPose target
     // or your character.
     public override string Summary => "Blurs what is out of focus, like a camera lens.";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     public override string Status
     {
@@ -168,18 +146,18 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         {
             if (!Enabled)
                 return "off";
-            if (pipeline == null)
-                return compileError == null ? "on; compiling the shaders (the game's DoF until then)"
-                                            : $"on; shaders failed (the game's DoF): {compileError}";
+            if (program.Current == null)
+                return program.Error == null ? "on; compiling the shaders (the game's DoF until then)"
+                                             : $"on; shaders failed (the game's DoF): {program.Error}";
             var text = $"on; {state}; {gameDof.State}";
-            return compileError == null ? text : $"{text}; last recompile failed (old shaders kept): {compileError}";
+            return program.Error == null ? text : $"{text}; last recompile failed (old shaders kept): {program.Error}";
         }
     }
 
     public override object? DebugState => new
     {
         state,
-        compileError,
+        compileError = program.Error,
         slot = Slots[(int)Slot].Text,
         views = viewState,
         gameDof = gameDof.State,
@@ -197,133 +175,60 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         cocScalePxM = Math.Round(cocScale, 4),
         backgroundCocPx = Math.Round(focus > 0 ? cocScale / focus : 0, 2),
         maxCocPx = maxCoc,
-        retired = retired.Count,
     };
 
     // ---- lifecycle ----
 
     protected override string? OnEnable()
     {
-        compiledSource = null;
-        compileError = null;
         state = "waiting for the first frame";
         smoothFocus = 0;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            log.Error($"dof: {e.Message}");
-            return FirstLine(e.Message);
-        }
         return null;
     }
 
     protected override void OnDisable()
     {
-        build.Cancel();
         gameDof.Restore("game's DoF untouched");
-        Retire(ref pipeline);
-        Retire(ref targets);
+        Retire(ref targets, TargetHeader);
         RetireViews();
-        compiledSource = null;
-        compileError = null;
-    }
-
-    public override void ShadersChanged()
-    {
-        if (!Enabled)
-            return;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            log.Error($"dof: cannot read the shaders, keeping the previous ones: {e.Message}");
-        }
-    }
-
-    // compiles on a worker (PipelineBuild); the old pipeline, or none, is used until TakeBuild swaps the new one in
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        if (source == compiledSource)
-            return;
-        compiledSource = source;
-        var defines = manager.Defines.ToList();
-        var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => ReleaseBlock(b, 0, PipelineObjects));
-    }
-
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            log.Error(pipeline == null ? $"dof: shaders failed: {error}" : $"dof: recompile failed, keeping the previous shaders: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            ReleaseBlock(built, 0, PipelineObjects);
-            return;
-        }
-        Retire(ref pipeline);
-        pipeline = (Pipeline*)built;
-        compileError = null;
     }
 
     public override void Update()
     {
         frame++;
-        TakeBuild();
         // the game's DoF is taken out only while ours runs: a frame where ours returned early keeps the game's
         gameDof.Update(Enabled && recorded);
         recorded = false;
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            ReleaseBlock(r.Block, r.Offset, r.Count);
-            retired.RemoveAt(i);
-        }
     }
 
     // ---- main thread: recording ----
 
     public override void Record(nint context)
     {
+        var pipeline = program.Current;
         if (pipeline == null)
             return;
         var slot = Slots[(int)Slot];
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var image = *(KernelTexture**)(rtm + slot.ImageEntry);
+        var image = *(KernelTexture**)((byte*)rtm + slot.ImageEntry);
         if (image == null)
-            image = *(KernelTexture**)(rtm + RtmSceneColor);
-        var depth = *(KernelTexture**)(rtm + slot.Depth);
-        var depthMain = *(KernelTexture**)(rtm + RtmMainDepth);
-        if (!Ready(image) || !Ready(depth) || !Ready(depthMain) || *(nint*)((byte*)image + TextureD3D) == 0)
+            image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        var depth = *(KernelTexture**)((byte*)rtm + slot.Depth);
+        var depthMain = rtm->DepthStencil;
+        if (!Ready(image) || !Ready(depth) || !Ready(depthMain) || image->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var cf = *(uint*)((byte*)image + TextureFormat);
-        if (cf != FormatRgba16F)
+        var cf = image->TextureFormat;
+        if (cf != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"image format 0x{cf:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"image format 0x{(uint)cf:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
             return;
         }
         uint allocW = image->AllocatedWidth, allocH = image->AllocatedHeight;
@@ -333,7 +238,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(image->ActualWidth, allocW), Math.Min(image->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -346,16 +251,10 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             state = "no perspective main camera";
             return;
         }
-        var cam = (byte*)camera;
-        if ((byte*)&camera->ViewMatrix - cam != CamView || (byte*)&camera->ProjectionMatrix2 - cam != CamProj)
-        {
-            state = "Render::Camera layout differs from the expected one: not drawing";
-            return;
-        }
 
         if (targets == null || targets->Width != allocW || targets->Height != allocH)
         {
-            Retire(ref targets);
+            Retire(ref targets, TargetHeader);
             try
             {
                 targets = CreateTargets(allocW, allocH);
@@ -373,7 +272,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             return;
         }
 
-        var constants = BuildConstants(cam, w, h);
+        var constants = BuildConstants(camera, w, h);
         if (constants.Lens.X <= 0)
         {
             state = "no focus: nothing to blur (the game's DoF stays)";
@@ -385,11 +284,11 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             Constants = constants,
         };
         // the composite is a pixel shader: the tunables go to PS b13 as well as CS b13
-        var ok = manager.Params.PushBindCompute(context, slot.Key - 1)
-                 && manager.Params.PushBind(context, slot.Key - 1)
+        var ok = Host.Params.PushBindCompute(context, slot.Key - 1)
+                 && Host.Params.PushBind(context, slot.Key - 1)
                  && RenderHook.PushCallback(context, slot.Key, &Run, arg);
-        manager.Params.PushUnbindCompute(context, slot.Key + 1);
-        manager.Params.PushUnbind(context, slot.Key + 1);
+        Host.Params.PushUnbindCompute(context, slot.Key + 1);
+        Host.Params.PushUnbind(context, slot.Key + 1);
         if (!ok)
         {
             state = "could not record (tunables buffer or command memory)";
@@ -397,25 +296,24 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         }
         recordedFrames++;
         recorded = true;
-        lastRecordTick = Environment.TickCount64;
         state = $"{w}×{h}, half {constants.HalfWidth}×{constants.HalfHeight}, {slot.Text}";
     }
 
-    private Constants BuildConstants(byte* cam, uint w, uint h)
+    private Constants BuildConstants(RenderCamera* camera, uint w, uint h)
     {
-        var view = Load(cam + CamView);
-        var proj = Load(cam + CamProj);
+        var view = Load((byte*)&camera->ViewMatrix);
+        var proj = Load((byte*)&camera->ProjectionMatrix2);
         var invProj = Invert(proj);
         var p22 = Math.Abs(proj[5]);
         focalLength = (float)(SensorHeight * 0.5 * p22);
 
         // the game's DoF state and focus values
         var pem = PostEffectManager.Instance();
-        gameDofOn = pem != null && (*(uint*)((byte*)pem + PemFlags) & FlagDof) != 0;
+        gameDofOn = pem != null && pem->Flags.HasFlag(PostEffectFlags.DepthOfField);
         if (gameDofOn)
             gameDofFrames++;
         var env = EnvManager.Instance();
-        gameDofOwner = env == null ? (byte)0 : *((byte*)env + EnvDofOwner);
+        gameDofOwner = env == null ? (byte)0 : *((byte*)env + KernelOffsets.Environment.DofOverrideOwner);
         float scale = 0, s = 0, n = DefaultFNumber;
         string source;
         var auto = AutoFocus(view, out focusTarget);
@@ -573,11 +471,11 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         return inv;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     // ---- render thread ----
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     [UnmanagedCallersOnly]
     private static void Run(void* argument)
@@ -708,60 +606,30 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    private static nint Device3D()
+    // runs on a worker thread, so it must not touch the feature's fields
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
-
-    // worker thread (PipelineBuild): touches no feature or manager state
-    private static Pipeline* Build(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
+        p->Prep = s.Compute("CSPrep", ("DOF_PASS", "1"));
+        p->Neighbor = s.Compute("CSNeighbor", ("DOF_PASS", "2"));
+        p->Gather = s.Compute("CSGather", ("DOF_PASS", "3"));
+        p->CompositeVs = s.Vertex("VSComposite", ("DOF_PASS", "4"));
+        p->CompositePs = s.Pixel("PSComposite", ("DOF_PASS", "4"));
+        p->Reset = s.Compute("CSReset", ("DOF_PASS", "5"));
+        p->Reduce = s.Compute("CSReduce", ("DOF_PASS", "6"));
+        p->Args = s.Compute("CSArgs", ("DOF_PASS", "7"));
+        // premultiplied over: rgb = src + dst·(1 − src.a); the image's alpha is left as it is
+        p->Blend = s.Blend(new D3D11.BlendDesc
         {
-            p->Prep = Shader(device, source, path, defines, 1, "CSPrep");
-            p->Neighbor = Shader(device, source, path, defines, 2, "CSNeighbor");
-            p->Gather = Shader(device, source, path, defines, 3, "CSGather");
-            p->CompositeVs = Shader(device, source, path, defines, 4, "VSComposite", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->CompositePs = Shader(device, source, path, defines, 4, "PSComposite", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->Reset = Shader(device, source, path, defines, 5, "CSReset");
-            p->Reduce = Shader(device, source, path, defines, 6, "CSReduce");
-            p->Args = Shader(device, source, path, defines, 7, "CSArgs");
-            // premultiplied over: rgb = src + dst·(1 − src.a); the image's alpha is left as it is
-            var blend = new D3D11.BlendDesc
+            Rt0 = new D3D11.RenderTargetBlendDesc
             {
-                Rt0 = new D3D11.RenderTargetBlendDesc
-                {
-                    BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = BlendInvSrcAlpha, BlendOp = D3D11.BlendOpAdd,
-                    SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
-                    WriteMask = 7,
-                },
-            };
-            p->Blend = Check(D3D11.CreateBlendState(device, blend, out var bhr), bhr, "CreateBlendState");
-            (p->ArgsBuffer, p->ArgsUav) = CreateArgsBuffer(device);
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(Constants), out var hr), hr, "CreateBuffer");
-            p->Sampler = D3D11Views.CreateLinearClampSampler(device);
-            if (p->Sampler == 0)
-                throw new InvalidOperationException("CreateSamplerState failed");
-            return p;
-        }
-        catch
-        {
-            ReleaseBlock((nint)p, 0, PipelineObjects);
-            throw;
-        }
-    }
-
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> features, int pass,
-                               string entry, string target = "cs_5_0", int createIndex = D3D11.CreateComputeShaderIndex)
-    {
-        var defines = features.Append(("DOF_PASS", pass.ToString())).ToList();
-        var code = D3DCompiler.Compile(source, path, entry, target, defines, out var messages)
-                   ?? throw new InvalidOperationException($"{entry}: {messages}");
-        return Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");
+                BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = BlendInvSrcAlpha, BlendOp = D3D11.BlendOpAdd,
+                SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
+                WriteMask = 7,
+            },
+        });
+        (p->ArgsBuffer, p->ArgsUav) = CreateArgsBuffer(s.Device);
+        p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
+        p->Sampler = s.LinearClampSampler();
     }
 
     private const int BlendInvSrcAlpha = 6;   // D3D11_BLEND_INV_SRC_ALPHA
@@ -804,14 +672,14 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     /// D3D textures; kept while they stay the same.</summary>
     private bool EnsureViews(KernelTexture* image, KernelTexture* depth, KernelTexture* depthMain)
     {
-        var keys = (*(nint*)((byte*)image + TextureD3D), *(nint*)((byte*)depth + TextureD3D),
-                    *(nint*)((byte*)depthMain + TextureD3D));
+        var keys = ((nint)image->D3D11Texture2D, (nint)depth->D3D11Texture2D,
+                    (nint)depthMain->D3D11Texture2D);
         if (views != null && keys == viewKeys)
             return views->ImageRtv != 0;
         RetireViews();
         if (keys.Item1 == 0)
             return false;
-        var device = Device3D();
+        var device = Gpu.Device();
         var v = (Views*)NativeMemory.AllocZeroed((nuint)sizeof(Views));
         var rtvDesc = new ViewDesc { Format = D3D11.FormatR16G16B16A16Float, Dimension = 4 }; // TEXTURE2D, mip 0
         nint rtv = 0;
@@ -830,18 +698,12 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     private void RetireViews()
     {
-        if (views != null)
-            retired.Add(new Retired((nint)views, 0, ViewObjects, frame, Environment.TickCount64));
-        views = null;
+        Retire(ref views);
         viewKeys = default;
     }
 
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
-
     private static Targets* CreateTargets(uint width, uint height)
     {
-        var device = Device3D();
         var t = (Targets*)NativeMemory.AllocZeroed((nuint)sizeof(Targets));
         t->Width = width;
         t->Height = height;
@@ -852,77 +714,19 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         try
         {
             var f16 = D3D11.FormatR16G16B16A16Float;
-            (t->Prep, t->PrepSrv, t->PrepUav) = Texture(device, t->HalfWidth, t->HalfHeight, f16);
-            (t->Tile, t->TileSrv, t->TileUav) = Texture(device, t->TilesX, t->TilesY, DxgiR16G16Float);
-            (t->Neighbor, t->NeighborSrv, t->NeighborUav) = Texture(device, t->TilesX, t->TilesY, DxgiR16G16Float);
-            (t->Far, t->FarSrv, t->FarUav) = Texture(device, t->HalfWidth, t->HalfHeight, f16);
-            (t->Near, t->NearSrv, t->NearUav) = Texture(device, t->HalfWidth, t->HalfHeight, f16);
+            (t->Prep, t->PrepSrv, t->PrepUav) = Gpu.Texture(t->HalfWidth, t->HalfHeight, f16);
+            (t->Tile, t->TileSrv, t->TileUav) = Gpu.Texture(t->TilesX, t->TilesY, DxgiR16G16Float);
+            (t->Neighbor, t->NeighborSrv, t->NeighborUav) = Gpu.Texture(t->TilesX, t->TilesY, DxgiR16G16Float);
+            (t->Far, t->FarSrv, t->FarUav) = Gpu.Texture(t->HalfWidth, t->HalfHeight, f16);
+            (t->Near, t->NearSrv, t->NearUav) = Gpu.Texture(t->HalfWidth, t->HalfHeight, f16);
             return t;
         }
         catch
         {
-            ReleaseBlock((nint)t, TargetHeader, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Targets>(TargetHeader), TargetHeader);
             throw;
         }
     }
 
-    private static (nint Texture, nint Srv, nint Uav) Texture(nint device, uint width, uint height, uint format)
-    {
-        var texture = D3D11.CreateTexture2D(device, width, height, format,
-                                            D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out var hr);
-        if (texture == 0)
-            throw new InvalidOperationException($"CreateTexture2D {width}×{height} format {format}: hr 0x{hr:X8}");
-        var srv = D3D11.CreateShaderResourceView(device, texture, out hr);
-        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, texture, out hr);
-        if (srv == 0 || uav == 0)
-        {
-            D3DCompiler.Release(srv);
-            D3DCompiler.Release(texture);
-            throw new InvalidOperationException($"views of a {width}×{height} format {format} texture: hr 0x{hr:X8}");
-        }
-        return (texture, srv, uav);
-    }
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add(new Retired((nint)p, 0, PipelineObjects, frame, Environment.TickCount64));
-        p = null;
-    }
-
-    private void Retire(ref Targets* t)
-    {
-        if (t != null)
-            retired.Add(new Retired((nint)t, TargetHeader, TargetObjects, frame, Environment.TickCount64));
-        t = null;
-    }
-
-    private static void ReleaseBlock(nint block, int offset, int count)
-    {
-        var objects = (nint*)(block + offset);
-        for (var i = 0; i < count; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
-    }
-
-    private static string FirstLine(string text)
-    {
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
-    }
-
-    public override void Dispose()
-    {
-        build.Dispose();
-        gameDof.Dispose();
-        Retire(ref pipeline);
-        Retire(ref targets);
-        RetireViews();
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            ReleaseBlock(r.Block, r.Offset, r.Count);
-        retired.Clear();
-    }
+    public override void Dispose() => gameDof.Dispose();
 }
