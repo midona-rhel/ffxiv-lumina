@@ -29,6 +29,9 @@ internal sealed unsafe class SkylightingFeature : Feature
     private const uint RestoreOcclusionKey = 0xC6FFFFE0;
     private const uint ParamsBindKey = 0xC30005E7, ParamsUnbindKey = 0xC30005E9;
     private const uint ProbesKey = 0xC30005E1;   // the probe update, its own profiler range
+    // the debug views that show in the scene colour: end of stage 6, right after the composites that turn this pass's
+    // G3.b into the lit image (drawn earlier, they would be overwritten); after Wetness's and Clustered lighting's
+    // views and before Hair's, in the order the passes run
     private const uint DebugKey = 0xC6FFFFF0;
     private const uint DebugParamsBindKey = DebugKey - 1, DebugParamsUnbindKey = DebugKey + 1;
 
@@ -132,6 +135,7 @@ internal sealed unsafe class SkylightingFeature : Feature
         manager.Profiler.Add("skylight", "C/3 Lumina skylighting", ParamsBindKey - 1, ParamsUnbindKey + 1);
         manager.Profiler.Add("skylight", "C/3 Lumina skylight probes", ProbesKey - 1, ProbesKey + 1);
         manager.Profiler.Add("skylight", "C/3 Lumina bed tile", 0xC30005E3, 0xC30005E5);
+        manager.Profiler.Add("skylight", "C/6 Lumina skylighting debug view", DebugParamsBindKey - 1, DebugParamsUnbindKey + 1);
     }
 
     public override string Id => "skylight";

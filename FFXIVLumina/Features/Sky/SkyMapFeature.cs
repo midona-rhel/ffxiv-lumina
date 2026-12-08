@@ -20,11 +20,16 @@ namespace FFXIVLumina.Features.Sky;
 /// kept with a reference of our own. The map is built at stage 9 order 0x40301 and bound to the water PS at
 /// t<see cref="TextureSlots.SkyMap"/> from 0x403EF to the end of stage 9. Clouds are not in the map: the game draws them
 /// after the sky, into its own target.
+/// Debug views (SKY_DEBUG) at the map's own pass: CS LuminaParams bound around the build (CSSky reads the view), then
+/// the map copied into the scene colour's top-left corner at 0x40304.
 /// </summary>
 internal sealed unsafe class SkyMapFeature : Feature
 {
     public const uint Width = 128, Height = 64, Mips = 6;
     private const uint BuildKey = 0xC9040301;
+    private const uint ParamsBindKey = BuildKey - 1, ParamsUnbindKey = BuildKey + 1;
+    private const uint ViewKey = BuildKey + 3;   // the debug view: right after the build, before the env cube (0x40310)
+    private const uint FormatRgba16F = 0x2460;   // the scene colour's engine format, the map's own
     private const uint BindKey = 0xC90403EF;
     private const uint UnbindKey = 0xC9FFFFFF;
     private const string ShaderFile = "Sky/sky_map.hlsl";
@@ -60,6 +65,12 @@ internal sealed unsafe class SkyMapFeature : Feature
         public nint Srv;   // 0: unbind
     }
 
+    private struct ViewArg
+    {
+        public Pipeline* Pipeline;
+        public Texture* Scene;
+    }
+
     private readonly FeatureManager manager;
     private readonly List<(nint Block, nint Com, long Tick)> retired = new();
     private Pipeline* pipeline;
@@ -87,7 +98,11 @@ internal sealed unsafe class SkyMapFeature : Feature
     private string state = "off", found = "";
     private long lastRecordTick;
 
-    public SkyMapFeature(FeatureManager manager) => this.manager = manager;
+    public SkyMapFeature(FeatureManager manager)
+    {
+        this.manager = manager;
+        manager.Profiler.Add("sky", "C/9 Lumina sky map debug view", ViewKey - 1, ViewKey + 1);
+    }
 
     public override string Id => "sky";
     public override string Title => "Sky map";
@@ -96,6 +111,7 @@ internal sealed unsafe class SkyMapFeature : Feature
     public override string Summary => "Shows the real sky in water reflections.";
     public override bool DefaultOn => true;
     public override string Status => Enabled ? state : "off (the water reflects the game's baked environment)";
+    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     private double readMs, findMs;
 
@@ -205,8 +221,14 @@ internal sealed unsafe class SkyMapFeature : Feature
         var sky1 = clear ? 0 : held1;
         var sky2 = !clear && two ? held2 : 0;
         var arg = new BuildArg { Pipeline = pipeline, Sky1 = sky1, Sky2 = sky2, Constants = constants };
-        if (RenderHook.PushCallback(context, BuildKey, &OnBuild, arg))
+        manager.Params.PushBindCompute(context, ParamsBindKey);   // unbound, CSSky reads 0: no debug view
+        var built = RenderHook.PushCallback(context, BuildKey, &OnBuild, arg);
+        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
+        if (built)
         {
+            var scene = manager.DebugMode(this, "SKY_DEBUG") != 0 ? SceneColour() : null;
+            if (scene != null)
+                RenderHook.PushCallback(context, ViewKey, &OnView, new ViewArg { Pipeline = pipeline, Scene = scene });
             RenderHook.PushCallback(context, BindKey, &OnBind, new BindArg { Srv = pipeline->Srv });
             RenderHook.PushCallback(context, UnbindKey, &OnBind, new BindArg());
             lastRecordTick = Environment.TickCount64;
@@ -219,6 +241,15 @@ internal sealed unsafe class SkyMapFeature : Feature
             }
         }
         readMs = DebugMs(readStart);
+    }
+
+    /// <summary>The scene colour, if the map can be copied into its corner (same format, large enough); else null.</summary>
+    private static Texture* SceneColour()
+    {
+        var rtm = (byte*)FFXIVClientStructs.FFXIV.Client.Graphics.Render.RenderTargetManager.Instance();
+        var scene = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
+        return scene != null && (uint)scene->TextureFormat == FormatRgba16F && scene->AllocatedWidth >= Width
+               && scene->AllocatedHeight >= Height ? scene : null;
     }
 
     // ---- reading the game's sky draw (main thread) ----
@@ -588,6 +619,35 @@ internal sealed unsafe class SkyMapFeature : Feature
         }
     }
 
+    /// <summary>The debug view: the map's mip 0 into the scene colour's top-left corner (same texel format, so a copy).</summary>
+    [UnmanagedCallersOnly]
+    private static void OnView(void* argument)
+    {
+        try
+        {
+            var a = (ViewArg*)argument;
+            var ctx = RenderHook.D3DContext();
+            var scene = (nint)a->Scene->D3D11Texture2D;
+            if (ctx == 0 || scene == 0 || a->Pipeline->Texture == 0)
+                return;
+            D3D11State saved;
+            D3D11State.Capture(&saved, ctx);
+            try
+            {
+                D3D11State.SetRenderTarget(ctx, 0);
+                D3D11.CopyTopLeft(ctx, scene, a->Pipeline->Texture, Width, Height);
+            }
+            finally
+            {
+                D3D11State.Restore(&saved, ctx);
+            }
+        }
+        catch (Exception e)
+        {
+            NativeGuard.Fault("sky", nameof(OnView), e);
+        }
+    }
+
     [UnmanagedCallersOnly]
     private static void OnBind(void* argument)
     {
@@ -616,7 +676,7 @@ internal sealed unsafe class SkyMapFeature : Feature
         if (device == null || device->D3D11Forwarder == null)
             throw new InvalidOperationException("no D3D11 device");
         var d = (nint)device->D3D11Forwarder;
-        var source = ShaderSource.Load(manager.ShaderPath(ShaderFile), manager.Values);
+        var source = ShaderSource.Load(manager.ShaderPath(ShaderFile), manager.Values, manager.ParamLayout);
         var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
         try
         {

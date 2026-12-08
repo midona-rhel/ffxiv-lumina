@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -22,8 +24,10 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     private const uint PunctualKey = 0xC3000430;
     // Opaque local lights have finished. Run before SSGI reads the diffuse target at C/3/0x5C4.
     private const uint BuildKey = 0xC30005B8, ShadeKey = 0xC30005BC;
-    // Overlay the lit scene after Lumina's bloom capture and before the stage-D post-processing draws.
-    private const uint GridKey = 0xCDFFFFFC;
+    // The grid view overlays the scene colour at the end of stage 6: the first point after this feature's pass where the
+    // scene colour holds the lit image (the stage-6 composites overwrite anything drawn earlier). After Wetness's debug
+    // view and before Skylighting's and Hair's, in the order the passes run.
+    private const uint GridKey = 0xC6FFFFE5;
     private const uint TileSize = 32, Slices = 24, MaxLights = 1024;
     private const int ClusteredView = 0, ReferenceView = 1, DifferenceView = 2, GridView = 3;
     private const int RetireFrames = 4, RetireMilliseconds = 500;
@@ -117,7 +121,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         manager.Profiler.Add(Id, "C/3 clustered punctual copy", PunctualKey - 1, PunctualKey + 1);
         manager.Profiler.Add(Id, "C/3 clustered light lists", BuildKey - 1, BuildKey + 1);
         manager.Profiler.Add(Id, "C/3 clustered opaque shading", ShadeKey - 1, ShadeKey + 1);
-        manager.Profiler.Add(Id, "clustered light grid overlay", GridKey - 1, GridKey + 1);
+        manager.Profiler.Add(Id, "C/6 clustered light grid overlay", GridKey - 1, GridKey + 1);
     }
 
     public override string Id => "clusteredlighting";
@@ -131,6 +135,38 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         completed = pipeline == null ? 0 : Volatile.Read(ref pipeline->Completed),
         keys = $"0x{CaptureKey:X8}, 0x{PunctualKey:X8}, 0x{BuildKey:X8}, 0x{ShadeKey:X8}, 0x{GridKey:X8}",
     };
+
+    public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
+    {
+        ["slice"] = debugSlice.ToString(CultureInfo.InvariantCulture),
+    };
+
+    public override bool IsDebugSetting(string name) => name is "slice";
+
+    /// <summary>"slice": the depth slice the cluster grid view shows; -1 shows every slice and the contributing lights.</summary>
+    public override string? SetSetting(string name, string value)
+    {
+        if (name != "slice")
+            return $"{Id} has no setting {name}";
+        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var s) || s < -1 || s >= Slices)
+            return $"slice: -1 to {Slices - 1}";
+        debugSlice = s;
+        return null;
+    }
+
+    public override bool HasDebugControls => true;
+
+    public override void DrawDebug(Action<string, string> set)
+    {
+        if (mode != GridView)
+            return;
+        var slice = debugSlice;
+        ImGui.SetNextItemWidth(220);
+        if (ImGui.SliderInt("Grid depth slice", ref slice, -1, (int)Slices - 1, slice < 0 ? "All" : "%d"))
+            set("slice", slice.ToString(CultureInfo.InvariantCulture));
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Shows the lights listed for one depth slice. All also marks which lights actually light each tile.");
+    }
 
     protected override string? OnEnable()
     {
@@ -208,7 +244,6 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     public override void Record(nint context)
     {
         mode = Math.Clamp(manager.DebugMode(this, "CLUSTERED_LIGHTS_VIEW", ClusteredView), ClusteredView, GridView);
-        debugSlice = Math.Clamp(manager.DebugMode(this, "CLUSTERED_LIGHTS_SLICE", -1), -1, (int)Slices - 1);
         if (pipeline == null)
             return;
         var rtm = RenderTargetManager.Instance();
@@ -240,9 +275,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         var target = diffuse;
         if (mode == GridView)
         {
-            target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
-            if (target == null)
-                target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+            target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
             if (!ReadyTarget(target, w, h, TextureFormat.R16G16B16A16_FLOAT))
             {
                 state = "waiting for the scene color target";

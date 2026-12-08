@@ -13,6 +13,10 @@
 // BLOOM_RADIUS: the share of each level's light handed on to the next, twice as wide one
 #define BLOOM_RADIUS 0.7 // [0.3, 0.95] Changes how far the glow spreads.
 
+// ## Debug
+// BLOOM_DEBUG: drawn here, where the glow is mixed in (inside Lumina's tone map pass)
+#define BLOOM_DEBUG 0 // [0, 2] 0 Off; 1 Glow only: Shows only the light the glow adds.; 2 Blurred image: Shows the whole blurred image the glow is taken from.
+
 #ifndef LUMINA_BLOOM_COMPOSITE
 #define LUMINA_BLOOM_COMPOSITE
 
@@ -29,7 +33,13 @@ float3 BloomComposite(float3 x, float2 pixel, float invScale)
     float w, h;
     LuminaBloom.GetDimensions(w, h);
     float4 s = LuminaBloom.SampleLevel(LuminaBloomSampler, pixel * 0.5 / max(float2(w, h), 1.0), 0);
-    return lerp(x, s.rgb * (invScale * invScale), BLOOM_STRENGTH * saturate(s.a));
+    float3 glow = s.rgb * (invScale * invScale);
+    float share = BLOOM_STRENGTH * saturate(s.a);
+    if (BLOOM_DEBUG == 1)
+        return glow * share;
+    if (BLOOM_DEBUG == 2)
+        return glow;
+    return lerp(x, glow, share);
 }
 #else
 float3 BloomComposite(float3 x, float2 pixel, float invScale) { return x; }
