@@ -111,22 +111,18 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
 #elif BLOOM_PASS == 3
 
-float3 TapLow(Texture2D<float4> image, float2 c, float2 o)
+float3 Upsample(Texture2D<float4> fine, Texture2D<float4> coarse, uint2 pixel, float radius,
+                float2 lo, float2 hi, float2 upperWeight)
 {
-    return image.SampleLevel(Linear, clamp(c + o, 0.5, SrcRegion - 0.5) * SrcTexel, 0).rgb;
-}
-
-float3 Upsample(Texture2D<float4> fine, Texture2D<float4> coarse, uint2 pixel, float radius)
-{
-    float2 c = (float2(pixel) + 0.5) * 0.5;
-    float3 low = (TapLow(coarse, c, float2(-1, -1)) + TapLow(coarse, c, float2(1, -1))
-                  + TapLow(coarse, c, float2(-1, 1)) + TapLow(coarse, c, float2(1, 1))
-                  + 2.0 * (TapLow(coarse, c, float2(0, -1)) + TapLow(coarse, c, float2(-1, 0))
-                           + TapLow(coarse, c, float2(1, 0)) + TapLow(coarse, c, float2(0, 1)))
-                  + 4.0 * TapLow(coarse, c, float2(0, 0))) / 16.0;
+    float3 lowerRow = lerp(coarse.SampleLevel(Linear, lo, 0).rgb,
+                           coarse.SampleLevel(Linear, float2(hi.x, lo.y), 0).rgb, upperWeight.x);
+    float3 upperRow = lerp(coarse.SampleLevel(Linear, float2(lo.x, hi.y), 0).rgb,
+                           coarse.SampleLevel(Linear, hi, 0).rgb, upperWeight.x);
+    float3 low = lerp(lowerRow, upperRow, upperWeight.y);
     float3 here = fine.Load(int3(min(pixel, HereMax), 0)).rgb;
     return lerp(here, low, radius);
 }
+
 
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID)
@@ -134,8 +130,15 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= DstSize))
         return;
 
-    float3 bloom = Upsample(Src, Low, id.xy, BLOOM_RADIUS);
-    float3 glare = Upsample(GlareSrc, GlareLow, id.xy, BLOOM_GLARE_RADIUS);
+    // At 2× upsampling, centres alternate between quarter and three-quarter texels.
+    // Pair their tent weights so four bilinear reads reproduce the nine-tap filter.
+    float2 odd = float2(id.xy & 1u);
+    float2 centre = (float2(id.xy) + 0.5) * 0.5;
+    float2 lo = clamp(centre - lerp(11.0 / 12.0, 11.0 / 20.0, odd), 0.5, SrcRegion - 0.5) * SrcTexel;
+    float2 hi = clamp(centre + lerp(11.0 / 20.0, 11.0 / 12.0, odd), 0.5, SrcRegion - 0.5) * SrcTexel;
+    float2 upperWeight = lerp(0.625, 0.375, odd);
+    float3 bloom = Upsample(Src, Low, id.xy, BLOOM_RADIUS, lo, hi, upperWeight);
+    float3 glare = Upsample(GlareSrc, GlareLow, id.xy, BLOOM_GLARE_RADIUS, lo, hi, upperWeight);
     if (Combine != 0)
     {
         float3 glow = BLOOM_DEBUG == 2 ? bloom + glare
