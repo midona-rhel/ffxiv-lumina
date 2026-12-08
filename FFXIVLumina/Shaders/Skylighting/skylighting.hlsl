@@ -251,7 +251,9 @@ float SkyVisibility(float3 p, float3 n)
     if (reach >= 1.0)
         return 1.0;
 
-    float3 g = (p + n * 0.5 * CELL) / CELL - 0.5;
+    // Look up the grid a little in front of the surface.
+    // - This keeps most of the 8 nearby probes out of the roof or wall.
+    float3 g = (p + n * 0.75 * CELL) / CELL - 0.5;
     int3 base = int3(floor(g));
     float3 f = g - base;
     float4 c = 0;
@@ -259,7 +261,8 @@ float SkyVisibility(float3 p, float3 n)
     float blend = smoothstep(0.0, 1.0, g_ProbeUpdate.x);
     float4 roofDepths, roofCoverage;
     RoofCoverage(p, roofDepths, roofCoverage);
-    bool covered = any(roofCoverage > 0.0);
+    // The width of one grid cell, measured along the surface normal.
+    float cellAcross = dot(CELL, abs(n));
     [unroll] for (int k = 0; k < 8; k++)
     {
         int3 o = int3(k & 1, (k >> 1) & 1, k >> 2);
@@ -268,18 +271,18 @@ float SkyVisibility(float3 p, float3 n)
             continue;
         float3 tri = lerp(1.0 - f, f, float3(o));
         float w = tri.x * tri.y * tri.z;
-        // A probe across the surface may be inside the wall or ground.
+        // A probe behind the surface may be inside the wall or ground.
+        // - Its weight fades out over one cell, not at a hard line.
+        // - On sloped surfaces this avoids cell-sized steps.
         float3 probe = (cell + 0.5) * CELL;
         float side = dot(probe - p, n);
-        w *= lerp(0.02, 1.0, smoothstep(-0.5, 0.5, side));
-        if (covered)
-        {
-            // An open probe above the roof should contribute little to a surface underneath.
-            float probeDepth = StandardRoofDepth(mul(float4(probe, 1), g_RoofViewProjection).z);
-            float margin = g_RoofDepthOptions.z;
-            float acrossRoof = dot(roofCoverage, smoothstep(-margin, margin, roofDepths - probeDepth));
-            w *= lerp(1.0, 0.001, saturate(acrossRoof));
-        }
+        w *= lerp(0.02, 1.0, smoothstep(-0.5 * cellAcross, 0.5 * cellAcross, side));
+        // An open probe above the roof should contribute little to a surface underneath.
+        // - The roof coverage already fades smoothly, so no covered/uncovered switch is needed.
+        float probeDepth = StandardRoofDepth(mul(float4(probe, 1), g_RoofViewProjection).z);
+        float margin = g_RoofDepthOptions.z;
+        float acrossRoof = dot(roofCoverage, smoothstep(-margin, margin, roofDepths - probeDepth));
+        w *= lerp(1.0, 0.001, saturate(acrossRoof));
         float4 published = Unpack(tProbes.Load(int3(Atlas(cell, PUBLISHED), 0)),
                                   tProbes.Load(int3(Atlas(cell, PUBLISHED + 1), 0)));
         if (blend < 1.0)
