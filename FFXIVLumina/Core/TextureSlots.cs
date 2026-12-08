@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace FFXIVLumina.Core;
@@ -88,30 +89,61 @@ internal static class TextureSlots
     public const uint VolumeMask = 6;
     public const uint VolumeCompare = 5;
 
-    public static IReadOnlyList<(string Name, string Value)> Defines { get; } =
+    [Flags]
+    private enum Stage { Pixel = 1, Hull = 2, Domain = 4, Compute = 8 }
+    private readonly record struct Slot(string Name, char Kind, uint First, Stage Stages, uint Start, uint End, uint Count = 1);
+
+    private const uint WaterStart = 0xC90403EC, WaterEnd = 0xCA000000;
+    private const uint WaveStart = 0xC3FFFFF0, WaveEnd = 0xCA0000F1;
+    private const uint FogStart = 0xCA1FFFEF, FogEnd = 0xCA200002;
+    private const uint BloomStart = 0xCDFFFFF8, BloomEnd = 0xCE000002;
+    private const Stage WaterStages = Stage.Pixel | Stage.Domain;
+
+    private static readonly Slot[] slots =
     [
-        ("SLOT_CAUSTICS_ALBEDO", $"t{CausticsAlbedo}"),
-        ("SLOT_CAUSTICS_LIGHT", $"t{CausticsLight}"),
-        ("SLOT_CAUSTICS_MAP", $"t{CausticsMap}"),
-        ("SLOT_CAUSTICS_FRAME", $"b{CausticsFrame}"),
-        ("SLOT_PROBE_COLOR", $"t{ProbeColor}"),
-        ("SLOT_PROBE_FRAME", $"b{ProbeFrame}"),
-        ("SLOT_SKY_MAP", $"t{SkyMap}"),
-        ("SLOT_FOG_FRAME", $"b{FogFrame}"),
-        ("SLOT_BLOOM", $"t{Bloom}"),
-        ("SLOT_BLOOM_SAMPLER", $"s{BloomSampler}"),
-        ("SLOT_SUN_MASK", $"t{SunMask}"),
-        ("SLOT_CLOUD_SHADOW", $"t{CloudShadow}"),
-        ("SLOT_PARAMS", $"b{Params}"),
-        ("SLOT_WAVES_FRAME", $"b{WavesFrame}"),
-        ("SLOT_WAVES_DISP", $"t{WavesDisplacement}"),
-        ("SLOT_WAVES_SAMPLER", $"s{WavesSampler}"),
-        ("SLOT_WAVES_BED", $"t{WavesBed}"),
-        ("SLOT_VOLUME_FRAME", $"b{VolumeFrame}"),
-        ("SLOT_VOLUME", $"t{Volume}"),
-        ("SLOT_VOLUME_SAMPLER", $"s{VolumeSampler}"),
-        ("SLOT_VOLUME_ATLAS", $"t{VolumeAtlas}"),
-        ("SLOT_VOLUME_MASK", $"t{VolumeMask}"),
-        ("SLOT_VOLUME_COMPARE", $"s{VolumeCompare}"),
+        new("SLOT_CAUSTICS_ALBEDO", 't', CausticsAlbedo, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_CAUSTICS_LIGHT", 't', CausticsLight, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_CAUSTICS_MAP", 't', CausticsMap, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_CAUSTICS_FRAME", 'b', CausticsFrame, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_PROBE_COLOR", 't', ProbeColor, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_PROBE_FRAME", 'b', ProbeFrame, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_SKY_MAP", 't', SkyMap, Stage.Pixel, WaterStart, FogEnd),
+        new("SLOT_FOG_FRAME", 'b', FogFrame, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_BLOOM", 't', Bloom, Stage.Pixel, BloomStart, BloomEnd),
+        new("SLOT_BLOOM_SAMPLER", 's', BloomSampler, Stage.Pixel, BloomStart, BloomEnd),
+        new("SLOT_SUN_MASK", 't', SunMask, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_CLOUD_SHADOW", 't', CloudShadow, Stage.Pixel, WaterStart, WaterEnd),
+        new("SLOT_PARAMS", 'b', Params, WaterStages | Stage.Compute, 0, uint.MaxValue),
+        new("SLOT_WAVES_FRAME", 'b', WavesFrame, WaterStages | Stage.Hull, WaveStart, WaveEnd),
+        new("SLOT_WAVES_DISP", 't', WavesDisplacement, WaterStages, WaveStart, WaveEnd, Count: 2),
+        new("SLOT_WAVES_SAMPLER", 's', WavesSampler, WaterStages, WaveStart, WaveEnd),
+        new("SLOT_WAVES_BED", 't', WavesBed, WaterStages, WaveStart, WaveEnd),
+        new("SLOT_VOLUME_FRAME", 'b', VolumeFrame, Stage.Pixel | Stage.Compute, FogStart, FogEnd),
+        new("SLOT_VOLUME", 't', Volume, Stage.Pixel, FogStart, FogEnd),
+        new("SLOT_VOLUME_SAMPLER", 's', VolumeSampler, Stage.Pixel, FogStart, FogEnd),
+        new("SLOT_VOLUME_ATLAS", 't', VolumeAtlas, Stage.Pixel, FogStart, FogEnd),
+        new("SLOT_VOLUME_MASK", 't', VolumeMask, Stage.Pixel, FogStart, FogEnd),
+        new("SLOT_VOLUME_COMPARE", 's', VolumeCompare, Stage.Pixel, FogStart, FogEnd),
     ];
+
+    public static IReadOnlyList<(string Name, string Value)> Defines { get; } = BuildDefines();
+
+    private static List<(string Name, string Value)> BuildDefines()
+    {
+        var defines = new List<(string, string)>(slots.Length);
+        for (int i = 0; i < slots.Length; i++)
+        {
+            var a = slots[i];
+            for (int j = 0; j < i; j++)
+            {
+                var b = slots[j];
+                Stage stages = a.Stages & b.Stages;
+                if (a.Kind == b.Kind && stages != 0 && a.Start < b.End && b.Start < a.End
+                    && a.First < b.First + b.Count && b.First < a.First + a.Count)
+                    throw new InvalidOperationException($"{a.Name} and {b.Name} overlap at {a.Kind}{Math.Max(a.First, b.First)} ({stages})");
+            }
+            defines.Add((a.Name, $"{a.Kind}{a.First}"));
+        }
+        return defines;
+    }
 }

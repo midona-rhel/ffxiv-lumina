@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Dalamud.Plugin.Services;
 
@@ -19,36 +18,22 @@ internal static class ConfigStore
     private const string FileName = "config.json";
     private static readonly object Gate = new();
 
-    /// <summary>
-    /// <paramref name="directory"/>/config.json; if it does not exist yet, Dalamud's old file (<paramref name="legacyFile"/>,
-    /// Newtonsoft with "$type" names) read once with System.Text.Json and saved in the new place; else the defaults.
-    /// </summary>
-    public static Configuration Load(string directory, string legacyFile, IPluginLog log)
+    public static Configuration Load(string directory, IPluginLog log)
     {
         var path = Path.Combine(directory, FileName);
-        var source = File.Exists(path) ? path : File.Exists(legacyFile) ? legacyFile : null;
-        if (source == null)
+        if (!File.Exists(path))
             return new Configuration();
         try
         {
-            var node = JsonNode.Parse(File.ReadAllText(source));
-            if (source == legacyFile)
-                StripTypeNames(node);
-            var config = node.Deserialize(ConfigJsonContext.Default.Configuration) ?? new Configuration();
-            if (source == legacyFile)
-            {
-                Save(config, directory, log);
-                log.Information($"config: {legacyFile} copied to {path}");
-            }
-            return config;
+            return JsonSerializer.Deserialize(File.ReadAllText(path), ConfigJsonContext.Default.Configuration) ?? new Configuration();
         }
         catch (Exception e)
         {
             // the next save writes the defaults over it: keep the unreadable file next to it
-            log.Error(e, $"config: cannot read {source}; defaults used, the file is kept as {Path.GetFileName(source)}.bad");
+            log.Error(e, $"config: cannot read {path}; defaults used, the file is kept as {Path.GetFileName(path)}.bad");
             try
             {
-                File.Copy(source, source + ".bad", true);
+                File.Copy(path, path + ".bad", true);
             }
             catch (Exception)
             {
@@ -76,21 +61,6 @@ internal static class ConfigStore
         }
     }
 
-    /// <summary>Newtonsoft's TypeNameHandling entries ("$type") in Dalamud's file: not values.</summary>
-    private static void StripTypeNames(JsonNode? node)
-    {
-        if (node is JsonObject o)
-        {
-            o.Remove("$type");
-            foreach (var (_, child) in o)
-                StripTypeNames(child);
-        }
-        else if (node is JsonArray a)
-        {
-            foreach (var child in a)
-                StripTypeNames(child);
-        }
-    }
 }
 
 [JsonSourceGenerationOptions(WriteIndented = true)]

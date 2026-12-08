@@ -3,16 +3,14 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.MotionBlur;
 
@@ -40,20 +38,12 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private const uint BlurParamsBindKey = 0xCC000100, BlurKey = 0xCC000101, BlurParamsUnbindKey = 0xCC000102;
 
     // RenderTargetManager
-    private const int RtmSceneColor = 0x68, RtmDepthCopy = 0x88, RtmRenderSize = 0x428, RtmStageC = 0x4D0;
-    private const int RtmG3 = 0x38, RtmVelocity = 0x650;
     // Kernel::Texture: engine format, ID3D11Texture2D, SRV
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRg16F = 0x2250, FormatRgba16F = 0x2460, FormatD24S8 = 0x8250;
     private const uint DxgiR16G16Float = 34;
 
     // Render::Camera: View, jittered projection, previous View / Projection as used by this
     // frame's g_CameraParameter. (+0x1A0 is the unjittered projection: its M31 = M32 = 0.)
-    private const int CamView = 0x10, CamProj = 0x50, CamPrevView = 0xA0, CamPrevProj = 0xE0;
-    private const int PemFlags = 0x4470, FlagCameraMotionBlur = 1 << 8;
 
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
 
     public enum BlurMode { Both, Camera, Objects }
 
@@ -63,7 +53,6 @@ internal sealed unsafe class MotionBlurFeature : Feature
         public nint Reset, TileMax, Neighbor, Args, Pack, Blur, CopyVs, CopyPs, Constants, Sampler;
     }
 
-    private const int PipelineObjects = 10;
 
     /// <summary>Allocated-size targets: packed (blur vector + linear depth) and output RGBA16F at full size,
     /// tile max and neighbour max RG16F per tile; the indirect arguments (16 uints) and the two tile lists
@@ -82,7 +71,6 @@ internal sealed unsafe class MotionBlurFeature : Feature
         public readonly uint Capacity => TilesX * TilesY;
     }
 
-    private const int TargetObjects = 17;
     // offsets into the arguments buffer (motionblur.hlsl ARG_*)
     private const uint ArgPack = 0, ArgBlur = 12, ArgDraw = 24;
 
@@ -107,20 +95,10 @@ internal sealed unsafe class MotionBlurFeature : Feature
         public Constants Constants;
     }
 
-    private readonly record struct Retired(nint Block, int Offset, int Count, long Frame, long Tick);
-
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly List<Retired> retired = new();
-    private Pipeline* pipeline;
+    private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
-    private readonly PipelineBuild build = new();   // the shaders compile and are created on a worker (Core/PipelineBuild.cs)
-    private string? compiledSource;   // the source the current pipeline was built from, or the running build is
-    private string? compileError;
     private string state = "";
     private (uint, uint, BlurMode, bool) stateShown;
-    private long frame;
-    private long lastRecordTick;
     private bool colorFromTable;
     private nint imageRtv, imageRtvTexture;   // our RTV of the stage-C image and the ID3D11Texture2D it views
     private double cameraDelta;
@@ -128,12 +106,11 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private double[][]? lastMatrices; // formatted only when the bridge asks
     private bool gameMotionBlur;
 
-    public MotionBlurFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
-        manager.Profiler.Add("motionblur", "C/3 Lumina motion blur prep", PrepKey - 2, PrepKey + 2);
-        manager.Profiler.Add("motionblur", "C/C Lumina motion blur", BlurKey - 2, BlurKey + 2);
+        program = AddShaders<Pipeline>(ShaderFile, Build);
+        Host.Profiler.Add("motionblur", "C/3 Lumina motion blur prep", PrepKey - 2, PrepKey + 2);
+        Host.Profiler.Add("motionblur", "C/C Lumina motion blur", BlurKey - 2, BlurKey + 2);
     }
 
     public BlurMode Mode { get; private set; } = BlurMode.Both;
@@ -144,7 +121,6 @@ internal sealed unsafe class MotionBlurFeature : Feature
     // depth of field and before bloom, tone mapping and upscaling. Mode: the camera's motion, moving objects' screen
     // motion, or both.
     public override string Summary => "Blurs moving things and camera motion.";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     public override string Status
     {
@@ -152,10 +128,10 @@ internal sealed unsafe class MotionBlurFeature : Feature
         {
             if (!Enabled)
                 return "off";
-            if (pipeline == null)
-                return compileError == null ? $"on, {Mode}; compiling the shaders" : $"on, {Mode}; shaders failed: {compileError}";
+            if (program.Current == null)
+                return program.Error == null ? $"on, {Mode}; compiling the shaders" : $"on, {Mode}; shaders failed: {program.Error}";
             var text = $"on, {Mode}; {state}";
-            return compileError == null ? text : $"{text}; last recompile failed (old shaders kept): {compileError}";
+            return program.Error == null ? text : $"{text}; last recompile failed (old shaders kept): {program.Error}";
         }
     }
 
@@ -163,8 +139,8 @@ internal sealed unsafe class MotionBlurFeature : Feature
     {
         state,
         mode = Mode.ToString(),
-        compileError,
-        pipeline = pipeline != null,
+        compileError = program.Error,
+        pipeline = program.Current != null,
         targets = targets == null ? null : $"{targets->Width}×{targets->Height}, tiles {targets->TilesX}×{targets->TilesY}",
         image = colorFromTable ? "RTM+0x4D0 (stage C entry)" : "RTM+0x68 (stage C entry empty)",
         // largest |ClipToPrevClip − I| entry: about the jitter shift (~1e-3) while the camera stands still
@@ -172,7 +148,6 @@ internal sealed unsafe class MotionBlurFeature : Feature
         jitter = $"{jitter.X:0.######}, {jitter.Y:0.######}",
         prevJitter = $"{prevJitter.X:0.######}, {prevJitter.Y:0.######}",
         gameCameraMotionBlur = gameMotionBlur,
-        retired = retired.Count,
         keys = $"0x{PrepKey:X8}, 0x{BlurKey:X8}",
         matrices = lastMatrices == null ? null : new
         {
@@ -224,128 +199,48 @@ internal sealed unsafe class MotionBlurFeature : Feature
 
     protected override string? OnEnable()
     {
-        compiledSource = null;
-        compileError = null;
         state = "waiting for the first frame";
         stateShown = default;
-        try
-        {
-            StartBuild();   // draws nothing until the shaders are ready (Update adopts them)
-        }
-        catch (Exception e)
-        {
-            log.Error($"motionblur: {e.Message}");
-            return FirstLine(e.Message);
-        }
         return null;
-    }
-
-    /// <summary>Main thread: a build of the current source on a worker, unless the pipeline is (being) built from
-    /// it already. Throws when the source cannot be read.</summary>
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        if (source == compiledSource)
-            return;
-        compiledSource = source;
-        var defines = manager.Defines.ToList();
-        var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => ReleaseBlock(b, 0, PipelineObjects));
     }
 
     protected override void OnDisable()
     {
-        build.Cancel();
-        Retire(ref pipeline);
-        Retire(ref targets);
+        Retire(ref targets, offset: 16);
         RetireImageRtv();
-        compiledSource = null;
-        compileError = null;
-    }
-
-    public override void ShadersChanged()
-    {
-        if (!Enabled)
-            return;
-        try
-        {
-            StartBuild();   // the current pipeline keeps drawing until the new one is ready
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            log.Error($"motionblur: cannot read the shaders, keeping the previous ones: {e.Message}");
-        }
-    }
-
-    /// <summary>Main thread (Update): adopts a finished build; the pipeline it replaces is retired.</summary>
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            log.Error(pipeline == null ? $"motionblur: shaders failed: {error}"
-                                       : $"motionblur: recompile failed, keeping the previous shaders: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            ReleaseBlock(built, 0, PipelineObjects);
-            return;
-        }
-        Retire(ref pipeline);
-        pipeline = (Pipeline*)built;
-        compileError = null;
-    }
-
-    public override void Update()
-    {
-        frame++;
-        TakeBuild();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            Release(r);
-            retired.RemoveAt(i);
-        }
     }
 
     // ---- main thread: recording ----
 
     public override void Record(nint context)
     {
+        var pipeline = program.Current;
         if (pipeline == null)
             return;
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var velocity = *(KernelTexture**)(rtm + RtmVelocity);
-        var depth = *(KernelTexture**)(rtm + RtmDepthCopy);
-        var g3 = *(KernelTexture**)(rtm + RtmG3);
-        var color = *(KernelTexture**)(rtm + RtmStageC);
+        var velocity = rtm->Velocity;
+        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
+        var g3 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G3);
+        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageC);
         colorFromTable = color != null;
         if (color == null)
-            color = *(KernelTexture**)(rtm + RtmSceneColor);
-        if (!Ready(velocity) || !Ready(depth) || !Ready(g3) || !Ready(color) || *(nint*)((byte*)color + TextureD3D) == 0)
+            color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        if (!Ready(velocity) || !Ready(depth) || !Ready(g3) || !Ready(color) || color->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        uint vf = *(uint*)((byte*)velocity + TextureFormat), df = *(uint*)((byte*)depth + TextureFormat);
-        uint cf = *(uint*)((byte*)color + TextureFormat), gf = *(uint*)((byte*)g3 + TextureFormat);
-        if (vf != FormatRg16F || df != FormatD24S8 || cf != FormatRgba16F || gf != FormatRgba16F)
+        TextureFormat vf = velocity->TextureFormat, df = depth->TextureFormat;
+        TextureFormat cf = color->TextureFormat, gf = g3->TextureFormat;
+        if (vf != TextureFormat.R16G16_FLOAT || df != TextureFormat.D24_UNORM_S8_UINT_3 || cf != TextureFormat.R16G16B16A16_FLOAT || gf != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"formats velocity 0x{vf:X} / depth 0x{df:X} / image 0x{cf:X} / G3 0x{gf:X}, expected 0x{FormatRg16F:X} / " +
-                    $"0x{FormatD24S8:X} / 0x{FormatRgba16F:X} / 0x{FormatRgba16F:X}: not drawing";
+            state = $"formats velocity 0x{(uint)vf:X} / depth 0x{(uint)df:X} / image 0x{(uint)cf:X} / G3 0x{(uint)gf:X}, expected 0x{(uint)TextureFormat.R16G16_FLOAT:X} / " +
+                    $"0x{(uint)TextureFormat.D24_UNORM_S8_UINT_3:X} / 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X} / 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
             return;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
@@ -356,7 +251,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -369,16 +264,10 @@ internal sealed unsafe class MotionBlurFeature : Feature
             state = "no perspective main camera";
             return;
         }
-        var cam = (byte*)camera;
-        if ((byte*)&camera->ViewMatrix - cam != CamView || (byte*)&camera->ProjectionMatrix2 - cam != CamProj)
-        {
-            state = "Render::Camera layout differs from the expected one: not drawing";
-            return;
-        }
 
         if (targets == null || targets->Width != allocW || targets->Height != allocH)
         {
-            Retire(ref targets);
+            Retire(ref targets, offset: 16);
             try
             {
                 targets = CreateTargets(allocW, allocH);
@@ -390,30 +279,29 @@ internal sealed unsafe class MotionBlurFeature : Feature
             }
         }
 
-        var constants = BuildConstants(cam, w, h);
+        var constants = BuildConstants(camera, w, h);
         constants.Capacity = targets->Capacity;
         var pem = PostEffectManager.Instance();
-        gameMotionBlur = pem != null && (*(uint*)((byte*)pem + PemFlags) & FlagCameraMotionBlur) != 0;
+        gameMotionBlur = pem != null && pem->Flags.HasFlag(PostEffectFlags.CameraMotionBlur);
 
         var prep = new Arg { Pipeline = pipeline, Targets = targets, A = velocity, B = depth, C = g3, Constants = constants };
-        if (!EnsureImageRtv(*(nint*)((byte*)color + TextureD3D)))
+        if (!EnsureImageRtv((nint)color->D3D11Texture2D))
         {
             state = "could not create a render target view of the image: not drawing";
             return;
         }
         var blur = new Arg { Pipeline = pipeline, Targets = targets, A = color, ImageRtv = imageRtv, Constants = constants };
-        var ok = manager.Params.PushBindCompute(context, PrepParamsBindKey)
+        var ok = Host.Params.PushBindCompute(context, PrepParamsBindKey)
                  && RenderHook.PushCallback(context, PrepKey, &RunPrep, prep);
-        manager.Params.PushUnbindCompute(context, PrepParamsUnbindKey);
-        ok = ok && manager.Params.PushBindCompute(context, BlurParamsBindKey)
+        Host.Params.PushUnbindCompute(context, PrepParamsUnbindKey);
+        ok = ok && Host.Params.PushBindCompute(context, BlurParamsBindKey)
                 && RenderHook.PushCallback(context, BlurKey, &RunBlur, blur);
-        manager.Params.PushUnbindCompute(context, BlurParamsUnbindKey);
+        Host.Params.PushUnbindCompute(context, BlurParamsUnbindKey);
         if (!ok)
         {
             state = "could not record (tunables buffer or command memory)";
             return;
         }
-        lastRecordTick = Environment.TickCount64;
         var shown = (w, h, Mode, colorFromTable);
         if (shown != stateShown)
         {
@@ -430,12 +318,13 @@ internal sealed unsafe class MotionBlurFeature : Feature
     /// (0, 0, 0, 1); the jitter is read from the projections (Proj × Translate(j) puts j·M34 into M31/M32, the frustum
     /// is symmetric otherwise), because Camera+0x280/+0x288 do not hold it at record time.
     /// </summary>
-    private Constants BuildConstants(byte* cam, uint w, uint h)
+    private Constants BuildConstants(RenderCamera* camera, uint w, uint h)
     {
-        var view = Affine(Load(cam + CamView));
-        var proj = Load(cam + CamProj);
-        var prevView = Affine(Load(cam + CamPrevView));
-        var prevProj = Load(cam + CamPrevProj);
+        var view = Affine(Load((byte*)&camera->ViewMatrix));
+        var proj = Load((byte*)&camera->ProjectionMatrix2);
+        var cam = (byte*)camera;
+        var prevView = Affine(Load(cam + KernelOffsets.Camera.PreviousView));
+        var prevProj = Load(cam + KernelOffsets.Camera.PreviousProjection);
         jitter = Jitter(proj);
         prevJitter = Jitter(prevProj);
         var invProj = Invert(proj);
@@ -547,11 +436,11 @@ internal sealed unsafe class MotionBlurFeature : Feature
         return inv;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     // ---- render thread ----
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     [UnmanagedCallersOnly]
     private static void RunPrep(void* argument)
@@ -695,58 +584,24 @@ internal sealed unsafe class MotionBlurFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    private static nint Device3D()
+    /// <summary>Builds the pipeline. Runs on a worker thread, so it must not touch the feature's fields.</summary>
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
+        p->Reset = s.Compute("CSReset", ("MB_PASS", "1"));
+        p->TileMax = s.Compute("CSTileMax", ("MB_PASS", "2"));
+        p->Neighbor = s.Compute("CSNeighbor", ("MB_PASS", "3"));
+        p->Args = s.Compute("CSArgs", ("MB_PASS", "4"));
+        p->Pack = s.Compute("CSPack", ("MB_PASS", "5"));
+        p->Blur = s.Compute("CSBlur", ("MB_PASS", "6"));
+        p->CopyVs = s.Vertex("VSCopy", ("MB_PASS", "7"));
+        p->CopyPs = s.Pixel("PSCopy", ("MB_PASS", "7"));
+        p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
+        p->Sampler = s.LinearClampSampler();
     }
-
-    /// <summary>Worker (PipelineBuild): compiles and creates the pipeline from the snapshot it is given; touches no
-    /// state of the feature or the manager.</summary>
-    private static Pipeline* Build(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
-        {
-            p->Reset = Shader(device, source, path, defines, 1, "CSReset");
-            p->TileMax = Shader(device, source, path, defines, 2, "CSTileMax");
-            p->Neighbor = Shader(device, source, path, defines, 3, "CSNeighbor");
-            p->Args = Shader(device, source, path, defines, 4, "CSArgs");
-            p->Pack = Shader(device, source, path, defines, 5, "CSPack");
-            p->Blur = Shader(device, source, path, defines, 6, "CSBlur");
-            p->CopyVs = Shader(device, source, path, defines, 7, "VSCopy", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->CopyPs = Shader(device, source, path, defines, 7, "PSCopy", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(Constants), out var hr), hr, "CreateBuffer");
-            p->Sampler = D3D11Views.CreateLinearClampSampler(device);
-            if (p->Sampler == 0)
-                throw new InvalidOperationException("CreateSamplerState failed");
-            return p;
-        }
-        catch
-        {
-            ReleaseBlock((nint)p, 0, PipelineObjects);
-            throw;
-        }
-    }
-
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> features,
-                               int pass, string entry, string target = "cs_5_0",
-                               int createIndex = D3D11.CreateComputeShaderIndex)
-    {
-        var defines = features.Append(("MB_PASS", pass.ToString())).ToList();
-        var code = D3DCompiler.Compile(source, path, entry, target, defines, out var messages)
-                   ?? throw new InvalidOperationException($"{entry}: {messages}");
-        return Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");
-    }
-
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
 
     private static Targets* CreateTargets(uint width, uint height)
     {
-        var device = Device3D();
+        var device = Gpu.Device();
         var t = (Targets*)NativeMemory.AllocZeroed((nuint)sizeof(Targets));
         t->Width = width;
         t->Height = height;
@@ -754,21 +609,21 @@ internal sealed unsafe class MotionBlurFeature : Feature
         t->TilesY = (height + Tile - 1) / Tile;
         try
         {
-            (t->Packed, t->PackedSrv, t->PackedUav) = Texture(device, width, height, D3D11.FormatR16G16B16A16Float);
-            (t->TileMax, t->TileMaxSrv, t->TileMaxUav) = Texture(device, t->TilesX, t->TilesY, DxgiR16G16Float);
-            (t->NeighborMax, t->NeighborMaxSrv, t->NeighborMaxUav) = Texture(device, t->TilesX, t->TilesY, DxgiR16G16Float);
-            (t->Output, t->OutputSrv, t->OutputUav) = Texture(device, width, height, D3D11.FormatR16G16B16A16Float);
+            (t->Packed, t->PackedSrv, t->PackedUav) = Gpu.Texture(width, height, D3D11.FormatR16G16B16A16Float);
+            (t->TileMax, t->TileMaxSrv, t->TileMaxUav) = Gpu.Texture(t->TilesX, t->TilesY, DxgiR16G16Float);
+            (t->NeighborMax, t->NeighborMaxSrv, t->NeighborMaxUav) = Gpu.Texture(t->TilesX, t->TilesY, DxgiR16G16Float);
+            (t->Output, t->OutputSrv, t->OutputUav) = Gpu.Texture(width, height, D3D11.FormatR16G16B16A16Float);
             t->Args = RawBuffer(device, 16 * 4, D3D11.BindUnorderedAccess, MiscDrawIndirectArgs | MiscBufferAllowRawViews);
-            t->ArgsUav = Check(D3D11Views.CreateUav(device, t->Args, FormatR32Typeless, UavBuffer, 0, 16, BufferRaw), -1, "args UAV");
+            t->ArgsUav = Gpu.Check(D3D11Views.CreateUav(device, t->Args, FormatR32Typeless, UavBuffer, 0, 16, BufferRaw), -1, "args UAV");
             var listWords = 2 * t->Capacity;
             t->Lists = RawBuffer(device, listWords * 4, D3D11.BindShaderResource | D3D11.BindUnorderedAccess, MiscBufferAllowRawViews);
-            t->ListsSrv = Check(D3D11Views.CreateSrv(device, t->Lists, FormatR32Typeless, SrvBufferEx, 0, listWords, BufferRaw), -1, "lists SRV");
-            t->ListsUav = Check(D3D11Views.CreateUav(device, t->Lists, FormatR32Typeless, UavBuffer, 0, listWords, BufferRaw), -1, "lists UAV");
+            t->ListsSrv = Gpu.Check(D3D11Views.CreateSrv(device, t->Lists, FormatR32Typeless, SrvBufferEx, 0, listWords, BufferRaw), -1, "lists SRV");
+            t->ListsUav = Gpu.Check(D3D11Views.CreateUav(device, t->Lists, FormatR32Typeless, UavBuffer, 0, listWords, BufferRaw), -1, "lists UAV");
             return t;
         }
         catch
         {
-            ReleaseBlock((nint)t, 16, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Targets>(16), 16);
             throw;
         }
     }
@@ -790,38 +645,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var desc = new BufferDesc { ByteWidth = bytes, BindFlags = bindFlags, MiscFlags = miscFlags };
         nint buffer = 0;
         var hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)(*(void***)device)[3])(device, &desc, null, &buffer);
-        return Check(hr < 0 ? 0 : buffer, hr, $"CreateBuffer ({bytes} bytes)");
-    }
-
-    private static (nint Texture, nint Srv, nint Uav) Texture(nint device, uint width, uint height, uint format)
-    {
-        var texture = D3D11.CreateTexture2D(device, width, height, format,
-                                            D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out var hr);
-        if (texture == 0)
-            throw new InvalidOperationException($"CreateTexture2D {width}×{height} format {format}: hr 0x{hr:X8}");
-        var srv = D3D11.CreateShaderResourceView(device, texture, out hr);
-        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, texture, out hr);
-        if (srv == 0 || uav == 0)
-        {
-            D3DCompiler.Release(srv);
-            D3DCompiler.Release(texture);
-            throw new InvalidOperationException($"views of a {width}×{height} format {format} texture: hr 0x{hr:X8}");
-        }
-        return (texture, srv, uav);
-    }
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add(new Retired((nint)p, 0, PipelineObjects, frame, Environment.TickCount64));
-        p = null;
-    }
-
-    private void Retire(ref Targets* t)
-    {
-        if (t != null)
-            retired.Add(new Retired((nint)t, 16, TargetObjects, frame, Environment.TickCount64));
-        t = null;
+        return Gpu.Check(hr < 0 ? 0 : buffer, hr, $"CreateBuffer ({bytes} bytes)");
     }
 
     /// <summary>Main thread: Lumina's own RTV (RGBA16F, mip 0) of the stage-C image's D3D texture, re-created when the
@@ -836,7 +660,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         RetireImageRtv();
         var desc = stackalloc uint[5] { D3D11.FormatR16G16B16A16Float, 4, 0, 0, 0 };   // D3D11_RTV_DIMENSION_TEXTURE2D, mip 0
         nint rtv = 0;
-        var device = Device3D();
+        var device = Gpu.Device();
         var hr = ((delegate* unmanaged<nint, nint, uint*, nint*, int>)(*(void***)device)[9])(device, texture, desc, &rtv);
         if (hr < 0 || rtv == 0)
             return false;
@@ -847,42 +671,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
 
     private void RetireImageRtv()
     {
-        if (imageRtv != 0)
-        {
-            var block = (nint*)NativeMemory.Alloc((nuint)sizeof(nint));
-            *block = imageRtv;
-            retired.Add(new Retired((nint)block, 0, 1, frame, Environment.TickCount64));
-        }
+        RetireObject(imageRtv);
         imageRtv = imageRtvTexture = 0;
-    }
-
-    private static void Release(Retired r) => ReleaseBlock(r.Block, r.Offset, r.Count);
-
-    private static void ReleaseBlock(nint block, int offset, int count)
-    {
-        var objects = (nint*)(block + offset);
-        for (var i = 0; i < count; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
-    }
-
-    private static string FirstLine(string text)
-    {
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
-    }
-
-    public override void Dispose()
-    {
-        build.Dispose();
-        Retire(ref pipeline);
-        Retire(ref targets);
-        RetireImageRtv();
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            Release(r);
-        retired.Clear();
     }
 }
