@@ -22,10 +22,11 @@ internal interface IShaderProgram : IDisposable
 
 /// <summary>The shaders and other D3D objects a feature builds from one shader file.</summary>
 /// <remarks>
-/// Create one with Feature.AddShaders. The objects live in <typeparamref name="T"/>, a struct that holds only object
-/// pointers, so render callbacks can read it.
+/// Create one with Feature.AddShaders. The objects live in <typeparamref name="T"/>, a native struct that render
+/// callbacks can read. It holds object pointers, after an optional header of plain data.
 /// <list type="bullet">
 /// <item>Builds run on a worker thread, with the current tunables and defines.</item>
+/// <item>A variant is a number the feature picks, such as a mode or a size. The build function can read it.</item>
 /// <item>A build is skipped if nothing it depends on changed since the last build, or since the last failed one.</item>
 /// <item>The old objects stay in use until the new build is ready. Then they are freed once the render thread is done
 /// with them.</item>
@@ -38,7 +39,7 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
 {
     public delegate void Builder(ShaderBuilder shaders, T* block);
 
-    private static readonly int Objects = GpuRetirement.Objects<T>();
+    private readonly int objects, offset;
     private readonly Feature owner;
     private readonly Builder build;
     private readonly Func<int, IEnumerable<(string Name, string Value)>>? variantDefines;
@@ -47,8 +48,10 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
     private int pendingVariant, lastVariant;
 
     public ShaderProgram(Feature owner, string file, Builder build, bool autoBuild,
-                         Func<int, IEnumerable<(string Name, string Value)>>? variantDefines)
+                         Func<int, IEnumerable<(string Name, string Value)>>? variantDefines, int offset)
     {
+        this.offset = offset;
+        objects = GpuRetirement.Objects<T>(offset);
         this.owner = owner;
         this.build = build;
         this.variantDefines = variantDefines;
@@ -91,7 +94,7 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
         var defines = owner.Host.Defines.ToList();
         if (variantDefines != null)
             defines.AddRange(variantDefines(variant));
-        var key = ShaderSource.Key(source, defines);
+        var key = $"{variant}\n{ShaderSource.Key(source, defines)}";
         if (key == currentKey)
         {
             Cancel();   // back to what is built: a build in flight for something else is not wanted
@@ -104,7 +107,8 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
             return BuildState.Building;
         pendingKey = key;
         pendingVariant = variant;
-        worker.Start(device, () => Create(device, source, path, defines), b => GpuRetirement.ReleaseBlock(b, Objects));
+        worker.Start(device, () => Create(device, source, path, defines, variant),
+                     b => GpuRetirement.ReleaseBlock(b, objects, offset));
         return BuildState.Building;
     }
 
@@ -155,24 +159,24 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
     }
 
     // runs on the worker thread, so it must not touch the feature or the feature manager
-    private nint Create(nint device, string source, string path, List<(string Name, string Value)> defines)
+    private nint Create(nint device, string source, string path, List<(string Name, string Value)> defines, int variant)
     {
         var block = (T*)NativeMemory.AllocZeroed((nuint)sizeof(T));
         try
         {
-            build(new ShaderBuilder(device, source, path, defines), block);
+            build(new ShaderBuilder(device, source, path, defines, variant), block);
             return (nint)block;
         }
         catch
         {
-            GpuRetirement.ReleaseBlock((nint)block, Objects);
+            GpuRetirement.ReleaseBlock((nint)block, objects, offset);
             throw;
         }
     }
 
     private void Retire()
     {
-        owner.RetireBlock((nint)Current, Objects, 0);
+        owner.RetireBlock((nint)Current, objects, offset);
         Current = null;
         CurrentVariant = -1;
         currentKey = null;
@@ -188,9 +192,13 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
 
 /// <summary>Makes the objects of one build. Used on the worker thread.</summary>
 /// <remarks>Every method throws with the reason if it fails. The build's objects are then freed for you.</remarks>
-internal sealed class ShaderBuilder(nint device, string source, string path, IReadOnlyList<(string Name, string Value)> defines)
+internal sealed class ShaderBuilder(nint device, string source, string path, IReadOnlyList<(string Name, string Value)> defines,
+                                    int variant)
 {
     public nint Device => device;
+
+    /// <summary>The variant being built, as passed to Request.</summary>
+    public int Variant => variant;
 
     public nint Compute(string entry, params (string Name, string Value)[] extra) =>
         Shader(entry, "cs_5_0", D3D11.CreateComputeShaderIndex, extra);

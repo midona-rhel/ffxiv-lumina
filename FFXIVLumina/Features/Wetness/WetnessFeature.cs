@@ -7,15 +7,12 @@ using System.Text;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Features.Rain;
 using FFXIVLumina.Features.Skylighting;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.Wetness;
@@ -64,7 +61,6 @@ internal sealed unsafe class WetnessFeature : Feature
         public nint Vs, Apply, Debug, Map, Splat, BlendApply, BlendReplace, DepthOff, Rasterizer, Constants;
     }
 
-    private const int PipelineObjects = 10;
 
     /// <summary>The blob map (MapSize², R32_UINT: value bits 20..31, world height bits 0..19).</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -73,7 +69,6 @@ internal sealed unsafe class WetnessFeature : Feature
         public nint Texture, Srv, Uav;
     }
 
-    private const int BlobMapObjects = 3;
 
     // ---- G-buffer probe (diagnostic, the "probe" setting): the game's own G0..G4 at a grid of pixels, read at the start
     // of this pass (before it changes anything), written to dumps/wet_probe.tsv next to a screenshot taken with it ----
@@ -107,11 +102,11 @@ internal sealed unsafe class WetnessFeature : Feature
     [StructLayout(LayoutKind.Sequential)]
     private struct Targets
     {
-        public nint G0, G0Srv, G1, G1Srv, G2, G2Srv;
         public uint Width, Height;
+        public nint G0, G0Srv, G1, G1Srv, G2, G2Srv;
     }
 
-    private const int TargetObjects = 6;
+    private const int TargetHeader = 8;   // Width and Height come before the object pointers
 
     /// <summary>cbuffer WetFrame.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -140,15 +135,9 @@ internal sealed unsafe class WetnessFeature : Feature
     }
 
 
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly GpuRetirement retired = new();
-    private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
-    private Pipeline* pipeline;
+    private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
     private BlobMap* map;
-    private string? compiledSource;   // the source the pipeline was built, or is being built, from
-    private string? compileError;
     private string state = "";
     private bool drawing;              // the last Record drew: Status is built from the values below (no per-frame string)
     private uint drawnW, drawnH;
@@ -156,7 +145,6 @@ internal sealed unsafe class WetnessFeature : Feature
     private float rainNow;             // Rain() as of this frame's Update
     private int debugMode;
     private long frame;
-    private long lastRecordTick;
 
     private float testRain;
     private float film, drops;
@@ -172,15 +160,14 @@ internal sealed unsafe class WetnessFeature : Feature
     private bool probeWanted;
     private string probeResult = "";
 
-    public WetnessFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
-        manager.Profiler.Add("wetness", "C/3 Lumina wetness map", MapKey - 1, MapKey + 1);
-        manager.Profiler.Add("wetness", "C/3 Lumina wetness G0/G1 copy", CopyKey - 1, CopyKey + 1);
-        manager.Profiler.Add("wetness", "C/3 Lumina wetness G2 copy", CopyG2Key - 1, CopyG2Key + 1);
-        manager.Profiler.Add("wetness", "C/3 Lumina wetness", ParamsBindKey - 1, ParamsUnbindKey + 1);
-        manager.Profiler.Add("wetness", "C/6 Lumina wetness debug view", DebugBindKey - 1, DebugUnbindKey + 1);
+        program = AddShaders<Pipeline>(ShaderFile, Build);
+        Host.Profiler.Add("wetness", "C/3 Lumina wetness map", MapKey - 1, MapKey + 1);
+        Host.Profiler.Add("wetness", "C/3 Lumina wetness G0/G1 copy", CopyKey - 1, CopyKey + 1);
+        Host.Profiler.Add("wetness", "C/3 Lumina wetness G2 copy", CopyG2Key - 1, CopyG2Key + 1);
+        Host.Profiler.Add("wetness", "C/3 Lumina wetness", ParamsBindKey - 1, ParamsUnbindKey + 1);
+        Host.Profiler.Add("wetness", "C/6 Lumina wetness debug view", DebugBindKey - 1, DebugUnbindKey + 1);
     }
 
     public override string Id => "wetness";
@@ -190,7 +177,6 @@ internal sealed unsafe class WetnessFeature : Feature
         "film; smooth ones get the film quickly and bead up. Dark blobs where drops land, drops running down walls " +
         "with drying trails, fixed in the world. How wet, and when it dries, follows the game's own wetness; " +
         "characters wet as the game wets them. Grass stays as the game has it. Costs nothing while dry.";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     public override IReadOnlyDictionary<string, string>? Settings =>
         new Dictionary<string, string> { ["testRain"] = testRain.ToString("0.##", CultureInfo.InvariantCulture) };
@@ -220,10 +206,10 @@ internal sealed unsafe class WetnessFeature : Feature
         {
             if (!Enabled)
                 return "off";
-            if (pipeline == null)
-                return compileError == null ? "on; compiling the shaders" : $"on; shaders failed: {compileError}";
+            if (program.Current == null)
+                return program.Error == null ? "on; compiling the shaders" : $"on; shaders failed: {program.Error}";
             var text = $"on; {StateText()}";
-            return compileError == null ? text : $"{text}; last recompile failed (old shaders kept): {compileError}";
+            return program.Error == null ? text : $"{text}; last recompile failed (old shaders kept): {program.Error}";
         }
     }
 
@@ -236,7 +222,7 @@ internal sealed unsafe class WetnessFeature : Feature
     public override object? DebugState => new
     {
         state = StateText(),
-        compileError,
+        compileError = program.Error,
         debugMode,
         rain = Rain(),
         gameRain = GameEnvironment.State.Rain,
@@ -265,85 +251,21 @@ internal sealed unsafe class WetnessFeature : Feature
 
     protected override string? OnEnable()
     {
-        compiledSource = null;
-        compileError = null;
         state = "dry";
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            log.Error($"wetness: {e.Message}");
-            return FirstLine(e.Message);
-        }
         return null;
     }
 
     protected override void OnDisable()
     {
-        build.Cancel();
-        Retire(ref pipeline);
-        Retire(ref targets);
+        Retire(ref targets, TargetHeader);
         Retire(ref map);
-        compiledSource = null;
-        compileError = null;
     }
 
-    public override void ShadersChanged()
-    {
-        if (!Enabled)
-            return;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            log.Error($"wetness: cannot read the shaders, keeping the previous ones: {e.Message}");
-        }
-    }
-
-    // compiles on a worker (PipelineBuild); the old pipeline, or none, is used until TakeBuild swaps the new one in
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        if (source == compiledSource)
-            return;
-        compiledSource = source;
-        var defines = manager.Defines.ToList();
-        var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => GpuRetirement.ReleaseBlock(b, PipelineObjects));
-    }
-
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            log.Error(pipeline == null ? $"wetness: shaders failed: {error}" : $"wetness: recompile failed, keeping the previous shaders: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            GpuRetirement.ReleaseBlock(built, PipelineObjects);
-            return;
-        }
-        Retire(ref pipeline);
-        pipeline = (Pipeline*)built;
-        compileError = null;
-    }
 
     /// <summary>Main thread: the soak and the running water from the game, the blobs' drying, the animation clock.</summary>
     public override void Update()
     {
         frame++;
-        TakeBuild();
-        retired.Collect(frame);
         var stamp = Stopwatch.GetTimestamp();
         var dt = lastTimestamp == 0 ? 0f : (float)Math.Min((stamp - lastTimestamp) / (double)Stopwatch.Frequency, 0.25);
         lastTimestamp = stamp;
@@ -410,14 +332,15 @@ internal sealed unsafe class WetnessFeature : Feature
 
     private float DryTime()
     {
-        var t = manager.Tunables(this).FirstOrDefault(x => x.Name == "WET_DRY_TIME");
-        return t == null ? 120f : Math.Max(manager.Value(this, t), 1f);
+        var t = Host.Tunables(this).FirstOrDefault(x => x.Name == "WET_DRY_TIME");
+        return t == null ? 120f : Math.Max(Host.Value(this, t), 1f);
     }
 
     public override void Record(nint context)
     {
-        debugMode = manager.DebugMode(this, "WET_DEBUG");
+        debugMode = Host.DebugMode(this, "WET_DEBUG");
         drawing = false;
+        var pipeline = program.Current;
         if (pipeline == null)
             return;
         if (film <= 0.001f && drops <= 0.001f)
@@ -477,7 +400,7 @@ internal sealed unsafe class WetnessFeature : Feature
         }
         if (targets == null || targets->Width != allocW || targets->Height != allocH)
         {
-            Retire(ref targets);
+            Retire(ref targets, TargetHeader);
             try
             {
                 targets = CreateTargets(allocW, allocH);
@@ -606,20 +529,19 @@ internal sealed unsafe class WetnessFeature : Feature
             state = "command memory full";
             return;
         }
-        var bound = manager.Params.PushBind(context, ParamsBindKey);
+        var bound = Host.Params.PushBind(context, ParamsBindKey);
         var pushed = bound && RenderHook.PushCallback(context, Key, &Run, arg, resetState: true);
-        manager.Params.PushUnbind(context, ParamsUnbindKey);
+        Host.Params.PushUnbind(context, ParamsUnbindKey);
         if (!bound || !pushed)
         {
             state = bound ? "command memory full" : "could not bind the tunables buffer (LuminaParams)";
             return;
         }
-        if (arg.SceneColour != null && manager.Params.PushBind(context, DebugBindKey))
+        if (arg.SceneColour != null && Host.Params.PushBind(context, DebugBindKey))
         {
             RenderHook.PushCallback(context, DebugKey, &RunDebug, arg, resetState: true);
-            manager.Params.PushUnbind(context, DebugUnbindKey);
+            Host.Params.PushUnbind(context, DebugUnbindKey);
         }
-        lastRecordTick = Environment.TickCount64;
         mapFresh = false;
         (originX, originZ) = (ox, oz);
         (drawing, drawnW, drawnH, drawnRoof) = (true, w, h, bedSrv != 0);
@@ -694,7 +616,7 @@ internal sealed unsafe class WetnessFeature : Feature
         var pr = a->Probe;
         try
         {
-            var device = Device3D();
+            var device = Gpu.Device();
             var sources = stackalloc nint[ProbeTargets] { D3D(a->G0), D3D(a->G1), D3D(a->G2), D3D(a->G3), D3D(a->G4) };
             var box = stackalloc uint[6];
             for (var t = 0; t < ProbeTargets; t++)
@@ -942,61 +864,39 @@ internal sealed unsafe class WetnessFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    private static nint Device3D()
+    // runs on a worker thread, so it must not touch the feature's fields
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
+        p->Vs = s.Vertex("VSFull", ("WET_PASS", "1"));
+        p->Apply = s.Pixel("PSApply", ("WET_PASS", "1"));
+        p->Debug = s.Pixel("PSDebug", ("WET_PASS", "2"));
+        p->Map = s.Compute("CSMap", ("WET_PASS", "3"));
+        p->Splat = s.Compute("CSSplat", ("WET_PASS", "4"));
 
-    // worker thread (PipelineBuild): touches no feature or manager state
-    private static Pipeline* Build(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
+        // G0, G1: no blending (the shader writes final values from the copies); G0: rgb only (alpha is the shading
+        // ID); G1: specular, roughness, wetness (r, g, a), metal/SSS (b) untouched; G2: rgb multiplied by the
+        // shader's output (√albedo × √factor = √(albedo × factor)), alpha (characters' instance parameter) kept
+        p->BlendApply = s.Blend(new D3D11.BlendDesc
         {
-            p->Vs = Shader(device, source, path, defines, 1, "VSFull", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->Apply = Shader(device, source, path, defines, 1, "PSApply", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->Debug = Shader(device, source, path, defines, 2, "PSDebug", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->Map = Shader(device, source, path, defines, 3, "CSMap", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Splat = Shader(device, source, path, defines, 4, "CSSplat", "cs_5_0", D3D11.CreateComputeShaderIndex);
-
-            // G0, G1: no blending (the shader writes final values from the copies); G0: rgb only (alpha is the shading
-            // ID); G1: specular, roughness, wetness (r, g, a), metal/SSS (b) untouched; G2: rgb multiplied by the
-            // shader's output (√albedo × √factor = √(albedo × factor)), alpha (characters' instance parameter) kept
-            var blend = new D3D11.BlendDesc
+            IndependentBlendEnable = 1,
+            Rt0 = Replace(0x7),
+            Rt1 = Replace(0x1 | 0x2 | 0x8),
+            Rt2 = new D3D11.RenderTargetBlendDesc
             {
-                IndependentBlendEnable = 1,
-                Rt0 = Replace(0x7),
-                Rt1 = Replace(0x1 | 0x2 | 0x8),
-                Rt2 = new D3D11.RenderTargetBlendDesc
-                {
-                    BlendEnable = 1, SrcBlend = D3D11.BlendZero, DestBlend = BlendSrcColour, BlendOp = D3D11.BlendOpAdd,
-                    SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
-                    WriteMask = 0x7,
-                },
-            };
-            p->BlendApply = Check(D3D11.CreateBlendState(device, blend, out var hr), hr, "CreateBlendState");
-            blend = new D3D11.BlendDesc { Rt0 = Replace(0xF) };
-            p->BlendReplace = Check(D3D11.CreateBlendState(device, blend, out hr), hr, "CreateBlendState");
-            var depth = new D3D11.DepthStencilDesc
-            {
-                DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
-                FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
-                BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
-            };
-            p->DepthOff = Check(D3D11.CreateDepthStencilState(device, depth, out hr), hr, "CreateDepthStencilState");
-            var raster = new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 };
-            p->Rasterizer = Check(D3D11.CreateRasterizerState(device, raster, out hr), hr, "CreateRasterizerState");
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(Constants), out hr), hr, "CreateBuffer");
-            return p;
-        }
-        catch
+                BlendEnable = 1, SrcBlend = D3D11.BlendZero, DestBlend = BlendSrcColour, BlendOp = D3D11.BlendOpAdd,
+                SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
+                WriteMask = 0x7,
+            },
+        });
+        p->BlendReplace = s.Blend(new D3D11.BlendDesc { Rt0 = Replace(0xF) });
+        p->DepthOff = s.DepthStencil(new D3D11.DepthStencilDesc
         {
-            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
-            throw;
-        }
+            DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
+            FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
+            BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
+        });
+        p->Rasterizer = s.Rasterizer(new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 });
+        p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
     }
 
     private const int BlendSrcColour = 3;   // D3D11_BLEND_SRC_COLOR
@@ -1008,106 +908,37 @@ internal sealed unsafe class WetnessFeature : Feature
         WriteMask = mask,
     };
 
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> features, int pass,
-                               string entry, string target, int createIndex)
-    {
-        var defines = features.Append(("WET_PASS", pass.ToString())).ToList();
-        var code = D3DCompiler.Compile(source, path, entry, target, defines, out var messages)
-                   ?? throw new InvalidOperationException($"{entry} (pass {pass}): {messages}");
-        return Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");
-    }
-
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
-
     private static Targets* CreateTargets(uint width, uint height)
     {
-        var device = Device3D();
         var t = (Targets*)NativeMemory.AllocZeroed((nuint)sizeof(Targets));
         try
         {
-            (t->G0, t->G0Srv) = Texture(device, width, height);
-            (t->G1, t->G1Srv) = Texture(device, width, height);
-            (t->G2, t->G2Srv) = Texture(device, width, height);
+            (t->G0, t->G0Srv, _) = Gpu.Texture(width, height, D3D11.FormatB8G8R8A8Unorm, uav: false);
+            (t->G1, t->G1Srv, _) = Gpu.Texture(width, height, D3D11.FormatB8G8R8A8Unorm, uav: false);
+            (t->G2, t->G2Srv, _) = Gpu.Texture(width, height, D3D11.FormatB8G8R8A8Unorm, uav: false);
             t->Width = width;
             t->Height = height;
             return t;
         }
         catch
         {
-            GpuRetirement.ReleaseBlock((nint)t, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Targets>(TargetHeader), TargetHeader);
             throw;
         }
     }
 
     private static BlobMap* CreateMap()
     {
-        var device = Device3D();
         var m = (BlobMap*)NativeMemory.AllocZeroed((nuint)sizeof(BlobMap));
         try
         {
-            m->Texture = D3D11.CreateTexture2D(device, MapSize, MapSize, FormatR32Uint,
-                                               D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out var hr);
-            Check(m->Texture, hr, "CreateTexture2D (blob map)");
-            m->Srv = Check(D3D11.CreateShaderResourceView(device, m->Texture, out hr), hr, "blob map SRV");
-            m->Uav = Check(D3D11.CreateUnorderedAccessView(device, m->Texture, out hr), hr, "blob map UAV");
+            (m->Texture, m->Srv, m->Uav) = Gpu.Texture(MapSize, MapSize, FormatR32Uint);
             return m;
         }
         catch
         {
-            GpuRetirement.ReleaseBlock((nint)m, BlobMapObjects);
+            NativeMemory.Free(m);
             throw;
         }
-    }
-
-    private static (nint Texture, nint Srv) Texture(nint device, uint width, uint height)
-    {
-        var texture = D3D11.CreateTexture2D(device, width, height, D3D11.FormatB8G8R8A8Unorm, D3D11.BindShaderResource,
-                                            out var hr);
-        if (texture == 0)
-            throw new InvalidOperationException($"CreateTexture2D {width}×{height}: hr 0x{hr:X8}");
-        var srv = D3D11.CreateShaderResourceView(device, texture, out hr);
-        if (srv == 0)
-        {
-            D3DCompiler.Release(texture);
-            throw new InvalidOperationException($"SRV of a {width}×{height} texture: hr 0x{hr:X8}");
-        }
-        return (texture, srv);
-    }
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add((nint)p, PipelineObjects, frame);
-        p = null;
-    }
-
-    private void Retire(ref Targets* t)
-    {
-        if (t != null)
-            retired.Add((nint)t, TargetObjects, frame);
-        t = null;
-    }
-
-    private void Retire(ref BlobMap* m)
-    {
-        if (m != null)
-            retired.Add((nint)m, BlobMapObjects, frame);
-        m = null;
-    }
-
-    private static string FirstLine(string text)
-    {
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
-    }
-
-    public override void Dispose()
-    {
-        build.Dispose();
-        Retire(ref pipeline);
-        Retire(ref targets);
-        Retire(ref map);
-        retired.Drain(lastRecordTick);
     }
 }

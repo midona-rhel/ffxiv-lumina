@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Environment;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
@@ -12,7 +11,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Features.Skylighting;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
@@ -64,8 +62,6 @@ internal sealed unsafe class RainFeature : Feature
     private const float TimeWrap = 600f;
     private const uint DxgiRgba32F = 2, DxgiR32Uint = 42;
 
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
     // how far around the camera the roof map must be baked before ours draws: the sheet's far cylinder and some
     // (beyond it an unbaked tile reads as open sky)
     private const float RoofReadyRadius = 32f;
@@ -77,7 +73,6 @@ internal sealed unsafe class RainFeature : Feature
         public nint Blend, DepthOff, Rasterizer, Constants, Sampler, PsNone, SkyMean, Args, DropsCs;
     }
 
-    private const int PipelineObjects = 18;
 
     /// <summary>The image at 1/4 and 1/16 of the render size (RGBA16F), made for one render size.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -87,7 +82,7 @@ internal sealed unsafe class RainFeature : Feature
         public nint Quarter, QuarterSrv, QuarterUav, Sixteenth, SixteenthSrv, SixteenthUav;
     }
 
-    private const int LowResHeader = 32, LowResObjects = 6;
+    private const int LowResHeader = 32;   // the sizes come before the object pointers
 
     /// <summary>The splash-hit ring (RGBA32F Hits × 1) and its write counter (R32_UINT 1 × 1); the means (R32_UINT
     /// 12 × 1: sky, ground, the drops' colour and the sun disc); the drop list (raw, <see cref="MaxDrops"/> ×
@@ -99,7 +94,6 @@ internal sealed unsafe class RainFeature : Feature
         public nint DropList, DropListSrv, DropListUav, Args, ArgsUav;
     }
 
-    private const int HitObjects = 13;
 
     /// <summary>cbuffer RainFrame (rain.hlsl).</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -137,27 +131,20 @@ internal sealed unsafe class RainFeature : Feature
     /// <summary>The rain's state for other features; Intensity 0 (and no resources needed) when it is not raining.</summary>
     public static RainShared Shared { get; private set; }
 
-    private readonly record struct Retired(nint Block, int Offset, int Count, long Frame, long Tick);
-
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
-    private readonly List<Retired> retired = new();
     private readonly GameRainSwitch gameRain;
     private readonly GameRainGeometry gameFall = new();
     private readonly Stopwatch clock = Stopwatch.StartNew();
-    private Pipeline* pipeline;
+    private readonly ShaderProgram<Pipeline> program;
     private LowRes* low;
     private HitBuffers* hits;
     private nint imageRtv, imageRtvKey;
-    private string? compiledSource;
-    private readonly PipelineBuild build = new();   // the shaders compile and are created on a worker (Core/PipelineBuild.cs)
-    private string? compileError;
     private string state = "";
-    private long frame, lastRecordTick;
+    private long frame;
     private bool hitsCleared;
     private TopDownCapture? capture;
     private string? captureError;
-    private readonly List<(nint Object, long Frame, long Tick)> held = new();   // other features' objects, AddRef'd
     private readonly RainLights lights = new();
     private readonly RainLights.Light[] lightList = new RainLights.Light[RainLights.Max];
     private int lightCount;
@@ -186,6 +173,7 @@ internal sealed unsafe class RainFeature : Feature
         this.manager = manager;
         this.log = log;
         gameRain = new GameRainSwitch(this);
+        program = AddShaders<Pipeline>(ShaderFile, Build);
         manager.Profiler.Add("rain", "C/C Lumina rain", Key - 2, Key + 2);
         // the signature search takes about 130 ms, so it runs once at load on a worker, over the loaded module (the site
         // is mid-function, where no hook writes); Record waits for it
@@ -216,7 +204,6 @@ internal sealed unsafe class RainFeature : Feature
         "When the weather rains: drops falling around you that refract and reflect the scene and sky and catch the light " +
         "of nearby lights and the sun, splashes where they land, and the rain's haze in the distance. No rain under roofs " +
         "(top-down capture of the scenery). Costs nothing while it does not rain.";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
     public override bool DefaultOn => true;   // nothing is recorded while it does not rain
 
     public override string Status
@@ -225,15 +212,17 @@ internal sealed unsafe class RainFeature : Feature
         {
             if (!Enabled)
                 return "off";
+            if (program.Current == null)
+                return program.Error == null ? "on; compiling the shaders" : $"on; shaders failed: {program.Error}";
             var text = $"on; {state}";
-            return compileError == null ? text : $"{text}; last recompile failed (old shaders kept): {compileError}";
+            return program.Error == null ? text : $"{text}; last recompile failed (old shaders kept): {program.Error}";
         }
     }
 
     public override object? DebugState => new
     {
         state,
-        compileError,
+        compileError = program.Error,
         captureError,
         rainBlock = RainBlock(),
         weather = GameEnvironment.State,
@@ -273,107 +262,25 @@ internal sealed unsafe class RainFeature : Feature
 
     protected override string? OnEnable()
     {
-        compiledSource = null;
-        compileError = null;
-        state = "compiling the shaders";
-        try
-        {
-            StartBuild();   // draws nothing until the shaders are ready (Update adopts them)
-        }
-        catch (Exception e)
-        {
-            log.Error($"rain: {e.Message}");
-            return FirstLine(e.Message);
-        }
+        state = "waiting for rain";
         return null;
     }
 
-    /// <summary>Main thread: a build of the current source on a worker, unless the pipeline is (being) built from it
-    /// already. Throws when the source cannot be read.</summary>
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        if (source == compiledSource)
-            return;
-        compiledSource = source;
-        var defines = manager.Defines.ToList();
-        var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => ReleaseBlock(b, 0, PipelineObjects));
-    }
-
-    /// <summary>Main thread (Update): adopts a finished build; the pipeline it replaces is retired.</summary>
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            log.Error(pipeline == null ? $"rain: shaders failed: {error}"
-                                       : $"rain: recompile failed, keeping the previous shaders: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            ReleaseBlock(built, 0, PipelineObjects);
-            return;
-        }
-        Retire(ref pipeline);
-        pipeline = (Pipeline*)built;
-        gameRain.SetShader(pipeline->PsNone);
-        compileError = null;
-    }
+    protected override void OnReady() => gameRain.SetShader(program.Current->PsNone);
 
     protected override void OnDisable()
     {
-        build.Cancel();
         gameRain.Update(false);
-        Retire(ref pipeline);
         RetireLow();
-        compiledSource = null;
-        compileError = null;
         intensity = 0;
         Shared = default;
-    }
-
-    public override void ShadersChanged()
-    {
-        if (!Enabled)
-            return;
-        try
-        {
-            StartBuild();   // the current pipeline keeps drawing until the new one is ready
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            log.Error($"rain: cannot read the shaders, keeping the previous ones: {e.Message}");
-        }
     }
 
     /// <summary>Main thread, before the game's render update: the weather's rain, the wind, the roof map's requests.</summary>
     public override void Update()
     {
         frame++;
-        TakeBuild();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            ReleaseBlock(r.Block, r.Offset, r.Count);
-            retired.RemoveAt(i);
-        }
-        for (var i = held.Count - 1; i >= 0; i--)
-        {
-            if (frame - held[i].Frame < RetireFrames || now - held[i].Tick < RetireMilliseconds)
-                continue;
-            D3DCompiler.Release(held[i].Object);
-            held.RemoveAt(i);
-        }
-        if (!Enabled || pipeline == null)
+        if (!Enabled || program.Current == null)
             return;
 
         var time = clock.Elapsed.TotalSeconds;
@@ -439,6 +346,7 @@ internal sealed unsafe class RainFeature : Feature
 
     public override void Record(nint context)
     {
+        var pipeline = program.Current;
         if (pipeline == null || intensity <= 0)
             return;
         if (!rendererUtilitySearch.IsCompleted)
@@ -534,9 +442,9 @@ internal sealed unsafe class RainFeature : Feature
         var sky = (manager.Find("sky") as Sky.SkyMapFeature)?.SkyMapSrvForRecord() ?? 0;
         var fog = (manager.Find("fog") as Fog.FogFeature)?.FogFrameForRecord() ?? 0;
         if (sky != 0)
-            held.Add((sky, frame, Environment.TickCount64));
+            RetireObject(sky);   // our reference, released after the frames that may draw with it
         if (fog != 0)
-            held.Add((fog, frame, Environment.TickCount64));
+            RetireObject(fog);
         skyBound = sky != 0;
         fogBound = fog != 0;
         var arg = new Arg
@@ -548,17 +456,16 @@ internal sealed unsafe class RainFeature : Feature
         };
         arg.Constants.Haze.Z = arg.Fog != 0 ? 1 : 0;
         // the float tunables (RAIN_VISIBILITY …) for the compute and pixel shaders, around the callback
-        var bound = manager.Params.PushBind(context, ParamsBindKey) & manager.Params.PushBindCompute(context, ParamsBindKey);
+        var bound = Host.Params.PushBind(context, ParamsBindKey) & Host.Params.PushBindCompute(context, ParamsBindKey);
         var pushed = bound && RenderHook.PushCallback(context, Key, &Run, arg, resetState: true);
-        manager.Params.PushUnbind(context, ParamsUnbindKey);
-        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
+        Host.Params.PushUnbind(context, ParamsUnbindKey);
+        Host.Params.PushUnbindCompute(context, ParamsUnbindKey);
         if (!pushed)
         {
             state = bound ? "command memory full" : "could not bind the tunables buffer (LuminaParams)";
             return;
         }
         hitsCleared = true;
-        lastRecordTick = Environment.TickCount64;
         Shared = new RainShared(intensity, wind, c.Camera.W, hits->HitsSrv, bed.Srv, bed.Transform, bed.Ready);
         state = $"raining {intensity:0.00} ({rainRate:0.0} mm/h): {drops} drops, {lightCount} lights, {candidates} splash tries/frame, {w}×{h}, " +
                 $"roof map {(bed.Srv == 0 ? "none" : bed.Ready ? "ready" : "baking")}";
@@ -918,100 +825,47 @@ internal sealed unsafe class RainFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    private static nint Device3D()
+    /// <summary>Builds the pipeline. Runs on a worker thread, so it must not touch the feature's fields.</summary>
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
+        p->Quarter = s.Compute("CSQuarter");
+        p->Sixteenth = s.Compute("CSSixteenth");
+        p->Splash = s.Compute("CSSplash");
+        p->SkyMean = s.Compute("CSSkyMean");
+        p->Args = s.Compute("CSArgs");
+        p->DropsCs = s.Compute("CSDrops");
+        p->VsDrop = s.Vertex("VSDrop");
+        p->PsDrop = s.Pixel("PSDrop");
+        p->VsSplash = s.Vertex("VSSplash");
+        p->PsSplash = s.Pixel("PSSplash");
+        p->VsFull = s.Vertex("VSFull");
+        p->PsHaze = s.Pixel("PSHaze");
+        p->PsNone = s.Pixel("PSNone");
 
-    /// <summary>Worker (PipelineBuild): compiles and creates the pipeline from the snapshot it is given; touches no
-    /// state of the feature or the manager.</summary>
-    private static Pipeline* Build(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
+        // straight alpha over the image's colour; its alpha (the glare share) is kept
+        p->Blend = s.Blend(new D3D11.BlendDesc
         {
-            nint Make(string entry, string target, int index) => Shader(device, source, path, defines, entry, target, index);
-            p->Quarter = Make("CSQuarter", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Sixteenth = Make("CSSixteenth", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Splash = Make("CSSplash", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->SkyMean = Make("CSSkyMean", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Args = Make("CSArgs", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->DropsCs = Make("CSDrops", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->VsDrop = Make("VSDrop", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->PsDrop = Make("PSDrop", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->VsSplash = Make("VSSplash", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->PsSplash = Make("PSSplash", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->VsFull = Make("VSFull", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->PsHaze = Make("PSHaze", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->PsNone = Make("PSNone", "ps_5_0", D3D11.CreatePixelShaderIndex);
-
-            // straight alpha over the image's colour; its alpha (the glare share) is kept
-            var blend = new D3D11.BlendDesc
+            Rt0 = new D3D11.RenderTargetBlendDesc
             {
-                Rt0 = new D3D11.RenderTargetBlendDesc
-                {
-                    BlendEnable = 1, SrcBlend = 5 /* SRC_ALPHA */, DestBlend = 6 /* INV_SRC_ALPHA */, BlendOp = D3D11.BlendOpAdd,
-                    SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
-                    WriteMask = 0x7,
-                },
-            };
-            p->Blend = Check(D3D11.CreateBlendState(device, blend, out var hr), hr, "CreateBlendState");
-            var depth = new D3D11.DepthStencilDesc
-            {
-                DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
-                FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
-                BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
-            };
-            p->DepthOff = Check(D3D11.CreateDepthStencilState(device, depth, out hr), hr, "CreateDepthStencilState");
-            var raster = new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 };
-            p->Rasterizer = Check(D3D11.CreateRasterizerState(device, raster, out hr), hr, "CreateRasterizerState");
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(Constants), out hr), hr, "CreateBuffer");
-            p->Sampler = D3D11Views.CreateLinearClampSampler(device);
-            if (p->Sampler == 0)
-                throw new InvalidOperationException("CreateSamplerState failed");
-            return p;
-        }
-        catch
+                BlendEnable = 1, SrcBlend = 5 /* SRC_ALPHA */, DestBlend = 6 /* INV_SRC_ALPHA */, BlendOp = D3D11.BlendOpAdd,
+                SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
+                WriteMask = 0x7,
+            },
+        });
+        p->DepthOff = s.DepthStencil(new D3D11.DepthStencilDesc
         {
-            ReleaseBlock((nint)p, 0, PipelineObjects);
-            throw;
-        }
-    }
-
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> defines,
-                               string entry, string target, int createIndex)
-    {
-        var code = D3DCompiler.Compile(source, path, entry, target, defines, out var messages)
-                   ?? throw new InvalidOperationException($"{entry}: {messages}");
-        return Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");
-    }
-
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
-
-    private static (nint Texture, nint Srv, nint Uav) Texture(nint device, uint width, uint height, uint format)
-    {
-        var texture = D3D11.CreateTexture2D(device, width, height, format,
-                                            D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out var hr);
-        if (texture == 0)
-            throw new InvalidOperationException($"CreateTexture2D {width}×{height} format {format}: hr 0x{hr:X8}");
-        var srv = D3D11.CreateShaderResourceView(device, texture, out hr);
-        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, texture, out hr);
-        if (srv == 0 || uav == 0)
-        {
-            D3DCompiler.Release(srv);
-            D3DCompiler.Release(texture);
-            throw new InvalidOperationException($"views of a {width}×{height} format {format} texture: hr 0x{hr:X8}");
-        }
-        return (texture, srv, uav);
+            DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
+            FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
+            BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
+        });
+        p->Rasterizer = s.Rasterizer(new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 });
+        p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
+        p->Sampler = s.LinearClampSampler();
     }
 
     private static LowRes* CreateLowRes(uint w, uint h)
     {
-        var device = Device3D();
+        var device = Gpu.Device();
         var l = (LowRes*)NativeMemory.AllocZeroed((nuint)sizeof(LowRes));
         l->Width = w;
         l->Height = h;
@@ -1021,40 +875,40 @@ internal sealed unsafe class RainFeature : Feature
         l->SixteenthH = (l->QuarterH + 3) / 4;
         try
         {
-            (l->Quarter, l->QuarterSrv, l->QuarterUav) = Texture(device, l->QuarterW, l->QuarterH, D3D11.FormatR16G16B16A16Float);
-            (l->Sixteenth, l->SixteenthSrv, l->SixteenthUav) = Texture(device, l->SixteenthW, l->SixteenthH, D3D11.FormatR16G16B16A16Float);
+            (l->Quarter, l->QuarterSrv, l->QuarterUav) = Gpu.Texture(l->QuarterW, l->QuarterH, D3D11.FormatR16G16B16A16Float);
+            (l->Sixteenth, l->SixteenthSrv, l->SixteenthUav) = Gpu.Texture(l->SixteenthW, l->SixteenthH, D3D11.FormatR16G16B16A16Float);
             return l;
         }
         catch
         {
-            ReleaseBlock((nint)l, LowResHeader, LowResObjects);
+            GpuRetirement.ReleaseBlock((nint)l, GpuRetirement.Objects<LowRes>(LowResHeader), LowResHeader);
             throw;
         }
     }
 
     private static HitBuffers* CreateHits()
     {
-        var device = Device3D();
+        var device = Gpu.Device();
         var b = (HitBuffers*)NativeMemory.AllocZeroed((nuint)sizeof(HitBuffers));
         try
         {
-            (b->Hits, b->HitsSrv, b->HitsUav) = Texture(device, Hits, 1, DxgiRgba32F);
+            (b->Hits, b->HitsSrv, b->HitsUav) = Gpu.Texture(Hits, 1, DxgiRgba32F);
             nint srv;
-            (b->Counter, srv, b->CounterUav) = Texture(device, 1, 1, DxgiR32Uint);
+            (b->Counter, srv, b->CounterUav) = Gpu.Texture(1, 1, DxgiR32Uint);
             D3DCompiler.Release(srv);
-            (b->Mean, b->MeanSrv, b->MeanUav) = Texture(device, 12, 1, DxgiR32Uint);
+            (b->Mean, b->MeanSrv, b->MeanUav) = Gpu.Texture(12, 1, DxgiR32Uint);
             b->DropList = RawBuffer(device, (uint)(MaxDrops * DropBytes), D3D11.BindShaderResource | D3D11.BindUnorderedAccess,
                                     MiscBufferAllowRawViews);
             var words = (uint)(MaxDrops * DropBytes / 4);
-            b->DropListSrv = Check(D3D11Views.CreateSrv(device, b->DropList, FormatR32Typeless, SrvBufferEx, 0, words, BufferRaw), -1, "drop list SRV");
-            b->DropListUav = Check(D3D11Views.CreateUav(device, b->DropList, FormatR32Typeless, UavBuffer, 0, words, BufferRaw), -1, "drop list UAV");
+            b->DropListSrv = Gpu.Check(D3D11Views.CreateSrv(device, b->DropList, FormatR32Typeless, SrvBufferEx, 0, words, BufferRaw), -1, "drop list SRV");
+            b->DropListUav = Gpu.Check(D3D11Views.CreateUav(device, b->DropList, FormatR32Typeless, UavBuffer, 0, words, BufferRaw), -1, "drop list UAV");
             b->Args = RawBuffer(device, 16, D3D11.BindUnorderedAccess, MiscDrawIndirectArgs | MiscBufferAllowRawViews);
-            b->ArgsUav = Check(D3D11Views.CreateUav(device, b->Args, FormatR32Typeless, UavBuffer, 0, 4, BufferRaw), -1, "arguments UAV");
+            b->ArgsUav = Gpu.Check(D3D11Views.CreateUav(device, b->Args, FormatR32Typeless, UavBuffer, 0, 4, BufferRaw), -1, "arguments UAV");
             return b;
         }
         catch
         {
-            ReleaseBlock((nint)b, 0, HitObjects);
+            GpuRetirement.ReleaseBlock((nint)b, GpuRetirement.Objects<HitBuffers>());
             throw;
         }
     }
@@ -1076,7 +930,7 @@ internal sealed unsafe class RainFeature : Feature
         var desc = new BufferDesc { ByteWidth = bytes, BindFlags = bindFlags, MiscFlags = miscFlags };
         nint buffer = 0;
         var hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)Vtbl(device)[3])(device, &desc, null, &buffer);
-        return Check(hr < 0 ? 0 : buffer, hr, $"CreateBuffer ({bytes} bytes)");
+        return Gpu.Check(hr < 0 ? 0 : buffer, hr, $"CreateBuffer ({bytes} bytes)");
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1087,44 +941,19 @@ internal sealed unsafe class RainFeature : Feature
 
     private static nint CreateRtv(nint texture, out int hr)
     {
-        var device = Device3D();
+        var device = Gpu.Device();
         var desc = new RtvDesc { Format = D3D11.FormatR16G16B16A16Float, Dimension = 4 /* TEXTURE2D */ };
         nint rtv = 0;
         hr = ((delegate* unmanaged<nint, nint, RtvDesc*, nint*, int>)Vtbl(device)[9])(device, texture, &desc, &rtv);
         return hr < 0 ? 0 : rtv;
     }
 
-    private void RetireLow()
-    {
-        if (low != null)
-            retired.Add(new Retired((nint)low, LowResHeader, LowResObjects, frame, Environment.TickCount64));
-        low = null;
-    }
+    private void RetireLow() => Retire(ref low, LowResHeader);
 
     private void RetireRtv()
     {
-        if (imageRtv != 0)
-        {
-            var block = (nint*)NativeMemory.AllocZeroed((nuint)sizeof(nint));
-            block[0] = imageRtv;
-            retired.Add(new Retired((nint)block, 0, 1, frame, Environment.TickCount64));
-        }
+        RetireObject(imageRtv);
         imageRtv = imageRtvKey = 0;
-    }
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add(new Retired((nint)p, 0, PipelineObjects, frame, Environment.TickCount64));
-        p = null;
-    }
-
-    private static void ReleaseBlock(nint block, int offset, int count)
-    {
-        var objects = (nint*)(block + offset);
-        for (var i = 0; i < count; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
     }
 
     // ---- matrices (engine row-vector convention, double precision) ----
@@ -1237,31 +1066,12 @@ internal sealed unsafe class RainFeature : Feature
         (float)m[8], (float)m[9], (float)m[10], (float)m[11],
         (float)m[12], (float)m[13], (float)m[14], (float)m[15]);
 
-    private static string FirstLine(string text)
-    {
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
-    }
-
     public override void Dispose()
     {
-        build.Dispose();
         gameRain.Dispose();
         Shared = default;
-        Retire(ref pipeline);
         RetireLow();
         RetireRtv();
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            ReleaseBlock(r.Block, r.Offset, r.Count);
-        retired.Clear();
-        foreach (var h in held)
-            D3DCompiler.Release(h.Object);
-        held.Clear();
-        if (hits != null)
-            ReleaseBlock((nint)hits, 0, HitObjects);
-        hits = null;
+        Retire(ref hits);
     }
 }
