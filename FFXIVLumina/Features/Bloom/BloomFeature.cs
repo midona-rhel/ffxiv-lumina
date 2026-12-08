@@ -29,6 +29,7 @@ internal sealed unsafe class BloomFeature : Feature
     private const string ShaderFile = "Bloom/bloom.hlsl";
     private const string TunableFile = "Bloom/composite.hlsli";
     private const int Levels = 6;
+    private const int PyramidTargets = 2 * Levels - 1;
     private const uint GlareDrawKey = 0xC7000002;
 
     private const uint ParamsBindKey = 0xCDFFFFF7, BloomKey = 0xCDFFFFF8, ParamsUnbindKey = 0xCDFFFFF9;
@@ -42,12 +43,12 @@ internal sealed unsafe class BloomFeature : Feature
         public nint DownFirst, Down, Up, Constants, Sampler;
     }
 
-    /// <summary>D1..D6 and U1..U5 (U6 = D6): texture, SRV, UAV each.</summary>
+    /// <summary>Two pyramids of downsample and upsample textures. The last upsample combines them.</summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct Targets
     {
         public uint Width, Height, Pad0, Pad1;
-        public fixed long Objects[(Levels + Levels - 1) * 3];
+        public fixed long Objects[2 * PyramidTargets * 3];
     }
 
     private const int TargetHeader = 16;
@@ -57,7 +58,7 @@ internal sealed unsafe class BloomFeature : Feature
     {
         public float SrcTexelX, SrcTexelY, SrcRegionX, SrcRegionY;
         public uint DstW, DstH, HereMaxX, HereMaxY;
-        public uint SplitX, Pad0, Pad1, Pad2;
+        public uint SplitX, Combine, Pad0, Pad1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -329,12 +330,11 @@ internal sealed unsafe class BloomFeature : Feature
 
     private static uint Half(uint v) => (v + 1) / 2;
 
-    // object indices in Targets.Objects: D level i (1..6) at (i-1)*3, U level i (1..5) at (Levels + i-1)*3; +0 texture,
-    // +1 SRV, +2 UAV
-    private static nint DSrv(Targets* t, int i) => (nint)t->Objects[(i - 1) * 3 + 1];
-    private static nint DUav(Targets* t, int i) => (nint)t->Objects[(i - 1) * 3 + 2];
-    private static nint USrv(Targets* t, int i) => i == Levels ? DSrv(t, i) : (nint)t->Objects[(Levels + i - 1) * 3 + 1];
-    private static nint UUav(Targets* t, int i) => (nint)t->Objects[(Levels + i - 1) * 3 + 2];
+    // Each level stores a texture, SRV and UAV. The coarsest upsample reads the last downsample.
+    private static int DownIndex(int level, bool glare = false) => (level - 1 + (glare ? PyramidTargets : 0)) * 3;
+    private static int UpIndex(int level, bool glare = false) => level == Levels
+        ? DownIndex(level, glare) : DownIndex(Levels + level, glare);
+
 
     [UnmanagedCallersOnly]
     private static void RunBloom(void* argument)
@@ -364,7 +364,7 @@ internal sealed unsafe class BloomFeature : Feature
             if (color != 0)
             {
                 Pyramid(ctx, a, color, glare);
-                top = USrv(a->Targets, 1);
+                top = (nint)a->Targets->Objects[UpIndex(1) + 1];
             }
         }
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.Bloom, top);
@@ -395,6 +395,9 @@ internal sealed unsafe class BloomFeature : Feature
             D3D11State.SetRenderTarget(ctx, 0);
             D3D11State.CsSetConstantBuffer(ctx, p->Constants);
             D3D11Views.CsSetSampler(ctx, 0, p->Sampler);
+            var inputs = stackalloc nint[4];
+            var outputs = stackalloc nint[2];
+            var empty = stackalloc nint[4] { 0, 0, 0, 0 };
             PassConstants c;
             for (var i = 1; i <= Levels; i++)
             {
@@ -404,8 +407,13 @@ internal sealed unsafe class BloomFeature : Feature
                     SrcRegionX = regionW[i - 1], SrcRegionY = regionH[i - 1],
                     DstW = regionW[i], DstH = regionH[i],
                 };
-                Dispatch(ctx, i == 1 ? p->DownFirst : p->Down, &c, p->Constants,
-                         i == 1 ? color : DSrv(t, i - 1), i == 1 ? glare : 0, DUav(t, i), regionW[i], regionH[i]);
+                inputs[0] = i == 1 ? color : (nint)t->Objects[DownIndex(i - 1) + 1];
+                inputs[1] = i == 1 ? glare : 0;
+                inputs[2] = i == 1 ? 0 : (nint)t->Objects[DownIndex(i - 1, glare: true) + 1];
+                inputs[3] = 0;
+                outputs[0] = (nint)t->Objects[DownIndex(i) + 2];
+                outputs[1] = (nint)t->Objects[DownIndex(i, glare: true) + 2];
+                Dispatch(ctx, i == 1 ? p->DownFirst : p->Down, &c, p->Constants, inputs, outputs, empty);
             }
             for (var i = Levels - 1; i >= 1; i--)
             {
@@ -419,12 +427,17 @@ internal sealed unsafe class BloomFeature : Feature
                     DstW = dw, DstH = dh, HereMaxX = regionW[i] - 1, HereMaxY = regionH[i] - 1,
                     // diagnostic split: the left half of the image without bloom
                     SplitX = i == 1 && a->Split != 0 ? regionW[1] / 2 : 0,
+                    Combine = i == 1 ? 1u : 0u,
                 };
-                Dispatch(ctx, p->Up, &c, p->Constants, DSrv(t, i), USrv(t, i + 1), UUav(t, i), dw, dh);
+                inputs[0] = (nint)t->Objects[DownIndex(i) + 1];
+                inputs[1] = (nint)t->Objects[UpIndex(i + 1) + 1];
+                inputs[2] = (nint)t->Objects[DownIndex(i, glare: true) + 1];
+                inputs[3] = (nint)t->Objects[UpIndex(i + 1, glare: true) + 1];
+                outputs[0] = (nint)t->Objects[UpIndex(i) + 2];
+                outputs[1] = i == 1 ? 0 : (nint)t->Objects[UpIndex(i, glare: true) + 2];
+                Dispatch(ctx, p->Up, &c, p->Constants, inputs, outputs, empty);
             }
-            D3D11Views.CsSetUnorderedAccessView(ctx, 0, 0);
-            D3D11Views.CsSetShaderResource(ctx, 0, 0);
-            D3D11Views.CsSetShaderResource(ctx, 1, 0);
+            D3D11State.CsSetShaderResources(ctx, 4, empty);
         }
         finally
         {
@@ -432,20 +445,17 @@ internal sealed unsafe class BloomFeature : Feature
         }
     }
 
-    private static void Dispatch(nint ctx, nint shader, PassConstants* c, nint constants, nint src, nint low, nint dst,
-                                 uint w, uint h)
+    private static void Dispatch(nint ctx, nint shader, PassConstants* c, nint constants, nint* inputs, nint* outputs, nint* empty)
     {
         D3D11.UpdateSubresource(ctx, constants, c);
-        // outputs off first (the previous pass's output is this one's input), then outputs, then inputs
-        D3D11Views.CsSetShaderResource(ctx, 0, 0);
-        D3D11Views.CsSetShaderResource(ctx, 1, 0);
-        D3D11Views.CsSetUnorderedAccessView(ctx, 0, dst);
-        D3D11Views.CsSetShaderResource(ctx, 0, src);
-        D3D11Views.CsSetShaderResource(ctx, 1, low);
+        D3D11State.CsSetShaderResources(ctx, 4, empty);
+        D3D11State.CsSetUnorderedAccessViews(ctx, 2, outputs);
+        D3D11State.CsSetShaderResources(ctx, 4, inputs);
         D3D11State.CsSetShader(ctx, shader);
-        D3D11.Dispatch(ctx, (w + 7) / 8, (h + 7) / 8, 1);
-        D3D11Views.CsSetUnorderedAccessView(ctx, 0, 0);
+        D3D11.Dispatch(ctx, (c->DstW + 7) / 8, (c->DstH + 7) / 8, 1);
+        D3D11State.CsSetUnorderedAccessViews(ctx, 2, empty);
     }
+
 
     /// <summary>Diagnostic: clears render target 0 (the stage-D image) to black after the pyramid, so only the bloom
     /// added after this point (ours in the tone map, or the game's GlareComposite) is seen.
@@ -569,10 +579,14 @@ internal sealed unsafe class BloomFeature : Feature
             {
                 w = Half(w);
                 h = Half(h);
-                Make(t, (i - 1) * 3, w, h, D3D11.FormatR11G11B10Float);
+                Make(t, DownIndex(i), w, h, D3D11.FormatR11G11B10Float);
+                Make(t, DownIndex(i, glare: true), w, h, D3D11.FormatR11G11B10Float);
                 if (i < Levels)
-                    // U1 is what the tone map reads: RGBA16F, .a = 1 where written
-                    Make(t, (Levels + i - 1) * 3, w, h, i == 1 ? D3D11.FormatR16G16B16A16Float : D3D11.FormatR11G11B10Float);
+                {
+                    Make(t, UpIndex(i), w, h, i == 1 ? D3D11.FormatR16G16B16A16Float : D3D11.FormatR11G11B10Float);
+                    if (i > 1)
+                        Make(t, UpIndex(i, glare: true), w, h, D3D11.FormatR11G11B10Float);
+                }
             }
             return t;
         }

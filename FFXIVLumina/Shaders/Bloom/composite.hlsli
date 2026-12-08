@@ -3,14 +3,15 @@
 // the blurred image (Shaders/Bloom/bloom.hlsl) right before stage D's post (0xCDFFFFF8) and binds it at SLOT_BLOOM
 // until the end of stage D; null there (feature not running this frame) = no bloom.
 //
-// The first downsample weights normal bloom and material glare separately before the shared filter.
+// Bloom and material glare are filtered separately, then combined at their selected strengths.
 
 // ## Bloom
 // BLOOM_STRENGTH: share of the light the lens spreads into the glow (0.04 = 4 %)
 #define BLOOM_STRENGTH 0.04 // [0, 0.2] Changes the brightness of ordinary bloom.
-#define BLOOM_GLARE_STRENGTH 0.20 // [0, 2] Changes the brightness of emissive material glare.
+#define BLOOM_GLARE_STRENGTH 0.50 // [0, 4] Changes the brightness of emissive material glare.
+#define BLOOM_GLARE_RADIUS 0.30 // [0, 0.95] Changes how far emissive material glare spreads.
 // BLOOM_RADIUS: the share of each level's light handed on to the next, twice as wide one
-#define BLOOM_RADIUS 0.7 // [0.3, 0.95] Changes how far the glow spreads.
+#define BLOOM_RADIUS 0.7 // [0.3, 0.95] Changes how far ordinary bloom spreads.
 
 // ## Debug
 // BLOOM_DEBUG: drawn here, where the glow is mixed in, inside Lumina's tone map pass
