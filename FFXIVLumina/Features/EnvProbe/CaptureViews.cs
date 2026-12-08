@@ -208,7 +208,7 @@ internal sealed unsafe class CaptureViews : IDisposable
             s->Camera->StandardZ = false;   // reverse Z, as the G-buffer clear (depth 0) expects
             s->Camera->IsOrtho = false;
             *(c + KernelOffsets.Camera.Jitter) = 0;   // no TAA/DLSS jitter (CharaView does the same)
-            *(int*)(c + KernelOffsets.Camera.ReferenceView) = (int)ViewIds[firstView + i];   // its own reference: no main-camera history
+            *(int*)(c + KernelOffsets.Camera.ReferenceView) = (int)ViewIds[firstView + i];   // refers to itself, so it reuses no main-camera history
             *(int*)(c + KernelOffsets.Camera.ReferenceSubView) = 12;
             dims[0] = dims[1] = (int)resolution;
             one[0] = one[1] = 1;
@@ -583,7 +583,7 @@ internal sealed unsafe class CaptureViews : IDisposable
                     clear->Type = RenderCommandType.Clear;
                     clear->ClearFlags = ClearFlags.Color | ClearFlags.Depth | ClearFlags.Stencil;
                     clear->ClearDepth = 0;
-                    clear->StencilReference = 0xFF;   // with ClearRectanglePtr null: a native full clear
+                    clear->StencilReference = 0xFF;   // a full native clear, since ClearRectanglePtr is null
                     ctx->PushBackCommand(clear);
                 }
                 s->RecordedFrame = frame;

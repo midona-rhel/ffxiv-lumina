@@ -1,10 +1,13 @@
 namespace FFXIVLumina.Native;
 
 /// <summary>
-/// Offsets from reverse engineering the renderer (game build 2026.10.06), for fields FFXIVClientStructs does not expose
-/// or marks as unfinished; where ClientStructs has the field, use it instead. /lumina dump confirms them on the installed
-/// build; every reader checks what it can before trusting them.
+/// Reverse-engineered renderer offsets (game build 2026.10.06) for fields FFXIVClientStructs lacks or marks unfinished.
 /// </summary>
+/// <remarks>
+/// - Where ClientStructs has the field, use it instead.
+/// - /lumina dump confirms them on the installed build.
+/// - Every reader checks what it can before trusting them.
+/// </remarks>
 internal static class KernelOffsets
 {
     // Kernel::DeviceDX11
@@ -66,42 +69,46 @@ internal static class KernelOffsets
         public const int EdgeViewPosition = 0x118, ShadowAtlas = 0x128, SpecialShadow = 0x138;
         public const int CloudShadow = 0x250;   // the cloud-shadow map, 256² B8G8R8A8
         public const int TransparentDepth = 0xE8, StageB = 0x4C8, StageC = 0x4D0, StageD = 0x4D8;
-        public const int CurrentHeight = 0x700; // u16; follows +0x702 (RenderHeight) through the resize callbacks
+        public const int CurrentHeight = 0x700; // 16-bit, kept equal to RenderHeight (+0x702) by the resize callbacks
     }
 
     // Render::Camera fields beyond ClientStructs
     public static class Camera
     {
         public const int PreviousView = 0xA0, PreviousProjection = 0xE0;
-        // the view and subview whose history (TAA, motion vectors) the camera uses; byte flag: projection jitter on
+        // Which earlier frame the camera builds on, and whether it jitters.
+        // - ReferenceView, ReferenceSubView: whose history temporal anti-aliasing (TAA) and motion vectors reuse.
+        // - Jitter: byte flag that turns projection jitter on.
         public const int ReferenceView = 0x1E0, ReferenceSubView = 0x1E4, Jitter = 0x206;
     }
 
-    // Kernel::Context: CharaView locks the subview nibble here; never record a view while it is set.
+    // Kernel::Context subview lock, set while CharaView (a UI character preview) renders.
+    // - Never record a view while it is set.
     public const int ContextSubViewLock = 0x2F70;
 
     public static class Culling
     {
-        // after the refine tables T0..T6 (10 slots each): the per-type category bytes
+        // The per-type category bytes, right after the seven refine tables T0..T6 of 10 slots each.
         public const int ObjectCategories = 7 * 0x50;
-        // in Signatures.CullingRefineTable: T0's disp32 and the end of its instruction
+        // Where T0's 32-bit address offset sits in Signatures.CullingRefineTable, and where that instruction ends.
         public const int RefineTableDisplacement = 0x17, RefineTableInstructionEnd = 0x1B;
-        // Each culling table entry stores its type at +0x02 (type 5 is a scene light). The owner pointer at +0x08 leads
-        // to the light data used by the game's lighting pass.
+        // Layout of the culling table's 16-byte entries.
+        // - The type byte sits at +0x02. Type 5 is a scene light.
+        // - The owner pointer at +0x08 leads to the light data the game's lighting pass uses.
         public const int ObjectCount = 0xA000, ObjectStride = 0x10, ObjectType = 0x02, ObjectOwner = 0x08;
         public const int LightObjectType = 5;
     }
 
     public static class Environment
     {
-        // EnvManager: the sun's (or moon's) light direction and colour, and its light
+        // EnvManager fields for the sun or moon: light direction, colour and light object.
         public const int SunDirection = 0x4F0, SunColor = 0x500, SunLight = 0x8A0;
         public const int DofOverrideOwner = 0x453;     // owner byte of the override block of effect 7
         public const int RainShown = 0x26;
-        // EnvManager.EnvState: the rain block and the wind; the sun colour
+        // Offsets inside EnvManager.EnvState for the rain block, the wind and the sun colour.
         public const int Rain = 0x170, Wind = 0x1D8, LightSunlight = 0x20;
         public const int RainTexture = 0x30;           // in the rain block
-        public const int LightColor = 0x28;            // in the light at SunLight
+        public const int LightColor = 0x28;            // inside the light object SunLight points to
         public const int ReflectionPending = 0x8EC;    // EnvScene
     }
 
@@ -120,7 +127,7 @@ internal static class KernelOffsets
     }
 
     public const int SpecialShadowCameras = 0x268, SpecialShadowViewportScale = 0x298;
-    public const int DlssRequestedPreset = 0x24;       // Dlss.Settings: preset after Mode (+0x20); 0x140375A84 writes +0xC4
+    public const int DlssRequestedPreset = 0x24;       // Dlss.Settings preset, after Mode (+0x20). The code at 0x140375A84 writes +0xC4.
     public const int GameConfigFsrSharpen = 0x60, GameConfigFsrSharpness = 0x5C;
     public const int DlssPresetImmediate = 7;          // in Signatures.DlssPreset
     public const int MaskTableDisplacement = 9, MaskTableInstructionEnd = 13;   // in Signatures.MaskTable
@@ -130,8 +137,8 @@ internal static class KernelOffsets
         public const string RendererUtility = "48 8B 05 ?? ?? ?? ?? F3 0F 11 44 24 44 F3 0F 10 80 D4 8D 00 00";
         // mov rax, [ShadowManager]; test rax, rax; jz +4; mov byte [rax+0x60], … (the cascade "snap" flag)
         public const string ShadowManager = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 04 C6 40 60";
-        // Manager::Render's refine dispatcher choosing T1 / T0 by view: lea eax,[rcx-14h]; cmp eax,2Bh; jbe;
-        // lea r11,[T1]; cmp ecx,54h; jl; lea r11,[T0]
+        // Manager::Render's refine dispatcher, which picks table T1 or T0 by view.
+        // - Matches: lea eax,[rcx-14h]; cmp eax,2Bh; jbe; lea r11,[T1]; cmp ecx,54h; jl; lea r11,[T0]
         public const string CullingRefineTable = "8D 41 EC 83 F8 2B 76 ?? 4C 8D 1D ?? ?? ?? ?? 83 F9 54 7C ?? 4C 8D 1D ?? ?? ?? ??";
         // the BG refine itself (T0[1]): needs +0x88 & 0x41 first
         public const string RefineScenery = "48 89 5C 24 18 57 41 56 41 57 48 83 EC 20 0F B6 81 88 00 00 00 4D 8B F9 24 41 4D 8B F0";
