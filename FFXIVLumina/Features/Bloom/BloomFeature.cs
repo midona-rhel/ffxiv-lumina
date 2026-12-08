@@ -18,7 +18,7 @@ namespace FFXIVLumina.Features.Bloom;
 /// history), then in stage D BrightPassFilterUpdate (back to sqrt, x glare share x a depth/geometry factor, a hard
 /// cut at mean >= 0.0098), GaussBlur5x5 at 1/4, DownScale2x2 + GaussBlur5x5 + 2 x BloomBlur (7 taps, gain ~3 each)
 /// at 1/8, GlareMerge (greys the dim glow), MergeTextures1 into the godrays target, GlareComposite onto the scene.
-/// Here: GameBloomSwitch zeroes the bloom-only passes; at 0xCDFFFFF8 (after VFX layer 0, before the game's stage-D
+/// GameBloomSwitch keeps the material glare source and zeroes the later bloom-only passes. At 0xCDFFFFF8 (after VFX layer 0, before the game's stage-D
 /// post) compute passes build a 6-level pyramid of the whole image (no threshold) and bind its top at PS SLOT_BLOOM;
 /// the ToneMapping.shcd replacement mixes it in linear (composite.hlsli). That swap is the tonemap feature's: with
 /// tonemap on, Lumina's curve; with tonemap off and bloom on, the game's exact curve. LuminaParams (PS b13) is bound
@@ -29,6 +29,7 @@ internal sealed unsafe class BloomFeature : Feature
     private const string ShaderFile = "Bloom/bloom.hlsl";
     private const string TunableFile = "Bloom/composite.hlsli";
     private const int Levels = 6;
+    private const uint GlareDrawKey = 0xC7000002;
 
     private const uint ParamsBindKey = 0xCDFFFFF7, BloomKey = 0xCDFFFFF8, ParamsUnbindKey = 0xCDFFFFF9;
     // PS LuminaParams (BLOOM_STRENGTH in the tone map's composite): the tonemap feature binds it only while it is on
@@ -65,8 +66,16 @@ internal sealed unsafe class BloomFeature : Feature
         public Pipeline* Pipeline;
         public Targets* Targets;
         public KernelTexture* Color;
+        public nint* Glare;
         public uint Width, Height;   // render region
         public int Run, Isolate, Split;
+    }
+
+    private struct GlareCapture
+    {
+        public KernelTexture* A;
+        public KernelTexture* B;
+        public nint* Source;
     }
 
     private GameBloomSwitch gameSwitch = null!;
@@ -75,6 +84,7 @@ internal sealed unsafe class BloomFeature : Feature
     private string state = "";
     private long frame;
     private bool tonemapOn;
+    private static volatile bool materialGlareBound;
     private long diagnosticUntil;
     private const long DiagnosticMilliseconds = 60_000;
 
@@ -122,6 +132,7 @@ internal sealed unsafe class BloomFeature : Feature
         split = Split,
         probe = Probe.ToString(),
         tonemapOn,
+        materialGlareBound,
         game = gameSwitch.State,
         compileError = program.Error,
         targets = targets == null ? null : $"{targets->Width}×{targets->Height}",
@@ -200,7 +211,10 @@ internal sealed unsafe class BloomFeature : Feature
             return;
         var arg = new Arg { Pipeline = pipeline, Isolate = Isolate ? 1 : 0, Split = Split ? 1 : 0 };
         if (Prepare(ref arg))
+        {
             arg.Run = 1;
+            arg.Glare = RecordGlareSource(context);
+        }
         // always recorded: binds the pyramid (or null) at SLOT_BLOOM, so the tone map never reads a stale one
         var ok = Host.Params.PushBindCompute(context, ParamsBindKey)
                  && RenderHook.PushCallback(context, BloomKey, &RunBloom, arg);
@@ -260,6 +274,57 @@ internal sealed unsafe class BloomFeature : Feature
         return true;
     }
 
+    private static nint* RecordGlareSource(nint context)
+    {
+        var rtm = (byte*)RenderTargetManager.Instance();
+        var a = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.GlareSourceA);
+        var b = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.GlareSourceB);
+        var kernel = (Context*)context;
+        kernel->SortKey = GlareDrawKey;
+        var source = (nint*)kernel->AllocateCommand((ulong)sizeof(nint));
+        if (source == null)
+            return null;
+        *source = 0;
+        // The native glare draw is already recorded at this key. Read its current target before the game changes it.
+        return RenderHook.PushCallback(context, GlareDrawKey, &CaptureGlare,
+            new GlareCapture { A = a, B = b, Source = source }) ? source : null;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CaptureGlare(void* argument)
+    {
+        try
+        {
+            var ctx = RenderHook.D3DContext();
+            if (ctx == 0)
+                return;
+            var draw = (GlareCapture*)argument;
+            var v = *(void***)ctx;
+            nint view = 0;
+            ((delegate* unmanaged<nint, uint, nint*, nint*, void>)v[89])(ctx, 1, &view, null);
+            if (view == 0)
+                return;
+            nint resource = 0;
+            try
+            {
+                ((delegate* unmanaged<nint, nint*, void>)(*(void***)view)[7])(view, &resource);
+                if (resource != 0 && draw->A != null && resource == (nint)draw->A->D3D11Texture2D)
+                    *draw->Source = (nint)draw->A->D3D11ShaderResourceView;
+                else if (resource != 0 && draw->B != null && resource == (nint)draw->B->D3D11Texture2D)
+                    *draw->Source = (nint)draw->B->D3D11ShaderResourceView;
+            }
+            finally
+            {
+                D3DCompiler.Release(resource);
+                D3DCompiler.Release(view);
+            }
+        }
+        catch (Exception e)
+        {
+            NativeGuard.Fault("bloom", nameof(CaptureGlare), e);
+        }
+    }
+
     // ---- render thread ----
 
     private static uint Half(uint v) => (v + 1) / 2;
@@ -291,12 +356,14 @@ internal sealed unsafe class BloomFeature : Feature
         if (ctx == 0)
             return;
         nint top = 0;
+        var glare = a->Glare == null ? 0 : *a->Glare;
+        materialGlareBound = glare != 0;
         if (a->Run != 0)
         {
             var color = (nint)a->Color->D3D11ShaderResourceView;
             if (color != 0)
             {
-                Pyramid(ctx, a, color);
+                Pyramid(ctx, a, color, glare);
                 top = USrv(a->Targets, 1);
             }
         }
@@ -306,7 +373,7 @@ internal sealed unsafe class BloomFeature : Feature
             ClearBoundTarget(ctx);
     }
 
-    private static void Pyramid(nint ctx, Arg* a, nint color)
+    private static void Pyramid(nint ctx, Arg* a, nint color, nint glare)
     {
         var p = a->Pipeline;
         var t = a->Targets;
@@ -338,7 +405,7 @@ internal sealed unsafe class BloomFeature : Feature
                     DstW = regionW[i], DstH = regionH[i],
                 };
                 Dispatch(ctx, i == 1 ? p->DownFirst : p->Down, &c, p->Constants,
-                         i == 1 ? color : DSrv(t, i - 1), 0, DUav(t, i), regionW[i], regionH[i]);
+                         i == 1 ? color : DSrv(t, i - 1), i == 1 ? glare : 0, DUav(t, i), regionW[i], regionH[i]);
             }
             for (var i = Levels - 1; i >= 1; i--)
             {

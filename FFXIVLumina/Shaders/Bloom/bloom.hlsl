@@ -26,7 +26,7 @@ cbuffer BloomPass : register(b0)
 };
 
 Texture2D<float4> Src : register(t0);   // pass 1: scene; 2: D(i-1); 3: D(i)
-Texture2D<float4> Low : register(t1);   // pass 3: U(i+1)
+Texture2D<float4> Low : register(t1);   // pass 1: material glare; pass 3: U(i+1)
 RWTexture2D<float4> Dst : register(u0);
 SamplerState Linear : register(s0);     // linear, clamp
 
@@ -34,6 +34,7 @@ float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
 #if BLOOM_PASS == 1
 
+groupshared float3 MaterialGlare[100];
 groupshared float4 Quads[100];          // 10 x 10 quads of the tile: (Karis-weighted linear mean, weight)
 
 [numthreads(8, 8, 1)]
@@ -51,18 +52,29 @@ void CSMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint index : S
         float4 g = max(Src.GatherGreen(Linear, uv), 0.0);
         float4 b = max(Src.GatherBlue(Linear, uv), 0.0);
         float3 mean = float3(dot(r, r), dot(g, g), dot(b, b)) * 0.25;   // mean of the squares = linear * k²
-        float w = 1.0 / (1.0 + Luma(mean));
-        Quads[q] = float4(mean * w, w);
+        // The game's glare texture carries linear colour and the material's glare weight.
+        float4 glare = Low.Load(int3(int2(corner * 0.5), 0));
+        float3 material = min(mean, max(glare.rgb, 0.0) * saturate(glare.a));
+        float3 remainder = mean - material;
+        float w = 1.0 / (1.0 + Luma(remainder));
+        MaterialGlare[q] = material;
+        Quads[q] = float4(remainder * w, w);
     }
     GroupMemoryBarrierWithGroupSync();
     uint2 p = gid.xy * 8 + tid.xy;
     if (any(p >= DstSize))
         return;
     float4 s = 0;
+    float3 material = 0;
     [unroll] for (int y = 0; y < 3; y++)
-        [unroll] for (int x = 0; x < 3; x++)
-            s += ((x == 1 ? 2.0 : 1.0) * (y == 1 ? 2.0 : 1.0)) * Quads[(tid.y + y) * 10 + tid.x + x];
-    Dst[p] = float4(s.rgb / s.w, 1.0);
+    [unroll] for (int x = 0; x < 3; x++)
+    {
+        float weight = (x == 1 ? 2.0 : 1.0) * (y == 1 ? 2.0 : 1.0);
+        uint q = (tid.y + y) * 10 + tid.x + x;
+        material += weight * MaterialGlare[q];
+        s += weight * Quads[q];
+    }
+    Dst[p] = float4(s.rgb / s.w + material / 16.0, 1.0);
 }
 
 #elif BLOOM_PASS == 2
