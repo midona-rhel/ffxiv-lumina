@@ -24,13 +24,15 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     private const uint PunctualKey = 0xC3000430;
     // Opaque local lights have finished. Run before SSGI reads the diffuse target at C/3/0x5C4.
     private const uint BuildKey = 0xC30005B8, ShadeKey = 0xC30005BC;
-    // Overlay the lit scene after Lumina's bloom capture and before the stage-D post-processing draws.
-    private const uint GridKey = 0xCDFFFFFC;
+    // The grid view overlays the scene colour at the end of stage 6: the first point after this feature's pass where the
+    // scene colour holds the lit image (the stage-6 composites overwrite anything drawn earlier). After Wetness's debug
+    // view and before Skylighting's and Hair's, in the order the passes run.
+    private const uint GridKey = 0xC6FFFFE5;
     private const uint TileSize = 32, Slices = 24, MaxLights = 1024;
     private const int ClusteredView = 0, ReferenceView = 1, DifferenceView = 2, GridView = 3;
     private const int RetireFrames = 4, RetireMilliseconds = 500;
     private const int RtmNormal = 0x20, RtmDiffuse = 0x58, RtmDepth = 0x88, RtmRenderSize = 0x428;
-    private const int RtmSceneColor = 0x68, RtmStageD = 0x4D8;
+    private const int RtmSceneColor = 0x68;
     private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70, TextureRtvs = 0x80;
     private const uint DiffuseFormat = 0x2350, DepthFormat = 0x8250, SceneColorFormat = 0x2460;
 
@@ -123,7 +125,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         manager.Profiler.Add(Id, "C/3 clustered punctual copy", PunctualKey - 1, PunctualKey + 1);
         manager.Profiler.Add(Id, "C/3 clustered light lists", BuildKey - 1, BuildKey + 1);
         manager.Profiler.Add(Id, "C/3 clustered opaque shading", ShadeKey - 1, ShadeKey + 1);
-        manager.Profiler.Add(Id, "clustered light grid overlay", GridKey - 1, GridKey + 1);
+        manager.Profiler.Add(Id, "C/6 clustered light grid overlay", GridKey - 1, GridKey + 1);
     }
 
     public override string Id => "clusteredlighting";
@@ -277,9 +279,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         var target = diffuse;
         if (mode == GridView)
         {
-            target = *(KernelTexture**)(rtm + RtmStageD);
-            if (target == null)
-                target = *(KernelTexture**)(rtm + RtmSceneColor);
+            target = *(KernelTexture**)(rtm + RtmSceneColor);
             if (!ReadyTarget(target, w, h, SceneColorFormat))
             {
                 state = "waiting for the scene color target";

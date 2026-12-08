@@ -41,7 +41,10 @@ internal sealed unsafe class WetnessFeature : Feature
     private const uint MapKey = 0xC3000010, CopyKey = 0xC3000012, CopyG2Key = 0xC3000014;
     private const uint Key = 0xC3000017;
     private const uint ParamsBindKey = 0xC3000016, ParamsUnbindKey = 0xC3000018;
-    private const uint DebugKey = 0xC6FFFFF4;
+    // debug views: end of stage 6, right after the composites that turn this pass's G-buffer into the lit image (drawn
+    // earlier, they would be overwritten); first of the G-buffer features' views, as this pass runs first. PSDebug reads
+    // WET_DEBUG and the tunables, so LuminaParams is bound around it.
+    private const uint DebugBindKey = 0xC6FFFFE0, DebugKey = 0xC6FFFFE1, DebugUnbindKey = 0xC6FFFFE2;
 
     private const int RtmG0 = 0x20, RtmG1 = 0x28, RtmG2 = 0x30, RtmG3 = 0x38, RtmG4 = 0x40, RtmSceneColour = 0x68, RtmViewPosition = 0x110,
                       RtmRenderSize = 0x428;
@@ -184,6 +187,7 @@ internal sealed unsafe class WetnessFeature : Feature
         manager.Profiler.Add("wetness", "C/3 Lumina wetness G0/G1 copy", CopyKey - 1, CopyKey + 1);
         manager.Profiler.Add("wetness", "C/3 Lumina wetness G2 copy", CopyG2Key - 1, CopyG2Key + 1);
         manager.Profiler.Add("wetness", "C/3 Lumina wetness", ParamsBindKey - 1, ParamsUnbindKey + 1);
+        manager.Profiler.Add("wetness", "C/6 Lumina wetness debug view", DebugBindKey - 1, DebugUnbindKey + 1);
     }
 
     public override string Id => "wetness";
@@ -624,8 +628,11 @@ internal sealed unsafe class WetnessFeature : Feature
             state = bound ? "command memory full" : "could not bind the tunables buffer (LuminaParams)";
             return;
         }
-        if (arg.SceneColour != null)
+        if (arg.SceneColour != null && manager.Params.PushBind(context, DebugBindKey))
+        {
             PushWrapped(context, DebugKey, &RunDebug, arg);
+            manager.Params.PushUnbind(context, DebugUnbindKey);
+        }
         lastRecordTick = Environment.TickCount64;
         mapFresh = false;
         (originX, originZ) = (ox, oz);

@@ -25,7 +25,8 @@ namespace FFXIVLumina.Features.Skylighting;
 /// One type-0xE callback at C/3/0x5E8 (after the sun-mask pass at 0x14..0x28, which also reads G3.b, after SSGI at
 /// 0x5D0 and the SSS blur at 0x5DC): probe update (only on frames with a shot or a grid move) → full-screen MIN into G3.
 /// Pushed with flag bit 0: the engine resets its state cache after it.
-/// Debug views (SKYLIGHT_DEBUG) replace the scene colour at C/6/0xFFFFF0, after the composites.
+/// Debug views (SKYLIGHT_DEBUG): 3 in the pass itself; the others replace the scene colour at C/6/0xFFFFF0, the first
+/// point after the pass where the scene colour holds the lit image (the stage-6 composites overwrite it before then).
 /// </summary>
 internal sealed unsafe class SkylightingFeature : Feature
 {
@@ -33,6 +34,9 @@ internal sealed unsafe class SkylightingFeature : Feature
     private const uint Key = 0xC30005E8;
     private const uint ParamsBindKey = 0xC30005E7, ParamsUnbindKey = 0xC30005E9;
     private const uint ProbesKey = 0xC30005E1;   // the probe update, its own profiler range
+    // the debug views that show in the scene colour: end of stage 6, right after the composites that turn this pass's
+    // G3.b into the lit image (drawn earlier, they would be overwritten); after Wetness's and Clustered lighting's
+    // views and before Hair's, in the order the passes run
     private const uint DebugKey = 0xC6FFFFF0;
     private const uint DebugParamsBindKey = 0xC6FFFFEF, DebugParamsUnbindKey = 0xC6FFFFF1;
 
@@ -124,6 +128,7 @@ internal sealed unsafe class SkylightingFeature : Feature
         manager.Profiler.Add("skylight", "C/3 Lumina skylighting", ParamsBindKey - 1, ParamsUnbindKey + 1);
         manager.Profiler.Add("skylight", "C/3 Lumina skylight probes", ProbesKey - 1, ProbesKey + 1);
         manager.Profiler.Add("skylight", "C/3 Lumina bed tile", 0xC30005E3, 0xC30005E5);
+        manager.Profiler.Add("skylight", "C/6 Lumina skylighting debug view", DebugParamsBindKey - 1, DebugParamsUnbindKey + 1);
     }
 
     public override string Id => "skylight";
