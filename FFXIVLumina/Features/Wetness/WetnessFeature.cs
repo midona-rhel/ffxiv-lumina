@@ -53,8 +53,6 @@ internal sealed unsafe class WetnessFeature : Feature
     private const float RainClockWrap = 1e5f;
     private const float HitPeriod = 600f;      // the rain feature's clock wraps here
 
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
@@ -137,11 +135,10 @@ internal sealed unsafe class WetnessFeature : Feature
         public Constants Constants;
     }
 
-    private readonly record struct Retired(nint Block, int Count, long Frame, long Tick);
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
-    private readonly List<Retired> retired = new();
+    private readonly GpuRetirement retired = new();
     private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
     private Pipeline* pipeline;
     private Targets* targets;
@@ -315,7 +312,7 @@ internal sealed unsafe class WetnessFeature : Feature
         compiledSource = source;
         var defines = manager.Defines.ToList();
         var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => ReleaseBlock(b, PipelineObjects));
+        build.Start(device, () => (nint)Build(device, source, path, defines), b => GpuRetirement.ReleaseBlock(b, PipelineObjects));
     }
 
     private void TakeBuild()
@@ -330,7 +327,7 @@ internal sealed unsafe class WetnessFeature : Feature
         }
         if (!Enabled)
         {
-            ReleaseBlock(built, PipelineObjects);
+            GpuRetirement.ReleaseBlock(built, PipelineObjects);
             return;
         }
         Retire(ref pipeline);
@@ -343,15 +340,7 @@ internal sealed unsafe class WetnessFeature : Feature
     {
         frame++;
         TakeBuild();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            ReleaseBlock(r.Block, r.Count);
-            retired.RemoveAt(i);
-        }
+        retired.Collect(frame);
         var stamp = Stopwatch.GetTimestamp();
         var dt = lastTimestamp == 0 ? 0f : (float)Math.Min((stamp - lastTimestamp) / (double)Stopwatch.Frequency, 0.25);
         lastTimestamp = stamp;
@@ -606,15 +595,15 @@ internal sealed unsafe class WetnessFeature : Feature
             },
         };
         // the draw reads this frame's copies: push it only when the map and copy parts are in
-        var parts = PushWrapped(context, MapKey, &RunMap, arg) && PushWrapped(context, CopyKey, &RunCopy, arg)
-                    && PushWrapped(context, CopyG2Key, &RunCopyG2, arg);
+        var parts = RenderHook.PushCallback(context, MapKey, &RunMap, arg, resetState: true) && RenderHook.PushCallback(context, CopyKey, &RunCopy, arg, resetState: true)
+                    && RenderHook.PushCallback(context, CopyG2Key, &RunCopyG2, arg, resetState: true);
         if (!parts)
         {
             state = "command memory full";
             return;
         }
         var bound = manager.Params.PushBind(context, ParamsBindKey);
-        var pushed = bound && PushWrapped(context, Key, &Run, arg);
+        var pushed = bound && RenderHook.PushCallback(context, Key, &Run, arg, resetState: true);
         manager.Params.PushUnbind(context, ParamsUnbindKey);
         if (!bound || !pushed)
         {
@@ -622,7 +611,7 @@ internal sealed unsafe class WetnessFeature : Feature
             return;
         }
         if (arg.SceneColour != null)
-            PushWrapped(context, DebugKey, &RunDebug, arg);
+            RenderHook.PushCallback(context, DebugKey, &RunDebug, arg, resetState: true);
         lastRecordTick = Environment.TickCount64;
         mapFresh = false;
         (originX, originZ) = (ox, oz);
@@ -631,24 +620,6 @@ internal sealed unsafe class WetnessFeature : Feature
 
     /// <summary>RenderHook.PushCallback with flag bit 0: the executor runs SetDefaultState around the callback and
     /// invalidates its state caches after it, so every later draw re-binds what it uses.</summary>
-    private static bool PushWrapped<T>(nint context, uint key, delegate* unmanaged<void*, void> fn, in T arg)
-        where T : unmanaged
-    {
-        var ctx = (Context*)context;
-        ctx->SortKey = key;
-        var a = (T*)ctx->AllocateCommand((ulong)sizeof(T));
-        var cmd = (RenderCommandCallback*)ctx->AllocateCommand((ulong)sizeof(RenderCommandCallback));
-        if (a == null || cmd == null)
-            return false;
-        *a = arg;
-        cmd->Type = RenderCommandType.Callback;
-        cmd->Function = fn;
-        cmd->Argument = a;
-        cmd->Flags = 1;
-        ctx->PushBackCommand(cmd);
-        return true;
-    }
-
     private static int FloorDiv(int a, int b) => a >= 0 ? a / b : -((-a + b - 1) / b);
 
     private static float Mod(float a, float m) => ((a % m) + m) % m;
@@ -1016,7 +987,7 @@ internal sealed unsafe class WetnessFeature : Feature
         }
         catch
         {
-            ReleaseBlock((nint)p, PipelineObjects);
+            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
             throw;
         }
     }
@@ -1057,7 +1028,7 @@ internal sealed unsafe class WetnessFeature : Feature
         }
         catch
         {
-            ReleaseBlock((nint)t, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, TargetObjects);
             throw;
         }
     }
@@ -1077,7 +1048,7 @@ internal sealed unsafe class WetnessFeature : Feature
         }
         catch
         {
-            ReleaseBlock((nint)m, BlobMapObjects);
+            GpuRetirement.ReleaseBlock((nint)m, BlobMapObjects);
             throw;
         }
     }
@@ -1100,30 +1071,22 @@ internal sealed unsafe class WetnessFeature : Feature
     private void Retire(ref Pipeline* p)
     {
         if (p != null)
-            retired.Add(new Retired((nint)p, PipelineObjects, frame, Environment.TickCount64));
+            retired.Add((nint)p, PipelineObjects, frame);
         p = null;
     }
 
     private void Retire(ref Targets* t)
     {
         if (t != null)
-            retired.Add(new Retired((nint)t, TargetObjects, frame, Environment.TickCount64));
+            retired.Add((nint)t, TargetObjects, frame);
         t = null;
     }
 
     private void Retire(ref BlobMap* m)
     {
         if (m != null)
-            retired.Add(new Retired((nint)m, BlobMapObjects, frame, Environment.TickCount64));
+            retired.Add((nint)m, BlobMapObjects, frame);
         m = null;
-    }
-
-    private static void ReleaseBlock(nint block, int count)
-    {
-        var objects = (nint*)block;
-        for (var i = 0; i < count; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
     }
 
     private void ReadDebugMode()
@@ -1144,11 +1107,6 @@ internal sealed unsafe class WetnessFeature : Feature
         Retire(ref pipeline);
         Retire(ref targets);
         Retire(ref map);
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            ReleaseBlock(r.Block, r.Count);
-        retired.Clear();
+        retired.Drain(lastRecordTick);
     }
 }
