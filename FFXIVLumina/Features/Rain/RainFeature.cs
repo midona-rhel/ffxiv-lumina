@@ -14,6 +14,7 @@ using FFXIVLumina.Features.Skylighting;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.Rain;
 
@@ -42,12 +43,7 @@ internal sealed unsafe class RainFeature : Feature
 
     // RenderTargetManager: opaque depth copy (with the water Z of stage A), render size,
     // the image of stage C (after the game's DoF / camera motion blur)
-    private const int RtmDepthCopy = 0x88, RtmRenderSize = 0x428, RtmStageC = 0x4D0, RtmSceneColor = 0x68;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRgba16F = 0x2460;
     // Render::Camera (MotionBlurFeature): view, jittered projection
-    private const int CamView = 0x10, CamProj = 0x50;
-    private const int EnvRain = 0x1C8;   // EnvManager + EnvState (0x58) + rain block (0x170): debug display only
 
     public const int Hits = 4096;               // RAIN_HITS in the shader
     private const int MaxCandidates = 1024;
@@ -65,9 +61,6 @@ internal sealed unsafe class RainFeature : Feature
     private const float SheetDmin = 1.0f, HazeStart = 14f;
     private const double MarshallPalmerN0 = 8000;                     // drops / m^3 / mm
     private const float RainRateAtOne = 5f;                            // mm/h at intensity 1 [unverified mapping]
-    private const int RuCommonScale = 0x8DD8;                          // RendererUtility: g_CommonParameter[3].x = k
-    private const string SigRendererUtility = "48 8B 05 ?? ?? ?? ?? F3 0F 11 44 24 44 F3 0F 10 80 D4 8D 00 00";
-    private const int EnvSunDirection = 0x4F0, EnvSunColour = 0x500;   // EnvManager: the sun's (or moon's) light direction and colour
     private const float TimeWrap = 600f;
     private const uint DxgiRgba32F = 2, DxgiR32Uint = 42;
 
@@ -203,7 +196,7 @@ internal sealed unsafe class RainFeature : Feature
         try
         {
             var t0 = Stopwatch.GetTimestamp();
-            var site = Plugin.SigScanner.ScanText(SigRendererUtility);
+            var site = Plugin.SigScanner.ScanText(KernelOffsets.Signatures.RendererUtility);
             var found = site + 7 + *(int*)(site + 3);
             log.Information($"rain: RendererUtility found in {(Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency:0.0} ms " +
                             $"on a worker (thread {Environment.CurrentManagedThreadId})");
@@ -427,10 +420,10 @@ internal sealed unsafe class RainFeature : Feature
     /// for only; the rain drawn comes from GameEnvironment.State.</summary>
     private object RainBlock()
     {
-        var env = (byte*)EnvManager.Instance();
+        var env = EnvManager.Instance();
         if (env != null)
         {
-            var block = (float*)(env + EnvRain);
+            var block = (float*)((byte*)&env->EnvState + KernelOffsets.Environment.Rain);
             for (var i = 0; i < raw.Length; i++)
                 raw[i] = block[i];
         }
@@ -453,25 +446,25 @@ internal sealed unsafe class RainFeature : Feature
             return;
         }
         capture?.Record(context);
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var image = *(KernelTexture**)(rtm + RtmStageC);
+        var image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageC);
         if (image == null)
-            image = *(KernelTexture**)(rtm + RtmSceneColor);
-        var depth = *(KernelTexture**)(rtm + RtmDepthCopy);
-        if (!Ready(image) || !Ready(depth) || *(nint*)((byte*)image + TextureD3D) == 0)
+            image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
+        if (!Ready(image) || !Ready(depth) || image->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var format = *(uint*)((byte*)image + TextureFormat);
-        if (format != FormatRgba16F)
+        var format = image->TextureFormat;
+        if (format != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"image format 0x{format:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"image format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
             return;
         }
         uint allocW = image->AllocatedWidth, allocH = image->AllocatedHeight;
@@ -480,7 +473,7 @@ internal sealed unsafe class RainFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(image->ActualWidth, allocW), Math.Min(image->ActualHeight, allocH));
         if (w < 16 || h < 16)
@@ -491,12 +484,6 @@ internal sealed unsafe class RainFeature : Feature
         if (camera == null || camera->IsOrtho)
         {
             state = "no perspective main camera";
-            return;
-        }
-        var cam = (byte*)camera;
-        if ((byte*)&camera->ViewMatrix - cam != CamView || (byte*)&camera->ProjectionMatrix2 - cam != CamProj)
-        {
-            state = "Render::Camera layout differs from the notes: not drawing";
             return;
         }
 
@@ -512,7 +499,7 @@ internal sealed unsafe class RainFeature : Feature
                 hits = CreateHits();
                 hitsCleared = false;
             }
-            var key = *(nint*)((byte*)image + TextureD3D);
+            var key = (nint)image->D3D11Texture2D;
             if (imageRtvKey != key)
             {
                 RetireRtv();
@@ -532,7 +519,7 @@ internal sealed unsafe class RainFeature : Feature
         }
 
         var bed = capture?.Bed ?? default;
-        var c = BuildConstants(cam, w, h, bed);
+        var c = BuildConstants(camera, w, h, bed);
         if (!roofReady)
         {
             // no roof map yet (zone load, or no capture): ours is not drawn, rather than rain under the roofs; the
@@ -576,10 +563,10 @@ internal sealed unsafe class RainFeature : Feature
                 $"roof map {(bed.Srv == 0 ? "none" : bed.Ready ? "ready" : "baking")}";
     }
 
-    private Constants BuildConstants(byte* cam, uint w, uint h, TopDownCapture.BedInfo bed)
+    private Constants BuildConstants(RenderCamera* camera, uint w, uint h, TopDownCapture.BedInfo bed)
     {
-        var view = Affine(Load(cam + CamView));
-        var proj = Load(cam + CamProj);
+        var view = Affine(Load((byte*)&camera->ViewMatrix));
+        var proj = Load((byte*)&camera->ProjectionMatrix2);
         var camPos = Position(view);
         var vp = Mul(Rotation(view), proj);
         var invVp = Invert(vp);
@@ -712,7 +699,7 @@ internal sealed unsafe class RainFeature : Feature
             var ru = *(byte**)rendererUtility;
             if (ru != null)
             {
-                var v = *(float*)(ru + RuCommonScale);
+                var v = *(float*)(ru + KernelOffsets.RendererUtility.ExposureScale);
                 if (v is >= 0.05f and <= 4f)
                     k = v;
             }
@@ -722,8 +709,8 @@ internal sealed unsafe class RainFeature : Feature
         var env = (byte*)EnvManager.Instance();
         if (env == null)
             return;
-        var d = *(Vector3*)(env + EnvSunDirection);
-        var col = *(Vector3*)(env + EnvSunColour);
+        var d = *(Vector3*)(env + KernelOffsets.Environment.SunDirection);
+        var col = *(Vector3*)(env + KernelOffsets.Environment.SunColor);
         if (MathF.Abs(d.Length() - 1f) < 0.02f && col.X is >= 0 and < 100 && col.Y is >= 0 and < 100 && col.Z is >= 0 and < 100)
         {
             sunDir = d;
@@ -757,9 +744,9 @@ internal sealed unsafe class RainFeature : Feature
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     // ---- render thread ----
 

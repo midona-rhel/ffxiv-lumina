@@ -43,11 +43,6 @@ internal sealed unsafe class WetnessFeature : Feature
     private const uint ParamsBindKey = 0xC3000016, ParamsUnbindKey = 0xC3000018;
     private const uint DebugKey = 0xC6FFFFF4;
 
-    private const int RtmG0 = 0x20, RtmG1 = 0x28, RtmG2 = 0x30, RtmG3 = 0x38, RtmG4 = 0x40, RtmSceneColour = 0x68, RtmViewPosition = 0x110,
-                      RtmRenderSize = 0x428;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70, TextureRtvs = 0x80;
-    private const uint FormatBgra8 = 0x1450, FormatRgba16F = 0x2460;
-
     private const float TimeWrap = 3600f;
 
     // the blob map (wetness.hlsl MAP, CELL, VALUE_MAX, EDGE): R32_UINT, 1 cm texels around the camera, toroidal
@@ -441,28 +436,29 @@ internal sealed unsafe class WetnessFeature : Feature
             hitTime1 = hitTime2 = -1;
             return;
         }
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var g0 = *(KernelTexture**)(rtm + RtmG0);
-        var g1 = *(KernelTexture**)(rtm + RtmG1);
-        var g2 = *(KernelTexture**)(rtm + RtmG2);
-        var g3 = *(KernelTexture**)(rtm + RtmG3);
-        var position = *(KernelTexture**)(rtm + RtmViewPosition);
-        var scene = *(KernelTexture**)(rtm + RtmSceneColour);
+        var g0 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
+        var g1 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G1);
+        var g2 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G2);
+        var g3 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G3);
+        var position = rtm->ViewPosition;
+        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
         if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g3) || !Ready(position) || Rtv(g0) == 0 || Rtv(g1) == 0
             || Rtv(g2) == 0 || D3D(g0) == 0 || D3D(g1) == 0 || D3D(g2) == 0)
         {
             state = "waiting for the render targets";
             return;
         }
-        uint f0 = Format(g0), f1 = Format(g1), f2 = Format(g2), f3 = Format(g3), fp = Format(position);
-        if (f0 != FormatBgra8 || f1 != FormatBgra8 || f2 != FormatBgra8 || f3 != FormatRgba16F || fp != FormatRgba16F)
+        TextureFormat f0 = g0->TextureFormat, f1 = g1->TextureFormat, f2 = g2->TextureFormat, f3 = g3->TextureFormat, fp = position->TextureFormat;
+        if (f0 != TextureFormat.B8G8R8A8_UNORM || f1 != TextureFormat.B8G8R8A8_UNORM || f2 != TextureFormat.B8G8R8A8_UNORM
+            || f3 != TextureFormat.R16G16B16A16_FLOAT || fp != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"G0 0x{f0:X} / G1 0x{f1:X} / G2 0x{f2:X} / G3 0x{f3:X} / view position 0x{fp:X} are not the " +
+            state = $"G0 0x{(uint)f0:X} / G1 0x{(uint)f1:X} / G2 0x{(uint)f2:X} / G3 0x{(uint)f3:X} / view position 0x{(uint)fp:X} are not the " +
                     "formats described: not drawing";
             return;
         }
@@ -474,7 +470,7 @@ internal sealed unsafe class WetnessFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(g0->ActualWidth, allocW), Math.Min(g0->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -587,7 +583,7 @@ internal sealed unsafe class WetnessFeature : Feature
             Targets = targets,
             Map = map,
             Probe = probeArg,
-            G4 = probeArg != null ? *(KernelTexture**)(rtm + RtmG4) : null,
+            G4 = probeArg != null ? *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G4) : null,
             G0 = g0, G1 = g1, G2 = g2, G3 = g3, ViewPosition = position,
             Hits = splat != 0 ? shared.HitsSrv : 0,
             Bed = bedSrv,
@@ -657,17 +653,15 @@ internal sealed unsafe class WetnessFeature : Feature
 
     private static float Mod(float a, float m) => ((a % m) + m) % m;
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
-    private static uint Format(KernelTexture* t) => *(uint*)((byte*)t + TextureFormat);
+    private static nint D3D(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11Texture2D;
 
-    private static nint D3D(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureD3D);
-
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     private static nint Rtv(KernelTexture* t)
     {
-        var rtvs = t == null ? null : *(nint**)((byte*)t + TextureRtvs);
+        var rtvs = t == null ? null : (nint*)t->MipRenderTargets;
         return rtvs == null ? 0 : rtvs[0];
     }
 

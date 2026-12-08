@@ -17,7 +17,6 @@ namespace FFXIVLumina.Features.Rain;
 internal sealed unsafe class GameRainSwitch
 {
     private const string PackageName = "weather.shpk";
-    private const int WeatherView = 0x56;
     private const int ReleaseDelay = 8;
 
     private readonly Dictionary<nint, nint> swapped = new();   // kernel PS → the game's original object
@@ -53,9 +52,8 @@ internal sealed unsafe class GameRainSwitch
             var handle = handles[i].Value;
             if (handle == null || handle->ShaderPackage == null || !handle->FileName.ToString().EndsWith("/" + PackageName))
                 continue;
-            var vector = (byte*)handle->ShaderPackage + KernelOffsets.PackagePs;
-            var begin = *(nint**)(vector + 8);
-            var end = *(nint**)(vector + 0x10);
+            var begin = (nint*)handle->ShaderPackage->PixelShaders.Vector.First;
+            var end = (nint*)handle->ShaderPackage->PixelShaders.Vector.Last;
             var count = (int)(end - begin);
             if (begin == null || count <= 0 || count > 256)
                 return set;
@@ -86,7 +84,7 @@ internal sealed unsafe class GameRainSwitch
             State = hide ? "no discard shader" : "the game's rain shown";
             return;
         }
-        foreach (var (_, cmd) in CommandLists.View(WeatherView))
+        foreach (var (_, cmd) in CommandLists.View(KernelOffsets.WeatherView))
         {
             var s = CommandLists.DrawState(cmd);
             if (s == null)

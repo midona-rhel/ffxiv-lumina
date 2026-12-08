@@ -1,10 +1,13 @@
 namespace FFXIVLumina.Native;
 
 /// <summary>
-/// Offsets from reverse engineering the renderer (game build 2026.10.06), for fields FFXIVClientStructs does not expose
-/// or marks as unfinished. /lumina dump confirms them on the installed build; every reader checks what it can before
-/// trusting them.
+/// Reverse-engineered renderer offsets (game build 2026.10.06) for fields FFXIVClientStructs lacks or marks unfinished.
 /// </summary>
+/// <remarks>
+/// - Where ClientStructs has the field, use it instead.
+/// - /lumina dump confirms them on the installed build.
+/// - Every reader checks what it can before trusting them.
+/// </remarks>
 internal static class KernelOffsets
 {
     // Kernel::DeviceDX11
@@ -16,6 +19,7 @@ internal static class KernelOffsets
     public const int DevicePublishedCount = 0x910;
     public const int ViewCount = 0x57;
     public const int MainView = 0x1E;
+    public const int WeatherView = 0x56;                // the view weather.shpk (rain) draws in
 
     // Command payloads (ExecuteCommands). Draw state block: +0x10 for Draw, +0x20 for DrawIndexed(Instanced).
     public const int DrawStateVs = 0x20;
@@ -47,22 +51,110 @@ internal static class KernelOffsets
     public const int PixelShaderDxbcSize = 0x58;
     public const int PixelShaderDirectXObject = 0x60;
 
-    // Kernel::ShaderPackage: CVector {vtbl, begin +8, end +0x10} of shader pointers per kind.
-    public const int PackageVs = 0x10;
-    public const int PackagePs = 0x30;
-    public const int PackageHs = 0x50;
-    public const int PackageDs = 0x70;
-    public const int PackageGs = 0x90;
-
-    // Render::Manager embedded WaterRenderer (+0x2E390): WaterHS/DS and RiverHS/DS pointers (role of the field unverified).
-    public const int ManagerWaterRenderer = 0x2E390;
+    // Render::Manager.WaterRenderer: WaterHS/DS and RiverHS/DS pointers (role of the field unverified).
     public const int WaterHs = 0x4D8;
     public const int WaterDs = 0x4E0;
     public const int RiverHs = 0x4E8;
     public const int RiverDs = 0x4F0;
 
-    // ImmediateContextDX11 (FFXIVClientStructs agrees for +0x28/+0x50/+0x17B8).
-    public const int IcRenderTargets = 0x28;            // 5 × Kernel::Texture*
-    public const int IcDepthStencil = 0x50;
-    public const int IcD3DContext = 0x17B8;
+    // ImmediateContext: 5 × Kernel::Texture* bound as render targets (ClientStructs keeps this array internal)
+    public const int IcRenderTargets = 0x28;
+
+    public static class RenderTargets
+    {
+        public const int G0 = 0x20, G1 = 0x28, G2 = 0x30, G3 = 0x38, G4 = 0x40;
+        public const int SunMask = 0x48, Diffuse = 0x58, SceneColor = 0x68;
+        public const int DepthCopy = 0x88, WaterSunMask = 0xC0;
+        public const int EdgeG0 = 0x98, EdgeG1 = 0xA0, EdgeG2 = 0xA8, EdgeG4 = 0xB8, EdgeDiffuse = 0xD0;
+        public const int EdgeViewPosition = 0x118, ShadowAtlas = 0x128, SpecialShadow = 0x138;
+        public const int CloudShadow = 0x250;   // the cloud-shadow map, 256² B8G8R8A8
+        public const int TransparentDepth = 0xE8, StageB = 0x4C8, StageC = 0x4D0, StageD = 0x4D8;
+        public const int CurrentHeight = 0x700; // 16-bit, kept equal to RenderHeight (+0x702) by the resize callbacks
+    }
+
+    // Render::Camera fields beyond ClientStructs
+    public static class Camera
+    {
+        public const int PreviousView = 0xA0, PreviousProjection = 0xE0;
+        // Which earlier frame the camera builds on, and whether it jitters.
+        // - ReferenceView, ReferenceSubView: whose history temporal anti-aliasing (TAA) and motion vectors reuse.
+        // - Jitter: byte flag that turns projection jitter on.
+        public const int ReferenceView = 0x1E0, ReferenceSubView = 0x1E4, Jitter = 0x206;
+    }
+
+    // Kernel::Context subview lock, set while CharaView (a UI character preview) renders.
+    // - Never record a view while it is set.
+    public const int ContextSubViewLock = 0x2F70;
+
+    public static class Culling
+    {
+        // The per-type category bytes, right after the seven refine tables T0..T6 of 10 slots each.
+        public const int ObjectCategories = 7 * 0x50;
+        // Where T0's 32-bit address offset sits in Signatures.CullingRefineTable, and where that instruction ends.
+        public const int RefineTableDisplacement = 0x17, RefineTableInstructionEnd = 0x1B;
+        // Layout of the culling table's 16-byte entries.
+        // - The type byte sits at +0x02. Type 5 is a scene light.
+        // - The owner pointer at +0x08 leads to the light data the game's lighting pass uses.
+        public const int ObjectCount = 0xA000, ObjectStride = 0x10, ObjectType = 0x02, ObjectOwner = 0x08;
+        public const int LightObjectType = 5;
+    }
+
+    public static class Environment
+    {
+        // EnvManager fields for the sun or moon: light direction, colour and light object.
+        public const int SunDirection = 0x4F0, SunColor = 0x500, SunLight = 0x8A0;
+        public const int DofOverrideOwner = 0x453;     // owner byte of the override block of effect 7
+        public const int RainShown = 0x26;
+        // Offsets inside EnvManager.EnvState for the rain block, the wind and the sun colour.
+        public const int Rain = 0x170, Wind = 0x1D8, LightSunlight = 0x20;
+        public const int RainTexture = 0x30;           // in the rain block
+        public const int LightColor = 0x28;            // inside the light object SunLight points to
+        public const int ReflectionPending = 0x8EC;    // EnvScene
+    }
+
+    // Scene::BgObject and its ModelResourceHandle, beyond ClientStructs
+    public static class Scenery
+    {
+        public const int CullingEntry = 0x80;      // BgObject: its culling-table entry (type at +0x02)
+        public const int CachedTransform = 0xB0;   // BgObject: set once the instance has moved
+        public const int ModelMoved = 0x233;       // model: 1 when the model moves
+        public const int ModelRadius = 0x294;      // model: what the near-camera update reads as a radius (not its size)
+    }
+
+    public static class RendererUtility
+    {
+        public const int ExposureScale = 0x8DD8;       // g_CommonParameter[3].x = k
+    }
+
+    public const int SpecialShadowCameras = 0x268, SpecialShadowViewportScale = 0x298;
+    public const int DlssRequestedPreset = 0x24;       // Dlss.Settings preset, after Mode (+0x20). The code at 0x140375A84 writes +0xC4.
+    public const int GameConfigFsrSharpen = 0x60, GameConfigFsrSharpness = 0x5C;
+    public const int DlssPresetImmediate = 7;          // in Signatures.DlssPreset
+    public const int MaskTableDisplacement = 9, MaskTableInstructionEnd = 13;   // in Signatures.MaskTable
+
+    public static class Signatures
+    {
+        public const string RendererUtility = "48 8B 05 ?? ?? ?? ?? F3 0F 11 44 24 44 F3 0F 10 80 D4 8D 00 00";
+        // mov rax, [ShadowManager]; test rax, rax; jz +4; mov byte [rax+0x60], … (the cascade "snap" flag)
+        public const string ShadowManager = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 04 C6 40 60";
+        // Manager::Render's refine dispatcher, which picks table T1 or T0 by view.
+        // - Matches: lea eax,[rcx-14h]; cmp eax,2Bh; jbe; lea r11,[T1]; cmp ecx,54h; jl; lea r11,[T0]
+        public const string CullingRefineTable = "8D 41 EC 83 F8 2B 76 ?? 4C 8D 1D ?? ?? ?? ?? 83 F9 54 7C ?? 4C 8D 1D ?? ?? ?? ??";
+        // the BG refine itself (T0[1]): needs +0x88 & 0x41 first
+        public const string RefineScenery = "48 89 5C 24 18 57 41 56 41 57 48 83 EC 20 0F B6 81 88 00 00 00 4D 8B F9 24 41 4D 8B F0";
+        // Capture views (Features/EnvProbe/CaptureViews.cs)
+        public const string SceneColour =
+            "48 89 5C 24 08 57 48 83 EC 20 65 48 8B 04 25 58 00 00 00 0F B6 DA 8B 0D ?? ?? ?? ?? 48 8B 3C C8 B8 C4 03 02 00 80 3C 38 00 75 05 E8 ?? ?? ?? ?? BA 38 02 00";
+        public const string CallbackDispatch =
+            "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D AC 24 90 40 FC FF";
+        public const string FogPlate = "41 F7 C0 00 00 00 03 0F 84 ?? ?? ?? ?? 41 54 48";
+        public const string CreateCamera = "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? BA 90 02";
+        public const string SetMatrices =
+            "48 89 5C 24 10 57 48 81 EC E0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 D0 00 00 00 0F";
+        // Manager::Render's view walk: `lea r8, [mask table]` at +6 (see MaskTableDisplacement)
+        public const string MaskTable =
+            "41 BE 01 00 00 00 4C 8D 05 ?? ?? ?? ?? 66 66 0F 1F 84 00 00 00 00 00 8D 5D 18 B8 03 99 14 2F";
+        // Dlss UpdateSettings: mov qword ptr [rdi+0C4h], <preset>; mov [rdi+0C0h], ebp
+        public const string DlssPreset = "48 C7 87 C4 00 00 00 ?? 00 00 00 89 AF C0 00 00 00";
+    }
 }
