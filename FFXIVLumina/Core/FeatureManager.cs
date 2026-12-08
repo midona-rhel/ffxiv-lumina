@@ -56,6 +56,18 @@ internal sealed class FeatureManager : IDisposable
     /// <summary>The master switch (saved): off, every feature is off and the game renders as vanilla.</summary>
     public bool LuminaOn => config.LuminaOn;
 
+    public string? SelectedFeature
+    {
+        get => config.SelectedFeature;
+        set
+        {
+            if (config.SelectedFeature == value)
+                return;
+            config.SelectedFeature = value;
+            save();
+        }
+    }
+
     public string SetLuminaOn(bool on)
     {
         if (on == config.LuminaOn)

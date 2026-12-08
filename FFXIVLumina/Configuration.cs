@@ -13,6 +13,8 @@ public sealed class Configuration
     /// <summary>The master switch: off runs the game's own rendering only (features keep their own on/off).</summary>
     public bool LuminaOn { get; set; } = true;
 
+    public string? SelectedFeature { get; set; }
+
     /// <summary>Per feature id: switched on by the player (restored on load); missing: the feature's default.</summary>
     public Dictionary<string, bool> Enabled { get; set; } = new();
 
