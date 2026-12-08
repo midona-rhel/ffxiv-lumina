@@ -10,6 +10,7 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
+using FFXIVLumina.Native;
 
 namespace FFXIVLumina.Features.Upscaling;
 
@@ -69,8 +70,6 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     private const byte UpscalerFsr = 1;
     private const byte UpscalerDlss = 2;
     private const int NgxDlaa = 5;
-    private const int RequestedPresetOffset = 0x24; // Dlss.Settings: preset after Mode (+0x20); 0x140375A84 writes +0xC4
-    private const int RtmCurrentHeight = 0x700;     // u16; follows +0x702 through the resize callbacks
 
     // UpdateSettings: mov qword ptr [rdi+0C4h], <preset>; mov [rdi+0C0h], ebp
     private const string PresetSignature = "48 C7 87 C4 00 00 00 ?? 00 00 00 89 AF C0 00 00 00";
@@ -84,7 +83,6 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     private readonly Held<float> rezoScale = new();
     private readonly Held<byte> dynamicEnable = new();
     private readonly Held<float> fsrSharpness = new();
-    private const int GcFsrSharpness = 0x5C;
 
     private nint presetPatch;
     private uint presetOriginal;
@@ -183,7 +181,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         rezoScale.Hold(&gc->GraphicsRezoScale, FsrScale[(int)Mode]);
         dynamicEnable.Hold(&gc->DynamicRezoEnable, 0);
         if (FsrSharpness is { } sharpness)
-            fsrSharpness.Hold((float*)((byte*)gc + GcFsrSharpness), Math.Clamp(sharpness, 0, 2));
+            fsrSharpness.Hold((float*)((byte*)gc + KernelOffsets.GameConfigFsrSharpness), Math.Clamp(sharpness, 0, 2));
         else
             fsrSharpness.Release();
         reason = FormattableString.Invariant($"FSR 1 {Mode}, scale {FsrScale[(int)Mode]:0.###}");
@@ -408,7 +406,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                 render = $"{*(uint*)(r + 0x428)}x{*(uint*)(r + 0x42C)}",
                 heights = new
                 {
-                    current = *(ushort*)(r + RtmCurrentHeight), target = rtm->RenderHeight,
+                    current = *(ushort*)(r + KernelOffsets.RenderTargets.CurrentHeight), target = rtm->RenderHeight,
                     max = rtm->MaxRenderHeight, min = rtm->MinRenderHeight, upscalerScale = rtm->UpscalerRenderScale,
                 },
                 graphicsConfig = new
@@ -416,7 +414,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                     rezoScale = gc->GraphicsRezoScale, dynamicEnable = gc->DynamicRezoEnable,
                     dynamicActive = gc->DynamicRezoActive, dynamicThreshold = gc->DynamicRezoThreshold,
                     dlssSelector = (byte)gc->DlssQuality, antiAliasing = gc->AntiAliasing,
-                    fsrSharpen = g[0x60], fsrSharpness = *(float*)(g + GcFsrSharpness), jitter = gc->JitterMultiplier,
+                    fsrSharpen = g[0x60], fsrSharpness = *(float*)(g + KernelOffsets.GameConfigFsrSharpness), jitter = gc->JitterMultiplier,
                 },
                 held = new
                 {
@@ -436,7 +434,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     {
         object Describe(Dlss.Settings* s)
         {
-            var preset = *(uint*)((byte*)s + RequestedPresetOffset);
+            var preset = *(uint*)((byte*)s + KernelOffsets.DlssRequestedPreset);
             return new
             {
                 ngxMode = s->Mode, preset, output = $"{s->OutputWidth}x{s->OutputHeight}",

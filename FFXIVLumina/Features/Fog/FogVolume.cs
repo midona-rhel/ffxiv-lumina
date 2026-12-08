@@ -32,13 +32,6 @@ internal sealed unsafe class FogVolume : IDisposable
     private const float HistoryRetentionAt60Fps = 0.95f;
     private const int ReleaseFrames = 8;
 
-    private const int RtmAtlas = 0x128, RtmSunMask = 0x48, TextureSrv = 0x70;
-    private const int ManagerSubViews = 0x2F08, SubViewStride = 0x18;
-    private const int CamView = 0x10, CamProj = 0x50, CamPrevView = 0xA0, CamPrevProj = 0xE0;
-    private const int EnvSunDirection = 0x4F0;
-    private const int RuCommonScale = 0x8DD8;
-    private const string SigRendererUtility = "48 8B 05 ?? ?? ?? ?? F3 0F 11 44 24 44 F3 0F 10 80 D4 8D 00 00";
-
     // Keep this layout in sync with VolumeFrame in volume.hlsli.
     [StructLayout(LayoutKind.Sequential)]
     private struct Frame
@@ -175,7 +168,7 @@ internal sealed unsafe class FogVolume : IDisposable
     {
         try
         {
-            var site = Plugin.SigScanner.ScanText(SigRendererUtility);   // Dalamud's scanner: the module is already mapped
+            var site = Plugin.SigScanner.ScanText(KernelOffsets.Signatures.RendererUtility);   // Dalamud's scanner: the module is already mapped
             return site + 7 + *(int*)(site + 3);
         }
         catch (Exception e)
@@ -302,13 +295,13 @@ internal sealed unsafe class FogVolume : IDisposable
             return;
         }
         var cam = (byte*)camera;
-        if ((byte*)&camera->ViewMatrix - cam != CamView || (byte*)&camera->ProjectionMatrix2 - cam != CamProj)
+        if ((byte*)&camera->ViewMatrix - cam != KernelOffsets.Camera.View || (byte*)&camera->ProjectionMatrix2 - cam != KernelOffsets.Camera.Projection)
         {
             state = "Render::Camera layout differs from the notes: off";
             return;
         }
-        var atlas = *(KernelTexture**)(rtm + RtmAtlas);
-        if (atlas == null || *(nint*)((byte*)atlas + TextureSrv) == 0 || atlas->AllocatedWidth == 0)
+        var atlas = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ShadowAtlas);
+        if (atlas == null || *(nint*)((byte*)atlas + KernelOffsets.Texture.Srv) == 0 || atlas->AllocatedWidth == 0)
         {
             state = "no cascade atlas (shadows off?)";
             return;
@@ -321,10 +314,10 @@ internal sealed unsafe class FogVolume : IDisposable
             return;
 
         // main camera: view (no fourth column kept), jittered projection, last frame's
-        Load(cam + CamView, view, affine: true);
-        Load(cam + CamProj, proj, affine: false);
-        Load(cam + CamPrevView, prevView, affine: true);
-        Load(cam + CamPrevProj, prevProj, affine: false);
+        Load(cam + KernelOffsets.Camera.View, view, affine: true);
+        Load(cam + KernelOffsets.Camera.Projection, proj, affine: false);
+        Load(cam + KernelOffsets.Camera.PreviousView, prevView, affine: true);
+        Load(cam + KernelOffsets.Camera.PreviousProjection, prevProj, affine: false);
         var camPos = Position(view);
         Mul(view, proj, vp);
         if (!Invert(vp, inv))
@@ -351,11 +344,11 @@ internal sealed unsafe class FogVolume : IDisposable
         cascades = 0;
         for (var i = 0; i < tiles; i++)
         {
-            var sc = *(byte**)((byte*)m + ManagerSubViews + i * SubViewStride);
+            var sc = *(byte**)((byte*)m + KernelOffsets.Views.MainSubViewCameras + i * KernelOffsets.Views.SubViewStride);
             if (sc == null || !Readable(sc))
                 break;
-            Load(sc + CamView, tmp, affine: true);
-            Load(sc + CamProj, tmp2, affine: false);
+            Load(sc + KernelOffsets.Camera.View, tmp, affine: true);
+            Load(sc + KernelOffsets.Camera.Projection, tmp2, affine: false);
             Mul(tmp, tmp2, tmp);
             shadow[i] = Relative(tmp, camPos);
             cascades++;
@@ -385,7 +378,7 @@ internal sealed unsafe class FogVolume : IDisposable
 
         ReadScale();
         var env = (byte*)EnvManager.Instance();
-        var travel = env == null ? -Vector3.UnitY : *(Vector3*)(env + EnvSunDirection);
+        var travel = env == null ? -Vector3.UnitY : *(Vector3*)(env + KernelOffsets.Environment.SunDirection);
         if (!(MathF.Abs(travel.Length() - 1f) < 0.05f))
             travel = -Vector3.UnitY;
 
@@ -470,7 +463,7 @@ internal sealed unsafe class FogVolume : IDisposable
         var bind = new BindArg
         {
             Buffer = buffer, IntegratedSrv = volumes.IntegratedSrv, Linear = linear, Compare = compare,
-            Atlas = debug == 2 ? atlas : null, Mask = debug == 2 ? *(KernelTexture**)(rtm + RtmSunMask) : null,
+            Atlas = debug == 2 ? atlas : null, Mask = debug == 2 ? *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SunMask) : null,
         };
         var paramsBound = manager.Params.PushBindCompute(context, ParamsBindKey);
         var ran = paramsBound && RenderHook.PushCallback(context, RunKey, &Run, run);
@@ -522,8 +515,8 @@ internal sealed unsafe class FogVolume : IDisposable
     {
         if (readable.Contains((nint)camera))
             return true;
-        var probe = stackalloc byte[CamProj + 64];
-        if (!ModuleInfo.TryRead((nint)camera, CamProj + 64, probe))
+        var probe = stackalloc byte[KernelOffsets.Camera.Projection + 64];
+        if (!ModuleInfo.TryRead((nint)camera, KernelOffsets.Camera.Projection + 64, probe))
             return false;
         if (readable.Count > 64)
             readable.Clear();
@@ -618,7 +611,7 @@ internal sealed unsafe class FogVolume : IDisposable
         var ru = *(byte**)rendererUtility;
         if (ru == null)
             return;
-        var v = *(float*)(ru + RuCommonScale);
+        var v = *(float*)(ru + KernelOffsets.RendererUtility.ExposureScale);
         if (v is >= 0.05f and <= 4f)
             scale = v;
     }
@@ -773,7 +766,7 @@ internal sealed unsafe class FogVolume : IDisposable
         {
             var a = (RunArg*)argument;
             var ctx = RenderHook.D3DContext();
-            var atlas = a->Atlas == null ? 0 : *(nint*)((byte*)a->Atlas + TextureSrv);
+            var atlas = a->Atlas == null ? 0 : *(nint*)((byte*)a->Atlas + KernelOffsets.Texture.Srv);
             if (ctx == 0 || atlas == 0)
                 return;
             D3D11State saved;
@@ -841,8 +834,8 @@ internal sealed unsafe class FogVolume : IDisposable
             D3D11Views.PsSetConstantBuffer(ctx, TextureSlots.VolumeFrame, a->Buffer);
             D3D11Views.PsSetShaderResource(ctx, TextureSlots.Volume, a->IntegratedSrv);
             D3D11Views.PsSetSampler(ctx, TextureSlots.VolumeSampler, a->Linear);
-            var atlas = a->Atlas == null ? 0 : *(nint*)((byte*)a->Atlas + TextureSrv);
-            var mask = a->Mask == null ? 0 : *(nint*)((byte*)a->Mask + TextureSrv);
+            var atlas = a->Atlas == null ? 0 : *(nint*)((byte*)a->Atlas + KernelOffsets.Texture.Srv);
+            var mask = a->Mask == null ? 0 : *(nint*)((byte*)a->Mask + KernelOffsets.Texture.Srv);
             if (atlas != 0)
             {
                 D3D11Views.PsSetShaderResource(ctx, TextureSlots.VolumeAtlas, atlas);

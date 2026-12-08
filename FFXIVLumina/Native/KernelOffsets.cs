@@ -65,4 +65,72 @@ internal static class KernelOffsets
     public const int IcRenderTargets = 0x28;            // 5 × Kernel::Texture*
     public const int IcDepthStencil = 0x50;
     public const int IcD3DContext = 0x17B8;
+
+    public static class RenderTargets
+    {
+        public const int G0 = 0x20, G1 = 0x28, G2 = 0x30, G3 = 0x38, G4 = 0x40;
+        public const int SunMask = 0x48, Diffuse = 0x58, SceneColor = 0x68;
+        public const int Depth = 0x70, DepthCopy = 0x88, WaterSunMask = 0xC0;
+        public const int EdgeG0 = 0x98, EdgeG1 = 0xA0, EdgeG2 = 0xA8, EdgeG4 = 0xB8, EdgeDiffuse = 0xD0;
+        public const int ViewPosition = 0x110, EdgeViewPosition = 0x118, ShadowAtlas = 0x128, SpecialShadow = 0x138;
+        public const int CloudShadow = 0x250, RenderSize = 0x428, StageC = 0x4D0, StageD = 0x4D8;
+        public const int Velocity = 0x650;
+        public const int CurrentHeight = 0x700;
+    }
+
+    public static class Texture
+    {
+        public const int Format = 0x58, Resource = 0x68, Srv = 0x70, Rtvs = 0x80;
+        public const uint Bgra8 = 0x1450, Rg16Float = 0x2250, R11G11B10Float = 0x2350, Rgba16Float = 0x2460, D24S8 = 0x8250;
+    }
+
+    public static class Camera
+    {
+        public const int View = 0x10, Projection = 0x50;
+        public const int PreviousView = 0xA0, PreviousProjection = 0xE0;
+    }
+
+    public static class Views
+    {
+        public const int First = 0x08, Stride = 0x190;
+        public const int FirstSubView = 0x10, SubViewStride = 0x18, SubViewCamera = 0x10;
+        public const int MainSubViewCameras = First + MainView * Stride + FirstSubView + SubViewCamera;
+        public const int ContextSubViewLock = 0x2F70;
+    }
+
+    public static class Culling
+    {
+        public const int ObjectCategories = 7 * 0x50;
+        public const int RefineTableDisplacement = 0x17, RefineTableInstructionEnd = 0x1B;
+        public const int ObjectCount = 0xA000, ObjectStride = 0x10, ObjectType = 0x02, ObjectOwner = 0x08;
+        public const int LightObjectType = 5;
+    }
+
+    public static class Environment
+    {
+        public const int State = 0x58, Scene = 0x08, SunDirection = 0x4F0, SunColor = 0x500, SunLight = 0x8A0;
+        public const int Rain = 0x170, Wind = 0x1D8;
+        public const int CurrentRain = State + Rain;
+        public const int ReflectionArray = 0x8D0, ReflectionPending = 0x8EC;
+        public const int DofOverrideOwner = 0x453;
+        public const int LightColor = 0x28, LightSunlight = 0x20;
+        public const int RainShown = 0x26, RainTexture = 0x30;
+    }
+
+    public static class RendererUtility
+    {
+        public const int ExposureScale = 0x8DD8;
+    }
+
+    public const int PostEffectFlags = 0x4470;
+    public const int SpecialShadowCameras = 0x268, SpecialShadowViewportScale = 0x298;
+    public const int DlssRequestedPreset = 0x24, GameConfigFsrSharpness = 0x5C;
+
+    public static class Signatures
+    {
+        public const string RendererUtility = "48 8B 05 ?? ?? ?? ?? F3 0F 11 44 24 44 F3 0F 10 80 D4 8D 00 00";
+        public const string ShadowManager = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 04 C6 40 60";
+        public const string CullingRefineTable = "8D 41 EC 83 F8 2B 76 ?? 4C 8D 1D ?? ?? ?? ?? 83 F9 54 7C ?? 4C 8D 1D ?? ?? ?? ??";
+        public const string RefineScenery = "48 89 5C 24 18 57 41 56 41 57 48 83 EC 20 0F B6 81 88 00 00 00 4D 8B F9 24 41 4D 8B F0";
+    }
 }

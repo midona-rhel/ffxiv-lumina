@@ -40,13 +40,9 @@ internal sealed unsafe class SsgiFeature : Feature
 
     // RenderTargetManager. Opaque LightDiffuse is +0x58;
     // +0xD0 is the semitransparent pass-1 LightDiffuse (T size), not what the composites of stage 6 read.
-    private const int RtmG0 = 0x20, RtmG1 = 0x28, RtmG2 = 0x30, RtmG4 = 0x40;
     // RTM+0x88: the opaque depth copy made at C/2/0xFFFFFF, reverse-Z, SRV R24_UNORM_X8.
-    private const int RtmLightDiffuse = 0x58, RtmDepthCopy = 0x88, RtmRenderSize = 0x428;
 
     // Kernel::Texture: engine format at +0x58, SRV +0x70, RTV array +0x80 (8-byte stride).
-    private const int TextureFormat = 0x58, TextureSrv = 0x70, TextureRtvs = 0x80;
-    private const uint FormatR11G11B10F = 0x2350, FormatD24S8 = 0x8250;
 
     // Recorded in frame N, executed by the render thread during N+1 (RenderHook.Dispose): released objects wait longer.
     private const int RetireFrames = 4;
@@ -261,25 +257,25 @@ internal sealed unsafe class SsgiFeature : Feature
             state = "waiting for the render targets";
             return;
         }
-        var g0 = *(KernelTexture**)(rtm + RtmG0);
-        var g1 = *(KernelTexture**)(rtm + RtmG1);
-        var g2 = *(KernelTexture**)(rtm + RtmG2);
-        var g4 = *(KernelTexture**)(rtm + RtmG4);
-        var diffuse = *(KernelTexture**)(rtm + RtmLightDiffuse);
-        var depth = *(KernelTexture**)(rtm + RtmDepthCopy);
+        var g0 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G0);
+        var g1 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G1);
+        var g2 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G2);
+        var g4 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G4);
+        var diffuse = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.Diffuse);
+        var depth = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.DepthCopy);
         if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g4) || !Ready(diffuse) || !Ready(depth)
-            || *(nint*)((byte*)diffuse + TextureRtvs) == 0)
+            || *(nint*)((byte*)diffuse + KernelOffsets.Texture.Rtvs) == 0)
         {
             state = "waiting for the render targets";
             return;
         }
         // The layout the notes describe; anything else means this build differs, and nothing is drawn.
-        var diffuseFormat = *(uint*)((byte*)diffuse + TextureFormat);
-        var depthFormat = *(uint*)((byte*)depth + TextureFormat);
-        if (diffuseFormat != FormatR11G11B10F || depthFormat != FormatD24S8)
+        var diffuseFormat = *(uint*)((byte*)diffuse + KernelOffsets.Texture.Format);
+        var depthFormat = *(uint*)((byte*)depth + KernelOffsets.Texture.Format);
+        if (diffuseFormat != KernelOffsets.Texture.R11G11B10Float || depthFormat != KernelOffsets.Texture.D24S8)
         {
             state = $"RTM+0x58 format 0x{diffuseFormat:X} / +0x88 format 0x{depthFormat:X}, expected " +
-                    $"0x{FormatR11G11B10F:X} / 0x{FormatD24S8:X}: not drawing";
+                    $"0x{KernelOffsets.Texture.R11G11B10Float:X} / 0x{KernelOffsets.Texture.D24S8:X}: not drawing";
             return;
         }
         uint allocW = diffuse->AllocatedWidth, allocH = diffuse->AllocatedHeight;
@@ -290,7 +286,7 @@ internal sealed unsafe class SsgiFeature : Feature
             return;
         }
         // Render size under dynamic resolution; targets are allocated at display size.
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), h = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(diffuse->ActualWidth, allocW), Math.Min(diffuse->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -383,7 +379,7 @@ internal sealed unsafe class SsgiFeature : Feature
         }
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + KernelOffsets.Texture.Srv) != 0;
 
     // ---- render thread ----
 
@@ -410,7 +406,7 @@ internal sealed unsafe class SsgiFeature : Feature
         var t = a->Targets;
         nint g0 = Srv(a->G0), g1 = Srv(a->G1), g2 = Srv(a->G2), g4 = Srv(a->G4);
         nint diffuse = Srv(a->LightDiffuse), depth = Srv(a->DepthCopy);
-        var rtvs = *(nint**)((byte*)a->LightDiffuse + TextureRtvs);
+        var rtvs = *(nint**)((byte*)a->LightDiffuse + KernelOffsets.Texture.Rtvs);
         var diffuseRtv = rtvs == null ? 0 : rtvs[0];
         if (g0 == 0 || g1 == 0 || g2 == 0 || g4 == 0 || diffuse == 0 || depth == 0 || diffuseRtv == 0)
             return;
@@ -479,7 +475,7 @@ internal sealed unsafe class SsgiFeature : Feature
         }
     }
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);
 
     /// <summary>Inputs off first (a texture written in the previous dispatch is an input now), then outputs, inputs,
     /// shader, dispatch.</summary>

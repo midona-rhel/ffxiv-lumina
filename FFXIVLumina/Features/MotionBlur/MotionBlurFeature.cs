@@ -40,17 +40,12 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private const uint BlurParamsBindKey = 0xCC000100, BlurKey = 0xCC000101, BlurParamsUnbindKey = 0xCC000102;
 
     // RenderTargetManager
-    private const int RtmSceneColor = 0x68, RtmDepthCopy = 0x88, RtmRenderSize = 0x428, RtmStageC = 0x4D0;
-    private const int RtmG3 = 0x38, RtmVelocity = 0x650;
     // Kernel::Texture: engine format, ID3D11Texture2D, SRV
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRg16F = 0x2250, FormatRgba16F = 0x2460, FormatD24S8 = 0x8250;
     private const uint DxgiR16G16Float = 34;
 
     // Render::Camera: View, jittered projection, previous View / Projection as used by this
     // frame's g_CameraParameter. (+0x1A0 is the unjittered projection: its M31 = M32 = 0.)
-    private const int CamView = 0x10, CamProj = 0x50, CamPrevView = 0xA0, CamPrevProj = 0xE0;
-    private const int PemFlags = 0x4470, FlagCameraMotionBlur = 1 << 8;
+    private const int FlagCameraMotionBlur = 1 << 8;
 
     private const int RetireFrames = 4;
     private const long RetireMilliseconds = 500;
@@ -328,24 +323,24 @@ internal sealed unsafe class MotionBlurFeature : Feature
             state = "waiting for the render targets";
             return;
         }
-        var velocity = *(KernelTexture**)(rtm + RtmVelocity);
-        var depth = *(KernelTexture**)(rtm + RtmDepthCopy);
-        var g3 = *(KernelTexture**)(rtm + RtmG3);
-        var color = *(KernelTexture**)(rtm + RtmStageC);
+        var velocity = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.Velocity);
+        var depth = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.DepthCopy);
+        var g3 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G3);
+        var color = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.StageC);
         colorFromTable = color != null;
         if (color == null)
-            color = *(KernelTexture**)(rtm + RtmSceneColor);
-        if (!Ready(velocity) || !Ready(depth) || !Ready(g3) || !Ready(color) || *(nint*)((byte*)color + TextureD3D) == 0)
+            color = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
+        if (!Ready(velocity) || !Ready(depth) || !Ready(g3) || !Ready(color) || *(nint*)((byte*)color + KernelOffsets.Texture.Resource) == 0)
         {
             state = "waiting for the render targets";
             return;
         }
-        uint vf = *(uint*)((byte*)velocity + TextureFormat), df = *(uint*)((byte*)depth + TextureFormat);
-        uint cf = *(uint*)((byte*)color + TextureFormat), gf = *(uint*)((byte*)g3 + TextureFormat);
-        if (vf != FormatRg16F || df != FormatD24S8 || cf != FormatRgba16F || gf != FormatRgba16F)
+        uint vf = *(uint*)((byte*)velocity + KernelOffsets.Texture.Format), df = *(uint*)((byte*)depth + KernelOffsets.Texture.Format);
+        uint cf = *(uint*)((byte*)color + KernelOffsets.Texture.Format), gf = *(uint*)((byte*)g3 + KernelOffsets.Texture.Format);
+        if (vf != KernelOffsets.Texture.Rg16Float || df != KernelOffsets.Texture.D24S8 || cf != KernelOffsets.Texture.Rgba16Float || gf != KernelOffsets.Texture.Rgba16Float)
         {
-            state = $"formats velocity 0x{vf:X} / depth 0x{df:X} / image 0x{cf:X} / G3 0x{gf:X}, expected 0x{FormatRg16F:X} / " +
-                    $"0x{FormatD24S8:X} / 0x{FormatRgba16F:X} / 0x{FormatRgba16F:X}: not drawing";
+            state = $"formats velocity 0x{vf:X} / depth 0x{df:X} / image 0x{cf:X} / G3 0x{gf:X}, expected 0x{KernelOffsets.Texture.Rg16Float:X} / " +
+                    $"0x{KernelOffsets.Texture.D24S8:X} / 0x{KernelOffsets.Texture.Rgba16Float:X} / 0x{KernelOffsets.Texture.Rgba16Float:X}: not drawing";
             return;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
@@ -356,7 +351,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), h = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -370,7 +365,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
             return;
         }
         var cam = (byte*)camera;
-        if ((byte*)&camera->ViewMatrix - cam != CamView || (byte*)&camera->ProjectionMatrix2 - cam != CamProj)
+        if ((byte*)&camera->ViewMatrix - cam != KernelOffsets.Camera.View || (byte*)&camera->ProjectionMatrix2 - cam != KernelOffsets.Camera.Projection)
         {
             state = "Render::Camera layout differs from the expected one: not drawing";
             return;
@@ -393,10 +388,10 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var constants = BuildConstants(cam, w, h);
         constants.Capacity = targets->Capacity;
         var pem = PostEffectManager.Instance();
-        gameMotionBlur = pem != null && (*(uint*)((byte*)pem + PemFlags) & FlagCameraMotionBlur) != 0;
+        gameMotionBlur = pem != null && (*(uint*)((byte*)pem + KernelOffsets.PostEffectFlags) & FlagCameraMotionBlur) != 0;
 
         var prep = new Arg { Pipeline = pipeline, Targets = targets, A = velocity, B = depth, C = g3, Constants = constants };
-        if (!EnsureImageRtv(*(nint*)((byte*)color + TextureD3D)))
+        if (!EnsureImageRtv(*(nint*)((byte*)color + KernelOffsets.Texture.Resource)))
         {
             state = "could not create a render target view of the image: not drawing";
             return;
@@ -432,10 +427,10 @@ internal sealed unsafe class MotionBlurFeature : Feature
     /// </summary>
     private Constants BuildConstants(byte* cam, uint w, uint h)
     {
-        var view = Affine(Load(cam + CamView));
-        var proj = Load(cam + CamProj);
-        var prevView = Affine(Load(cam + CamPrevView));
-        var prevProj = Load(cam + CamPrevProj);
+        var view = Affine(Load(cam + KernelOffsets.Camera.View));
+        var proj = Load(cam + KernelOffsets.Camera.Projection);
+        var prevView = Affine(Load(cam + KernelOffsets.Camera.PreviousView));
+        var prevProj = Load(cam + KernelOffsets.Camera.PreviousProjection);
         jitter = Jitter(proj);
         prevJitter = Jitter(prevProj);
         var invProj = Invert(proj);
@@ -547,11 +542,11 @@ internal sealed unsafe class MotionBlurFeature : Feature
         return inv;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + KernelOffsets.Texture.Srv) != 0;
 
     // ---- render thread ----
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);
 
     [UnmanagedCallersOnly]
     private static void RunPrep(void* argument)

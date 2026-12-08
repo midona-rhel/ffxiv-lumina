@@ -47,7 +47,6 @@ internal sealed unsafe class WavesPart : WaterPart
     private const uint SurfaceKey = 0xC90403EC;   // with the Water feature's bind, before the surface draws C904070A..
     private const uint WaterZKey = 0xC9FFFFF0;    // before the water Z draws at CA000000
     private const uint UnbindKey = 0xCA0000F0;    // after them (CA000001 is the depth copy)
-    private const int RtmViewPosition = 0x110, RtmRenderSize = 0x428;
 
     // The layers: Lumina's chosen spectra. The three wind layers' reference tile (128, 256, 512 yards), amplitude A,
     // wind multiplier (Lw = (wind × multiplier)² / g) and direction exponent (cos^n spread) set the sea's look from
@@ -530,11 +529,11 @@ internal sealed unsafe class WavesPart : WaterPart
             return;
         }
         var proj = (float*)&camera->ProjectionMatrix2;
-        uint rw = *(uint*)(rtm + RtmRenderSize), rh = *(uint*)(rtm + RtmRenderSize + 4);
+        uint rw = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), rh = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
         if (rh == 0)
             return;
         // the scene position target: passed as its Kernel texture, its view read on the render thread
-        var position = *(KernelTexture**)(rtm + RtmViewPosition);
+        var position = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ViewPosition);
         if (position != null && (rw > position->AllocatedWidth || rh > position->AllocatedHeight))
             (rw, rh) = (position->AllocatedWidth, position->AllocatedHeight);
 

@@ -37,8 +37,6 @@ internal sealed unsafe class SkyReflectFeature : Feature
 {
     private const string ShaderFile = "SkyReflect/sky_reflect.hlsl";
     private const uint Key = 0xC9040318;           // after the env cube (0x40310) and the sky map (0x40301), stage 9
-    private const int EnvScene = 0x8, SceneArray = 0x8D0, ScenePending = 0x8EC;
-    private const int TextureSrv = 0x70;
     private const uint Size = 256, Mips = 8;
     private const uint FormatBgra8 = 87;           // DXGI_FORMAT_B8G8R8A8_UNORM (engine 0x1450)
     private const uint Half4 = D3D11Views.FormatR16G16B16A16Float;
@@ -271,10 +269,10 @@ internal sealed unsafe class SkyReflectFeature : Feature
             return;
         frame++;
         var env = (byte*)EnvManager.Instance();
-        var scene = env == null ? null : *(byte**)(env + EnvScene);
-        var game = scene == null ? null : *(KernelTexture**)(scene + SceneArray);
+        var scene = env == null ? null : *(byte**)(env + KernelOffsets.Environment.Scene);
+        var game = scene == null ? null : *(KernelTexture**)(scene + KernelOffsets.Environment.ReflectionArray);
         if (array != null && (array->Game != game || (nint)game->D3D11Texture2D != array->GameResource
-                              || swapped && *(nint*)((byte*)game + TextureSrv) != array->Srv))
+                              || swapped && *(nint*)((byte*)game + KernelOffsets.Texture.Srv) != array->Srv))
         {
             // the game made a new array, or new D3D objects in it: the original back if ours is still in the slot, else
             // the game released ours with the old views and the original is ours to release (Unswap); ours and our
@@ -292,11 +290,11 @@ internal sealed unsafe class SkyReflectFeature : Feature
         }
         if (array == null && !Create(game))
             return;
-        if (*(scene + ScenePending) != 0)
+        if (*(scene + KernelOffsets.Environment.ReflectionPending) != 0)
             pending = PendingFrames;
         if (!swapped && Volatile.Read(ref array->Copied) != 0)
         {
-            var slot = (nint*)((byte*)game + TextureSrv);
+            var slot = (nint*)((byte*)game + KernelOffsets.Texture.Srv);
             original = *slot;
             D3DCompiler.AddRef(array->Srv);   // the slot's reference
             Interlocked.Exchange(ref *slot, array->Srv);
@@ -692,7 +690,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
     private bool Create(KernelTexture* game)
     {
         var resource = (nint)game->D3D11Texture2D;
-        if (resource == 0 || *(nint*)((byte*)game + TextureSrv) == 0)
+        if (resource == 0 || *(nint*)((byte*)game + KernelOffsets.Texture.Srv) == 0)
         {
             state = "reflection array has no views yet";
             return false;
@@ -758,9 +756,9 @@ internal sealed unsafe class SkyReflectFeature : Feature
         if (!swapped || array == null)
             return;
         var env = (byte*)EnvManager.Instance();
-        var scene = env == null ? null : *(byte**)(env + EnvScene);
-        var game = scene == null ? null : *(KernelTexture**)(scene + SceneArray);
-        var slot = game == null ? null : (nint*)((byte*)game + TextureSrv);
+        var scene = env == null ? null : *(byte**)(env + KernelOffsets.Environment.Scene);
+        var game = scene == null ? null : *(KernelTexture**)(scene + KernelOffsets.Environment.ReflectionArray);
+        var slot = game == null ? null : (nint*)((byte*)game + KernelOffsets.Texture.Srv);
         if (game == array->Game && *slot == array->Srv)
         {
             Interlocked.Exchange(ref *slot, original);

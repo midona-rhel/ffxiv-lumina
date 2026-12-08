@@ -85,8 +85,7 @@ internal sealed unsafe class RenderHook : IDisposable
         if (tls == null || !tls->IsInitialized || tls->GraphicsKernelContext == null)
             return;
         var ctx = tls->GraphicsKernelContext;
-        // CharaView locks the subview nibble (Ctx+0x2F70); never record there.
-        if (*((byte*)ctx + 0x2F70) != 0)
+        if (*((byte*)ctx + KernelOffsets.Views.ContextSubViewLock) != 0)
             return;
         lastRecordTick = Environment.TickCount64;
         var oldView = ctx->ViewIndex;
