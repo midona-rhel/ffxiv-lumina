@@ -57,4 +57,24 @@ internal static unsafe class Gpu
         }
         return (texture, srv, view);
     }
+
+    /// <summary>Makes a structured buffer that shaders can read, and its views.</summary>
+    /// <param name="uav">Also let compute shaders write to it.</param>
+    /// <remarks>Throws on failure, and frees anything it already made.</remarks>
+    public static (nint Buffer, nint Srv, nint Uav) Buffer(uint count, uint stride, bool uav = true)
+    {
+        var device = Device();
+        var bind = D3D11.BindShaderResource | (uav ? D3D11.BindUnorderedAccess : 0);
+        var buffer = Check(D3D11.CreateStructuredBuffer(device, count, stride, bind, out var hr), hr,
+                           $"CreateBuffer {count}×{stride}");
+        var srv = D3D11.CreateShaderResourceView(device, buffer, out hr);
+        var view = srv == 0 || !uav ? 0 : D3D11.CreateUnorderedAccessView(device, buffer, out hr);
+        if (srv == 0 || (uav && view == 0))
+        {
+            D3DCompiler.Release(srv);
+            D3DCompiler.Release(buffer);
+            throw new InvalidOperationException($"views of a {count}×{stride} buffer: hr 0x{hr:X8}");
+        }
+        return (buffer, srv, view);
+    }
 }

@@ -53,7 +53,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 Path.Combine(PluginInterface.AssemblyLocation.DirectoryName!, "Shaders"), Log);
             features.Add(
                 new WaterFeature(features, Data, Chat, Log),
-                new Features.ClusteredLighting.ClusteredLightingFeature(features, Log),
+                new Features.ClusteredLighting.ClusteredLightingFeature(),
                 new SsgiFeature(),
                 new UpscalingFeature(Log));
             features.Add(new Features.MotionBlur.MotionBlurFeature());
