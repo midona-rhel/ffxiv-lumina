@@ -386,7 +386,7 @@ internal sealed unsafe class SsgiFeature : Feature
 
     // ---- creating ----
 
-    // worker thread (ShaderProgram): touches no feature or manager state
+    // runs on a worker thread, so it must not touch the feature's fields
     private static void Build(ShaderBuilder s, Pipeline* p)
     {
         p->Prep = s.Compute("CSPrep", ("SSGI_PASS", "1"));

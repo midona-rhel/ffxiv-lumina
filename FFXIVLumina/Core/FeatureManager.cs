@@ -53,10 +53,10 @@ internal sealed class FeatureManager : IDisposable
     /// <summary>The runtime tunables' values; a feature binds it around its draws.</summary>
     public ParamBuffer Params { get; } = new();
 
-    /// <summary>D3D objects features let go of, freed once the render thread is done with them (Feature.Retire).</summary>
+    /// <summary>The D3D objects features no longer use. They are freed once the render thread is done with them.</summary>
     public GpuRetirement Retirement { get; } = new();
 
-    /// <summary>Frames since load (counted in Update).</summary>
+    /// <summary>The number of frames since the plugin loaded.</summary>
     public long Frame { get; private set; }
 
     /// <summary>GPU time per stage and per feature range (debug bridge /perf, the window).</summary>

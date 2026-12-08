@@ -605,7 +605,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    // worker thread (ShaderProgram): touches no feature or manager state
+    // runs on a worker thread, so it must not touch the feature's fields
     private static void Build(ShaderBuilder s, Pipeline* p)
     {
         p->Prep = s.Compute("CSPrep", ("DOF_PASS", "1"));

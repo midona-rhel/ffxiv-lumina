@@ -4,10 +4,10 @@ using FFXIVLumina.Native;
 
 namespace FFXIVLumina.Core;
 
-/// <summary>Small helpers every feature needs to make its own D3D11 objects. Main thread or a build worker.</summary>
+/// <summary>Helpers for making D3D11 objects. Safe on the main thread and on build workers.</summary>
 internal static unsafe class Gpu
 {
-    /// <summary>The game's D3D11 device; throws while there is none.</summary>
+    /// <summary>The game's D3D11 device. Throws if the game has not created it yet.</summary>
     public static nint Device()
     {
         var device = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device.Instance();
@@ -16,12 +16,13 @@ internal static unsafe class Gpu
         return (nint)device->D3D11Forwarder;
     }
 
-    /// <summary><paramref name="created"/>, or throws with what failed and its HRESULT.</summary>
+    /// <summary>Returns the created object, or throws with what failed and its error code.</summary>
     public static nint Check(nint created, int hr, string what) =>
         created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
 
-    /// <summary>A shader-readable (and, with <paramref name="uav"/>, compute-writable) 2D texture and its views; throws
-    /// and leaves nothing behind on failure.</summary>
+    /// <summary>Makes a 2D texture that shaders can read, and its views.</summary>
+    /// <param name="uav">Also let compute shaders write to it.</param>
+    /// <remarks>Throws on failure, and frees anything it already made.</remarks>
     public static (nint Texture, nint Srv, nint Uav) Texture(uint width, uint height, uint format, bool uav = true)
     {
         var device = Device();

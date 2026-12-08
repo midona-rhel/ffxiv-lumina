@@ -6,11 +6,15 @@ using FFXIVLumina.Native;
 
 namespace FFXIVLumina.Core;
 
-/// <summary>
-/// Holds D3D objects until the render callbacks recorded before they were retired have run, then releases them. A
-/// block is native memory holding COM pointers (from <paramref name="offset"/> on) and is freed with them; a single
-/// object is just released. The feature manager keeps one for every feature (Feature.Retire).
-/// </summary>
+/// <summary>Frees D3D objects only after the render thread can no longer use them.</summary>
+/// <remarks>
+/// <list type="bullet">
+/// <item>Render work recorded in one frame runs during the next, so an object a feature drops may still be in use.</item>
+/// <item>Objects wait here for a few frames and at least half a second, then are released.</item>
+/// <item>A block is native memory holding object pointers. The memory is freed with the objects.</item>
+/// <item>The feature manager keeps one of these for all features (Feature.Retire).</item>
+/// </list>
+/// </remarks>
 internal sealed unsafe class GpuRetirement
 {
     private const int GraceFrames = 4;
@@ -26,7 +30,7 @@ internal sealed unsafe class GpuRetirement
             blocks.Add(new(address, count, offset, frame, Environment.TickCount64));
     }
 
-    /// <summary>One COM reference, released once the grace period is over.</summary>
+    /// <summary>Adds a single object. It is released once its wait is over.</summary>
     public void AddObject(nint com, long frame)
     {
         if (com != 0)
@@ -56,7 +60,7 @@ internal sealed unsafe class GpuRetirement
         blocks.Clear();
     }
 
-    /// <summary>At unload: waits once until the newest retired object is past its grace period, then releases all.</summary>
+    /// <summary>At unload: waits once for the newest object's wait to end, then releases everything.</summary>
     public void Drain()
     {
         long newest = 0;
@@ -81,6 +85,6 @@ internal sealed unsafe class GpuRetirement
         NativeMemory.Free((void*)address);
     }
 
-    /// <summary>Count of the COM pointers in a block struct <typeparamref name="T"/> from <paramref name="offset"/> on.</summary>
+    /// <summary>How many object pointers a block of type <typeparamref name="T"/> holds after <paramref name="offset"/> bytes.</summary>
     public static int Objects<T>(int offset = 0) where T : unmanaged => (sizeof(T) - offset) / sizeof(nint);
 }

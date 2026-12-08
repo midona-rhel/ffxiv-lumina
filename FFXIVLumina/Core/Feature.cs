@@ -10,17 +10,23 @@ namespace FFXIVLumina.Core;
 /// shader files (a tab in the window, <c>/lumina &lt;id&gt; on|off|status</c>), and every replacement shader is compiled
 /// with FEATURE_&lt;ID&gt; = 1 or 0 for every feature, so a shader of one feature can use another's code when it is on.
 /// Everything here runs on the main thread; <see cref="Record"/> runs inside the main view's recording.
-/// <para>Lifecycle, in order: <see cref="Setup"/> once when added (register shaders here), <see cref="OnEnable"/> /
-/// <see cref="OnDisable"/>, <see cref="OnReady"/> when a shader build is adopted, <see cref="Update"/> and
-/// <see cref="Record"/> every frame, <see cref="ShadersChanged"/>, <see cref="Dispose"/>. What a feature registers
-/// through the base (<see cref="AddShaders{T}"/>, <see cref="Retire{T}"/>, <see cref="RetireObject"/>) is built,
-/// rebuilt, dropped and freed for it, only after the render thread is done with it.</para>
+/// <para>Lifecycle hooks, in the order they run:</para>
+/// <list type="bullet">
+/// <item><see cref="Setup"/>: once, when the feature is added. Register shaders here.</item>
+/// <item><see cref="OnEnable"/> and <see cref="OnDisable"/>: when the feature is switched on or off.</item>
+/// <item><see cref="OnReady"/>: when a new shader build is ready to use.</item>
+/// <item><see cref="Update"/> and <see cref="Record"/>: every frame.</item>
+/// <item><see cref="ShadersChanged"/>: after tunables or shader files change.</item>
+/// <item><see cref="Dispose"/>: when the plugin unloads.</item>
+/// </list>
+/// <para>The base class builds, rebuilds and frees whatever a feature registers through it. Freeing waits until the
+/// render thread is done with the objects.</para>
 /// </summary>
 internal abstract unsafe class Feature : IDisposable
 {
     private readonly List<IShaderProgram> programs = new();
 
-    /// <summary>The feature manager this feature was added to; set before <see cref="Setup"/>.</summary>
+    /// <summary>The feature manager this feature belongs to. Set before <see cref="Setup"/> runs.</summary>
     public FeatureManager Host { get; private set; } = null!;
 
     public IPluginLog Log { get; private set; } = null!;
@@ -32,15 +38,15 @@ internal abstract unsafe class Feature : IDisposable
         Setup();
     }
 
-    /// <summary>Once, when the feature is added: register shaders (<see cref="AddShaders{T}"/>), profiler ranges, ….</summary>
+    /// <summary>Runs once, when the feature is added. Register shaders and profiler ranges here.</summary>
     protected virtual void Setup() { }
 
-    /// <summary>
-    /// A shader program built from <paramref name="file"/> into a block <typeparamref name="T"/> of COM pointers by
-    /// <paramref name="build"/> (on a worker). With <paramref name="autoBuild"/> it is built when the feature is switched
-    /// on and after every shader change, and dropped when it is switched off; otherwise the feature calls Request.
-    /// <paramref name="variantDefines"/> adds defines per variant (Request(variant)). Its file's tunables are the feature's.
-    /// </summary>
+    /// <summary>Registers the shaders this feature builds from one file.</summary>
+    /// <param name="file">The shader file. Its tunables become this feature's tunables.</param>
+    /// <param name="build">Makes the D3D objects. It runs on a worker thread.</param>
+    /// <param name="autoBuild">True: built when the feature is switched on and after every shader change, and freed
+    /// when it is switched off. False: the feature calls Request itself.</param>
+    /// <param name="variantDefines">Extra defines for each variant, if one file is built in several ways.</param>
     protected ShaderProgram<T> AddShaders<T>(string file, ShaderProgram<T>.Builder build, bool autoBuild = true,
                                              Func<int, IEnumerable<(string Name, string Value)>>? variantDefines = null)
         where T : unmanaged
@@ -50,8 +56,8 @@ internal abstract unsafe class Feature : IDisposable
         return program;
     }
 
-    /// <summary>Frees a block of COM pointers (from <paramref name="offset"/> on) once the render thread is done with it,
-    /// and nulls the field.</summary>
+    /// <summary>Frees a block of D3D objects once the render thread is done with it, and sets the field to null.</summary>
+    /// <param name="offset">Where the object pointers start in the block, in bytes. Anything before it is plain data.</param>
     protected void Retire<T>(ref T* block, int offset = 0) where T : unmanaged
     {
         RetireBlock((nint)block, GpuRetirement.Objects<T>(offset), offset);
@@ -61,7 +67,7 @@ internal abstract unsafe class Feature : IDisposable
     internal void RetireBlock(nint block, int count, int offset) =>
         Host.Retirement.Add(block, count, Host.Frame, offset);
 
-    /// <summary>Releases one COM reference once the render thread is done with it.</summary>
+    /// <summary>Releases one D3D object once the render thread is done with it.</summary>
     protected void RetireObject(nint com) => Host.Retirement.AddObject(com, Host.Frame);
 
     /// <summary>Command word and config key, lower case ("water"); FEATURE_WATER in the shaders.</summary>
@@ -147,7 +153,7 @@ internal abstract unsafe class Feature : IDisposable
     /// <summary>What the debug bridge shows for this feature (/feature?id=…): anything JSON-serialisable, or null.</summary>
     public virtual object? DebugState => null;
 
-    /// <summary>A shader program adopted a new build (main thread, before <see cref="Update"/>).</summary>
+    /// <summary>A new shader build is ready to use. Runs on the main thread, before <see cref="Update"/>.</summary>
     protected virtual void OnReady() { }
 
     /// <summary>Every frame (Framework.Update).</summary>
@@ -161,7 +167,7 @@ internal abstract unsafe class Feature : IDisposable
 
     public virtual void Dispose() { }
 
-    // ---- called by the manager: the base's own work around each hook ----
+    // ---- called by the feature manager: the base class's own work, then the feature's hook ----
 
     internal void RunUpdate()
     {

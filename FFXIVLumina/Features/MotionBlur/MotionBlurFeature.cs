@@ -584,7 +584,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    /// <summary>Worker (ShaderProgram): compiles and creates the pipeline; touches no state of the feature.</summary>
+    /// <summary>Builds the pipeline. Runs on a worker thread, so it must not touch the feature's fields.</summary>
     private static void Build(ShaderBuilder s, Pipeline* p)
     {
         p->Reset = s.Compute("CSReset", ("MB_PASS", "1"));

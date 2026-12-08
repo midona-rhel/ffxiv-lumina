@@ -31,7 +31,7 @@ internal sealed unsafe class TonemapFeature : Feature
         public nint Ps;
     }
 
-    // variant = mode: 1 the game's curve (for Bloom), 2 Lumina's (TM_LUMINA_CURVE)
+    // The variant is the mode. 1 is the game's curve, used for Bloom. 2 is Lumina's curve.
     private ShaderProgram<Pipeline> shader = null!;
     private nint kernel, original, mine;   // the swapped Kernel shader, the game's object, ours in the slot
     private int frame;
@@ -59,13 +59,13 @@ internal sealed unsafe class TonemapFeature : Feature
 
     private int Wanted => Enabled ? 2 : BloomOn ? 1 : 0;
 
-    // built on request, not on/off: Bloom needs the game-curve variant while the tone map itself is off
+    // Built on request rather than on switch-on, because Bloom needs the game's curve even while the tone map is off.
     protected override void Setup() =>
         shader = AddShaders<Pipeline>(SourceFile, (s, p) => p->Ps = s.Pixel("main"), autoBuild: false,
                                       variantDefines: want => [("TM_LUMINA_CURVE", want == 2 ? "1" : "0")]);
 
-    /// <summary>Starts the compile only; the swap (game state) is done by Update on the main thread, since this can run
-    /// on Dalamud's load worker. The game's curve (or the Bloom mode's shader) stays until it is ready.</summary>
+    /// <summary>Only starts the build. The shader is swapped in later on the main thread, because this can run on
+    /// Dalamud's load thread. The game's curve stays until then.</summary>
     protected override string? OnEnable()
     {
         if (shader.Request(2) == BuildState.Failed)
@@ -82,7 +82,7 @@ internal sealed unsafe class TonemapFeature : Feature
             Sync(0);
     }
 
-    // the source, the tunable layout or FEATURE_BLOOM may have changed: rebuilt only if the key differs
+    // The source, the tunables or the Bloom switch may have changed. It is rebuilt only if something it uses did.
     public override void ShadersChanged()
     {
         if (Wanted != 0)
@@ -113,7 +113,7 @@ internal sealed unsafe class TonemapFeature : Feature
         }
         if (shader.CurrentVariant != want)
         {
-            // compiling on a worker; the slot keeps what it has (the game's, or the other mode's) until OnReady
+            // Still building. The game keeps the shader it has until OnReady swaps in the new one.
             var build = shader.Request(want);
             if (build == BuildState.Failed)
                 return state = $"shader failed: {shader.Error}";

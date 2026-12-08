@@ -9,7 +9,7 @@ namespace FFXIVLumina.Core;
 
 internal enum BuildState { Ready, Building, Failed }
 
-/// <summary>What the feature base drives on every shader program, whatever its block type.</summary>
+/// <summary>What the Feature base class calls on every shader program.</summary>
 internal interface IShaderProgram : IDisposable
 {
     string File { get; }
@@ -20,17 +20,20 @@ internal interface IShaderProgram : IDisposable
     void Drop();
 }
 
-/// <summary>
-/// The D3D objects one feature builds from one shader file, kept in a native block <typeparamref name="T"/> (a struct of
-/// COM pointers only, read by the feature's render callbacks). Made with Feature.AddShaders; the feature base takes care
-/// of the rest:
-/// - built on a worker (PipelineBuild), with the current tunables and defines;
-/// - skipped when the source and the defines it mentions are what was built already, or what failed last time;
-/// - the previous block is used until the new one is ready, then retired (freed after the render thread is done);
-/// - with <see cref="AutoBuild"/>, built when the feature is switched on and after every shader change, dropped when it
-///   is switched off. Otherwise the feature calls <see cref="Request"/> itself (several variants of one file).
-/// Main thread, except the build function, which runs on the worker and must only use what it is given.
-/// </summary>
+/// <summary>The shaders and other D3D objects a feature builds from one shader file.</summary>
+/// <remarks>
+/// Create one with Feature.AddShaders. The objects live in <typeparamref name="T"/>, a struct that holds only object
+/// pointers, so render callbacks can read it.
+/// <list type="bullet">
+/// <item>Builds run on a worker thread, with the current tunables and defines.</item>
+/// <item>A build is skipped if nothing it depends on changed since the last build, or since the last failed one.</item>
+/// <item>The old objects stay in use until the new build is ready. Then they are freed once the render thread is done
+/// with them.</item>
+/// <item>With <see cref="AutoBuild"/>, the base class builds it when the feature is switched on and after shader
+/// changes, and frees it when the feature is switched off. Without it, the feature calls <see cref="Request"/>.</item>
+/// <item>Everything here runs on the main thread, except the build function.</item>
+/// </list>
+/// </remarks>
 internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanaged
 {
     public delegate void Builder(ShaderBuilder shaders, T* block);
@@ -53,22 +56,22 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
         AutoBuild = autoBuild;
     }
 
-    /// <summary>The shader file, relative to the Shaders folder. Its tunables belong to the owning feature.</summary>
+    /// <summary>The shader file, relative to the Shaders folder.</summary>
     public string File { get; }
 
     public bool AutoBuild { get; }
 
-    /// <summary>The built objects, or null until the first build is ready.</summary>
+    /// <summary>The objects of the newest finished build. Null until the first build is ready.</summary>
     public T* Current { get; private set; }
 
-    /// <summary>The variant <see cref="Current"/> was built for; -1 when there is none.</summary>
+    /// <summary>The variant <see cref="Current"/> was built for, or -1 if there is none.</summary>
     public int CurrentVariant { get; private set; } = -1;
 
-    /// <summary>Why the last build or request failed (its first error line), or null.</summary>
+    /// <summary>The first error line of the last failure, or null.</summary>
     public string? Error { get; private set; }
 
-    /// <summary>Starts building <paramref name="variant"/> with the current source and defines, unless exactly that is
-    /// built, being built, or failed before.</summary>
+    /// <summary>Starts a build of <paramref name="variant"/>. Does nothing if that exact build is done, running, or
+    /// failed before.</summary>
     public BuildState Request(int variant = 0)
     {
         lastVariant = variant;
@@ -105,7 +108,7 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
         return BuildState.Building;
     }
 
-    /// <summary>Forgets a build in flight; <see cref="Current"/> stays.</summary>
+    /// <summary>Stops waiting for a running build. <see cref="Current"/> stays as it is.</summary>
     public void Cancel()
     {
         worker.Cancel();
@@ -114,7 +117,7 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
 
     BuildState IShaderProgram.Rebuild() => Request(lastVariant);
 
-    /// <summary>Adopts a finished build; true when <see cref="Current"/> changed.</summary>
+    /// <summary>Takes a finished build into use. Returns true if <see cref="Current"/> changed.</summary>
     bool IShaderProgram.Take()
     {
         if (!worker.TryTake(out var built, out var error))
@@ -136,7 +139,7 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
         return true;
     }
 
-    /// <summary>Cancels and retires everything: the next request builds from scratch.</summary>
+    /// <summary>Stops any running build and frees the current objects. The next request builds from scratch.</summary>
     public void Drop()
     {
         Cancel();
@@ -151,7 +154,7 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
         Retire();
     }
 
-    // worker thread: touches no feature or manager state
+    // runs on the worker thread, so it must not touch the feature or the feature manager
     private nint Create(nint device, string source, string path, List<(string Name, string Value)> defines)
     {
         var block = (T*)NativeMemory.AllocZeroed((nuint)sizeof(T));
@@ -183,8 +186,8 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
     }
 }
 
-/// <summary>Makes the objects of one build (worker thread). Every method throws with the reason when it fails; the
-/// block is then released by <see cref="ShaderProgram{T}"/>.</summary>
+/// <summary>Makes the objects of one build. Used on the worker thread.</summary>
+/// <remarks>Every method throws with the reason if it fails. The build's objects are then freed for you.</remarks>
 internal sealed class ShaderBuilder(nint device, string source, string path, IReadOnlyList<(string Name, string Value)> defines)
 {
     public nint Device => device;
