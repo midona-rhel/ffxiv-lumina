@@ -28,8 +28,7 @@ namespace FFXIVLumina.Features.Hair;
 ///
 /// Callbacks (type 0xE, Flags 0, state put back by D3D11State): the copy at C/3/0x2A; the opaque hair at C/3/0x5F0
 /// (after the lights, the SSS blur, SSGI and Skylighting) into RTM+0x58; the soft-edge layer (semitransparent G-buffer
-/// RTM+0x98.., view position +0x118) at C/5/0xFFFFF0, the end of stage 5, into RTM+0xD0 (see PushWrapped for why not
-/// flag bit 0).
+/// RTM+0x98.., view position +0x118) at C/5/0xFFFFF0, the end of stage 5, into RTM+0xD0.
 /// Debug views (HAIR_DEBUG) write the scene colour at C/6/0xFFFFE8, after the composites.
 /// </summary>
 internal sealed unsafe class HairFeature : Feature
@@ -42,21 +41,11 @@ internal sealed unsafe class HairFeature : Feature
 
     // RenderTargetManager: opaque G0, G1, G2, G4, view position, LightDiffuse; the
     // semitransparent set; the cascade atlas; the special-shadow map; the scene colour; the render size
-    private const int RtmG0 = 0x20, RtmG1 = 0x28, RtmG2 = 0x30, RtmG4 = 0x40, RtmViewPosition = 0x110, RtmDiffuse = 0x58;
-    private const int RtmEdgeG0 = 0x98, RtmEdgeG1 = 0xA0, RtmEdgeG2 = 0xA8, RtmEdgeG4 = 0xB8, RtmEdgeViewPosition = 0x118,
-                      RtmEdgeDiffuse = 0xD0;
-    private const int RtmAtlas = 0x128, RtmSpecial = 0x138, RtmSceneColour = 0x68, RtmRenderSize = 0x428;
-    private const int TextureSrv = 0x70, TextureRtvs = 0x80, TextureResource = 0x68;
-    private const int ManagerSubViews = 0x2F08, SubViewStride = 0x18, CamView = 0x10, CamProj = 0x50;
     private const int MaxCascades = 5;
 
     // ShadowManager: the per-character special-shadow cameras and their viewport share of the map
-    private const int SmSpecialCameras = 0x268, SpecialCameras = 32, SpecialViewportScale = 0x298;
-    // mov rax, [ShadowManager]; test rax, rax; jz +4; mov byte [rax+0x60], … (the cascade "snap" flag)
-    private const string SigShadowManager = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 04 C6 40 60";
+    private const int SpecialCameras = 32;
 
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
     private const uint FormatR16Unorm = 56, BindShaderResource = 8;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -103,13 +92,12 @@ internal sealed unsafe class HairFeature : Feature
         public Layer Layer;
     }
 
-    private readonly record struct Retired(nint Block, long Frame, long Tick);
 
     private static nint shadowManagerSlot;   // found once per session
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
-    private readonly List<Retired> retired = new();
+    private readonly GpuRetirement retired = new();
     private readonly HashSet<nint> readable = new();
     private readonly Matrix4x4[] shadow = new Matrix4x4[MaxCascades];
     private readonly float[] range = new float[MaxCascades];
@@ -180,7 +168,7 @@ internal sealed unsafe class HairFeature : Feature
         {
             try
             {
-                var site = Plugin.SigScanner.ScanText(SigShadowManager);   // Dalamud's scanner: the module is already mapped
+                var site = Plugin.SigScanner.ScanText(KernelOffsets.Signatures.ShadowManager);
                 shadowManagerSlot = site + 7 + *(int*)(site + 3);
             }
             catch (Exception e)
@@ -189,7 +177,6 @@ internal sealed unsafe class HairFeature : Feature
                 return "the game's ShadowManager was not found (game patch?): hair light stays off";
             }
         }
-        ReadDebugMode();
         try
         {
             StartBuild();
@@ -212,7 +199,6 @@ internal sealed unsafe class HairFeature : Feature
 
     public override void ShadersChanged()
     {
-        ReadDebugMode();
         if (!Enabled)
             return;
         TryStartBuild();
@@ -247,13 +233,13 @@ internal sealed unsafe class HairFeature : Feature
         compiledSource = source;
         builtMap = size;
         var defines = manager.Defines.ToList();
-        build.Start(dev, () => (nint)Build(dev, source, path, defines, size.W, size.H), b => ReleaseBlock(b));
+        build.Start(dev, () => (nint)Build(dev, source, path, defines, size.W, size.H), b => GpuRetirement.ReleaseBlock(b, PipelineObjects));
     }
 
     private static (uint W, uint H) SpecialMapSize()
     {
         var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(KernelTexture**)(rtm + RtmSpecial);
+        var map = rtm == null ? null : *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SpecialShadow);
         return map == null ? (0, 0) : (map->AllocatedWidth, map->AllocatedHeight);
     }
 
@@ -269,7 +255,7 @@ internal sealed unsafe class HairFeature : Feature
         }
         if (!Enabled)
         {
-            ReleaseBlock(built);
+            GpuRetirement.ReleaseBlock(built, PipelineObjects);
             return;
         }
         Retire(ref pipeline);
@@ -281,19 +267,12 @@ internal sealed unsafe class HairFeature : Feature
     {
         frame++;
         TakeBuild();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            ReleaseBlock(r.Block);
-            retired.RemoveAt(i);
-        }
+        retired.Collect(frame);
     }
 
     public override void Record(nint context)
     {
+        debugMode = manager.DebugMode(this, "HAIR_DEBUG");
         if (pipeline == null)
             return;
         var rtm = (byte*)RenderTargetManager.Instance();
@@ -304,9 +283,9 @@ internal sealed unsafe class HairFeature : Feature
             state = "waiting for the render targets and a perspective camera";
             return;
         }
-        var atlas = *(KernelTexture**)(rtm + RtmAtlas);
-        var map = *(KernelTexture**)(rtm + RtmSpecial);
-        if (!Ready(atlas) || atlas->AllocatedWidth == 0 || map == null || *(nint*)((byte*)map + TextureResource) == 0)
+        var atlas = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ShadowAtlas);
+        var map = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SpecialShadow);
+        if (!Ready(atlas) || atlas->AllocatedWidth == 0 || map == null || *(nint*)((byte*)map + KernelOffsets.Texture.Resource) == 0)
         {
             state = "no sun shadow maps (shadows off?): nothing added";
             return;
@@ -340,12 +319,12 @@ internal sealed unsafe class HairFeature : Feature
             var lightDir = Vector3.Zero;   // the sun's travel, from cascade 0
             for (var i = 0; i < tiles; i++)
             {
-                var sc = *(byte**)((byte*)m + ManagerSubViews + i * SubViewStride);
+                var sc = *(byte**)((byte*)m + KernelOffsets.Views.MainSubViewCameras + i * KernelOffsets.Views.SubViewStride);
                 if (sc == null || !Readable(sc))
                     break;
-                var cv = *(Matrix4x4*)(sc + CamView);
+                var cv = *(Matrix4x4*)(sc + KernelOffsets.Camera.View);
                 cv.M14 = 0; cv.M24 = 0; cv.M34 = 0; cv.M44 = 1;
-                var cp = *(Matrix4x4*)(sc + CamProj);
+                var cp = *(Matrix4x4*)(sc + KernelOffsets.Camera.Projection);
                 if (!(MathF.Abs(cp.M33) > 1e-6f) || !float.IsFinite(cp.M11 + cp.M22 + cp.M33 + cv.M41))
                     break;
                 shadow[i] = toCameraRelative * (cv * cp);
@@ -360,17 +339,17 @@ internal sealed unsafe class HairFeature : Feature
             byte* found = null;
             var cameraList = stackalloc nint[SpecialCameras];
             if (sm != null && cascades > 0
-                && ModuleInfo.TryRead((nint)(sm + SmSpecialCameras), SpecialCameras * 8, (byte*)cameraList))
+                && ModuleInfo.TryRead((nint)(sm + KernelOffsets.SpecialShadowCameras), SpecialCameras * 8, (byte*)cameraList))
             {
                 for (var i = 0; i < SpecialCameras; i++)
                 {
                     var sc = (byte*)cameraList[i];
                     if (sc == null || !Readable(sc))
                         continue;
-                    var cp = *(Matrix4x4*)(sc + CamProj);
+                    var cp = *(Matrix4x4*)(sc + KernelOffsets.Camera.Projection);
                     if (MathF.Abs(cp.M44 - 1f) > 1e-4f || MathF.Abs(cp.M34) > 1e-6f || !(MathF.Abs(cp.M33) > 1e-6f))
                         continue;
-                    var cv = *(Matrix4x4*)(sc + CamView);
+                    var cv = *(Matrix4x4*)(sc + KernelOffsets.Camera.View);
                     var dir = -new Vector3(cv.M13, cv.M23, cv.M33);
                     if (Vector3.Dot(dir, lightDir) < 0.999f)
                         continue;
@@ -380,10 +359,10 @@ internal sealed unsafe class HairFeature : Feature
             }
             if (sunCharacterCameras == 1)
             {
-                var cv = *(Matrix4x4*)(found + CamView);
+                var cv = *(Matrix4x4*)(found + KernelOffsets.Camera.View);
                 cv.M14 = 0; cv.M24 = 0; cv.M34 = 0; cv.M44 = 1;
-                var cp = *(Matrix4x4*)(found + CamProj);
-                var scale = *(float*)(found + SpecialViewportScale);
+                var cp = *(Matrix4x4*)(found + KernelOffsets.Camera.Projection);
+                var scale = *(float*)(found + KernelOffsets.SpecialShadowViewportScale);
                 var box = cv * cp;
                 if (scale is > 0.01f and <= 1f && float.IsFinite(box.M41 + box.M42 + box.M43))
                 {
@@ -435,10 +414,10 @@ internal sealed unsafe class HairFeature : Feature
             SpecialInfo = specialInfo,
         };
 
-        uint rw = *(uint*)(rtm + RtmRenderSize), rh = *(uint*)(rtm + RtmRenderSize + 4);
+        uint rw = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), rh = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
         var copy = pipeline->MapCopySrv;
-        var opaque = MakeLayer(rtm, RtmG0, RtmG1, RtmG2, RtmG4, RtmViewPosition, RtmDiffuse, atlas, copy, rw, rh, 0, c);
-        var edge = MakeLayer(rtm, RtmEdgeG0, RtmEdgeG1, RtmEdgeG2, RtmEdgeG4, RtmEdgeViewPosition, RtmEdgeDiffuse, atlas,
+        var opaque = MakeLayer(rtm, KernelOffsets.RenderTargets.G0, KernelOffsets.RenderTargets.G1, KernelOffsets.RenderTargets.G2, KernelOffsets.RenderTargets.G4, KernelOffsets.RenderTargets.ViewPosition, KernelOffsets.RenderTargets.Diffuse, atlas, copy, rw, rh, 0, c);
+        var edge = MakeLayer(rtm, KernelOffsets.RenderTargets.EdgeG0, KernelOffsets.RenderTargets.EdgeG1, KernelOffsets.RenderTargets.EdgeG2, KernelOffsets.RenderTargets.EdgeG4, KernelOffsets.RenderTargets.EdgeViewPosition, KernelOffsets.RenderTargets.EdgeDiffuse, atlas,
                              copy, rw, rh, 1, c);
         if (opaque == null)
         {
@@ -461,7 +440,7 @@ internal sealed unsafe class HairFeature : Feature
 
         if (debugMode != 0)
         {
-            var scene = *(KernelTexture**)(rtm + RtmSceneColour);
+            var scene = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
             var source = debugMode == 2 ? edge : opaque;
             if (source != null && Ready(scene) && Rtv(scene) != 0)
             {
@@ -473,7 +452,7 @@ internal sealed unsafe class HairFeature : Feature
                 d.Height = (uint)d.Constants.Size.W;
                 if (manager.Params.PushBind(context, DebugBindKey))
                 {
-                    PushWrapped(context, DebugKey, &Run, new Arg { Pipeline = pipeline, Debug = 1, Layer = d });
+                    RenderHook.PushCallback(context, DebugKey, &Run, new Arg { Pipeline = pipeline, Debug = 1, Layer = d });
                     manager.Params.PushUnbind(context, DebugUnbindKey);
                 }
             }
@@ -525,7 +504,7 @@ internal sealed unsafe class HairFeature : Feature
             || g4->AllocatedWidth != allocW || g1->AllocatedWidth != allocW || g2->AllocatedWidth != allocW)
             return null;
         // the render size is the opaque set's; a smaller semitransparent set scales it
-        var opaque = *(KernelTexture**)(rtm + RtmG0);
+        var opaque = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G0);
         uint w = renderW, h = renderH;
         if (opaque != null && opaque->AllocatedWidth != 0 && opaque->AllocatedWidth != allocW)
         {
@@ -549,44 +528,26 @@ internal sealed unsafe class HairFeature : Feature
     {
         if (!manager.Params.PushBind(context, bindKey))
             return false;
-        var ok = PushWrapped(context, key, &Run, new Arg { Pipeline = pipeline, Layer = layer });
+        var ok = RenderHook.PushCallback(context, key, &Run, new Arg { Pipeline = pipeline, Layer = layer });
         manager.Params.PushUnbind(context, unbindKey);
         return ok;
     }
 
     private static bool PushCopy(nint context, nint destination, KernelTexture* source) =>
-        PushWrapped(context, CopyKey, &RunCopy, new CopyArg { Destination = destination, Source = source });
+        RenderHook.PushCallback(context, CopyKey, &RunCopy, new CopyArg { Destination = destination, Source = source });
 
     /// <summary>A type-0xE callback with Flags 0: the engine neither saves nor resets state around it, so each body
     /// puts back what it changes (D3D11State). Not flag bit 0 (SetDefaultState around the callback, caches invalidated
     /// after it): with that flag anywhere between stage 4 and the water's stage-9 draws, even a callback that draws
     /// nothing turns the water's surface white (flag 1 at C/5/0x5F0, C/5/0xFFFFF0 or C/6/0x10 does; flag 0 at
     /// C/5/0xFFFFF0 does not).</summary>
-    private static bool PushWrapped<T>(nint context, uint key, delegate* unmanaged<void*, void> fn, in T arg)
-        where T : unmanaged
-    {
-        var ctx = (Context*)context;
-        ctx->SortKey = key;
-        var a = (T*)ctx->AllocateCommand((ulong)sizeof(T));
-        var cmd = (RenderCommandCallback*)ctx->AllocateCommand((ulong)sizeof(RenderCommandCallback));
-        if (a == null || cmd == null)
-            return false;
-        *a = arg;
-        cmd->Type = RenderCommandType.Callback;
-        cmd->Function = fn;
-        cmd->Argument = a;
-        cmd->Flags = 0;
-        ctx->PushBackCommand(cmd);
-        return true;
-    }
-
     // camera objects found readable (cascade and special-shadow cameras live as long as the ShadowManager)
     private bool Readable(byte* camera)
     {
         if (readable.Contains((nint)camera))
             return true;
-        var probe = stackalloc byte[SpecialViewportScale + 4];
-        if (!ModuleInfo.TryRead((nint)camera, SpecialViewportScale + 4, probe))
+        var probe = stackalloc byte[KernelOffsets.SpecialShadowViewportScale + 4];
+        if (!ModuleInfo.TryRead((nint)camera, KernelOffsets.SpecialShadowViewportScale + 4, probe))
             return false;
         if (readable.Count > 64)
             readable.Clear();
@@ -594,13 +555,13 @@ internal sealed unsafe class HairFeature : Feature
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + KernelOffsets.Texture.Srv) != 0;
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);
 
     private static nint Rtv(KernelTexture* t)
     {
-        var rtvs = t == null ? null : *(nint**)((byte*)t + TextureRtvs);
+        var rtvs = t == null ? null : *(nint**)((byte*)t + KernelOffsets.Texture.Rtvs);
         return rtvs == null ? 0 : rtvs[0];
     }
 
@@ -627,7 +588,7 @@ internal sealed unsafe class HairFeature : Feature
         {
             var a = (CopyArg*)argument;
             var ctx = RenderHook.D3DContext();
-            var source = a->Source == null ? 0 : *(nint*)((byte*)a->Source + TextureResource);
+            var source = a->Source == null ? 0 : *(nint*)((byte*)a->Source + KernelOffsets.Texture.Resource);
             if (ctx != 0 && source != 0 && a->Destination != 0)
                 ((delegate* unmanaged<nint, nint, nint, void>)(*(void***)ctx)[47])(ctx, a->Destination, source);
         }
@@ -733,7 +694,7 @@ internal sealed unsafe class HairFeature : Feature
         }
         catch
         {
-            ReleaseBlock((nint)p);
+            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
             throw;
         }
     }
@@ -753,22 +714,8 @@ internal sealed unsafe class HairFeature : Feature
     private void Retire(ref Pipeline* p)
     {
         if (p != null)
-            retired.Add(new Retired((nint)p, frame, Environment.TickCount64));
+            retired.Add((nint)p, PipelineObjects, frame);
         p = null;
-    }
-
-    private static void ReleaseBlock(nint block)
-    {
-        var objects = (nint*)block;
-        for (var i = 0; i < PipelineObjects; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
-    }
-
-    private void ReadDebugMode()
-    {
-        var t = manager.Tunables(this).FirstOrDefault(x => x.Name == "HAIR_DEBUG");
-        debugMode = t == null ? 0 : (int)MathF.Round(manager.Value(this, t));
     }
 
     private static string FirstLine(string text)
@@ -781,11 +728,6 @@ internal sealed unsafe class HairFeature : Feature
     {
         build.Dispose();
         Retire(ref pipeline);
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            ReleaseBlock(r.Block);
-        retired.Clear();
+        retired.Drain(lastRecordTick);
     }
 }

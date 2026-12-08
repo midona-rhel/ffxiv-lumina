@@ -30,13 +30,6 @@ internal sealed unsafe partial class StaticFilter : IDisposable
     private const int BgType = 1;
     private const int Samples = 8;
 
-    // Manager::Render's refine dispatcher choosing T1 / T0 by view: lea eax,[rcx-14h]; cmp eax,2Bh; jbe; lea r11,[T1];
-    // cmp ecx,54h; jl; lea r11,[T0] (T0's disp32 at +0x17, instruction end +0x1B)
-    private const string SigTables = "8D 41 EC 83 F8 2B 76 ?? 4C 8D 1D ?? ?? ?? ?? 83 F9 54 7C ?? 4C 8D 1D ?? ?? ?? ??";
-    // the BG refine itself (T0[1]): needs +0x88 & 0x41 first
-    private const string SigBgRefine = "48 89 5C 24 18 57 41 56 41 57 48 83 EC 20 0F B6 81 88 00 00 00 4D 8B F9 24 41 4D 8B F0";
-    private const int TypeTableOffset = 7 * 0x50;   // after T0..T6, 10 slots each: the per-type category bytes
-
     /// <summary>Shared with the thunk (it reads View, Original, Managed at fixed offsets) and the workers.</summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct State
@@ -81,16 +74,16 @@ internal sealed unsafe partial class StaticFilter : IDisposable
             error = "a filter is already installed";
             return null;
         }
-        var site = SigScan.FindUnique(SigTables);
-        var refine = SigScan.FindUnique(SigBgRefine);
-        var t0Disp = site == 0 ? 0 : SigScan.ReadInt32(site + 0x17);
+        var site = SigScan.FindUnique(KernelOffsets.Signatures.CullingRefineTable);
+        var refine = SigScan.FindUnique(KernelOffsets.Signatures.RefineScenery);
         if (site == 0 || refine == 0)
         {
             error = "refine table or BG refine not found (patched?)";
             return null;
         }
-        var t0 = (nint*)(site + 0x1B + t0Disp);
-        var types = (byte*)t0 + TypeTableOffset;
+        var t0 = (nint*)(site + KernelOffsets.Culling.RefineTableInstructionEnd
+                         + SigScan.ReadInt32(site + KernelOffsets.Culling.RefineTableDisplacement));
+        var types = (byte*)t0 + KernelOffsets.Culling.ObjectCategories;
         if (!ModuleInfo.IsWritable((nint)t0, 10 * 8) || t0[0] != 0 || t0[BgType] != refine
             || types[0] != 4 || types[1] != 1 || types[2] != 2 || types[3] != 1 || types[9] != 1)
         {

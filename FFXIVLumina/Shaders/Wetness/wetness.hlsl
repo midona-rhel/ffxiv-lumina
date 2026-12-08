@@ -57,7 +57,7 @@
 #define WET_DROPS 1.0 // [0.0, 1.0] How many water droplets sparkle on surfaces.
 #define WET_POROSITY 0.5 // [0.0, 1.0] How absorbent surfaces are: 0 sealed (gets a water film at once), 1 like dry sandstone (darkens a lot, film late)
 // ## Debug
-#define WET_DEBUG 0 // [0, 4] 0 off; 1 wet level red, water film blue, sky exposure green (purple: left alone); 2 the game's own G1.a, grey; 3 porosity grey, blob map blue, beading faces green; 4 as 1 without the roof-map offset on steep faces (comparison)
+#define WET_DEBUG 0 // [0, 4] 0 Off; 1 Surface wetness: Shows wetness in red, sky exposure in green and water film in blue.; 2 Game wetness; 3 Water beading; 4 Roof-map comparison
 
 // WET_PASS is defined by WetnessFeature per compiled entry point.
 #define PASS_APPLY 1
@@ -254,11 +254,12 @@ float Exposure(float3 p, float3 n, float g3b, bool chara)
     uint bw, bh;
     tBed.GetDimensions(bw, bh);
     float2 lookup = p.xz;
-#if WET_DEBUG != 4
-    float out2 = dot(n.xz, n.xz);
-    if (out2 > 1e-4)
-        lookup += n.xz * rsqrt(out2) * saturate(sqrt(out2) * 1.5) / (g_Bed.x * bw);   // up to one texel
-#endif
+    if (WET_DEBUG != 4)
+    {
+        float out2 = dot(n.xz, n.xz);
+        if (out2 > 1e-4)
+            lookup += n.xz * rsqrt(out2) * saturate(sqrt(out2) * 1.5) / (g_Bed.x * bw);   // up to one texel
+    }
     float2 st = (lookup * g_Bed.xy + g_Bed.zw) * float2(bw, bh) - 0.5;
     int2 i = int2(floor(st));
     float2 f = st - i;
@@ -696,20 +697,26 @@ float4 PSDebug(float4 position : SV_Position) : SV_Target
         return float4(0.2, 0.3, 0.6, 1) * DEBUG_SCALE;
     float4 g0 = tG0.Load(int3(pixel, 0));
     float4 g1 = tG1.Load(int3(pixel, 0));
-#if WET_DEBUG == 2
-    return float4(DEBUG_SCALE * g1.aaa, 1);
-#else
-    uint id = ShadingId(g0.a);
-    bool chara = IsCharaId(id);
-    if (!chara && !IsBgId(id))
-        return float4(0.3, 0, 0.3, 1) * DEBUG_SCALE;
-    Wet w = Evaluate(pixel, v, g0, g1, chara);
-#if WET_DEBUG == 3
-    return float4(DEBUG_SCALE * float3(w.porosity, max(w.porosity, w.beads), max(w.porosity, w.blob)), 1);
-#else
-    return float4(DEBUG_SCALE * float3(w.level, 0.5 * w.exposure, w.film), 1);
-#endif
-#endif
+    if (WET_DEBUG == 2)
+    {
+        return float4(DEBUG_SCALE * g1.aaa, 1);
+    }
+    else
+    {
+        uint id = ShadingId(g0.a);
+        bool chara = IsCharaId(id);
+        if (!chara && !IsBgId(id))
+            return float4(0.3, 0, 0.3, 1) * DEBUG_SCALE;
+        Wet w = Evaluate(pixel, v, g0, g1, chara);
+    if (WET_DEBUG == 3)
+    {
+        return float4(DEBUG_SCALE * float3(w.porosity, max(w.porosity, w.beads), max(w.porosity, w.blob)), 1);
+    }
+    else
+    {
+        return float4(DEBUG_SCALE * float3(w.level, 0.5 * w.exposure, w.film), 1);
+    }
+    }
 }
 
 #endif

@@ -1,5 +1,6 @@
 // Both opaque paths evaluate the same point and spot lights and preserve the game's other diffuse passes.
-#define CLUSTERED_LIGHTS_VIEW 0 // [0, 3] 0 Clustered; 1 Full light loop; 2 Difference; 3 Grid (white: candidates, green: contributing lights).
+// ## Debug
+#define CLUSTERED_LIGHTS_VIEW 0 // [0, 3] 0 Off; 1 Full light loop; 2 Difference; 3 Cluster grid: White shows candidates and green shows contributing lights.
 #define CLUSTERED_LIGHTS_SLICE -1 // [-1, 23] Fixed slices show candidates only. -1 also shows which lights contribute at each tile's center.
 
 cbuffer Frame : register(b0)

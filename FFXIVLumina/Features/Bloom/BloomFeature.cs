@@ -38,14 +38,11 @@ internal sealed unsafe class BloomFeature : Feature
     private const uint PsParamsBindKey = 0xCDFFFFFA, SlotUnbindKey = 0xCE000001;
 
     // RenderTargetManager: scene colour, stage-D entry, render size
-    private const int RtmSceneColor = 0x68, RtmStageD = 0x4D8, RtmRenderSize = 0x428;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRgba16F = 0x2460;
 
     private const int RetireFrames = 4;
     private const long RetireMilliseconds = 500;
 
-    public enum BloomMode { Lumina, Game, None }
+    public enum BloomMode { Lumina, None }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
@@ -199,7 +196,7 @@ internal sealed unsafe class BloomFeature : Feature
     public override void DrawSettings(Action<string, string> set)
     {
         ImGui.SetNextItemWidth(220);
-        if (ImGui.BeginCombo("Bloom", Mode.ToString()))
+        if (ImGui.BeginCombo("Bloom output", Mode.ToString()))
         {
             foreach (var v in Enum.GetValues<BloomMode>())
                 if (ImGui.Selectable(v.ToString(), v == Mode))
@@ -207,7 +204,7 @@ internal sealed unsafe class BloomFeature : Feature
             ImGui.EndCombo();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Picks which glow is drawn around bright lights.");   // Lumina: the lens glow; Game: the game's bloom; None: none (for comparing)
+            ImGui.SetTooltip("Use Lumina's glow or suppress bloom for comparison.");
     }
 
     // ---- lifecycle ----
@@ -298,7 +295,7 @@ internal sealed unsafe class BloomFeature : Feature
             Probe = GameBloomSwitch.Probe.Off;
         }
         if (Enabled)
-            gameSwitch.Update(Mode != BloomMode.Game && pipeline != null, Probe);
+            gameSwitch.Update(pipeline != null, Probe);
         var now = Environment.TickCount64;
         for (var i = retired.Count - 1; i >= 0; i--)
         {
@@ -340,22 +337,22 @@ internal sealed unsafe class BloomFeature : Feature
             state = "waiting for the render targets";
             return false;
         }
-        var color = *(KernelTexture**)(rtm + RtmStageD);
+        var color = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.StageD);
         if (color == null)
-            color = *(KernelTexture**)(rtm + RtmSceneColor);
-        if (color == null || *(nint*)((byte*)color + TextureSrv) == 0 || *(nint*)((byte*)color + TextureD3D) == 0)
+            color = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
+        if (color == null || *(nint*)((byte*)color + KernelOffsets.Texture.Srv) == 0 || *(nint*)((byte*)color + KernelOffsets.Texture.Resource) == 0)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var format = *(uint*)((byte*)color + TextureFormat);
-        if (format != FormatRgba16F)
+        var format = *(uint*)((byte*)color + KernelOffsets.Texture.Format);
+        if (format != KernelOffsets.Texture.Rgba16Float)
         {
-            state = $"scene colour format 0x{format:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"scene colour format 0x{format:X}, expected 0x{KernelOffsets.Texture.Rgba16Float:X}: not drawing";
             return false;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), h = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
         if (w < 64 || h < 64)
@@ -414,7 +411,7 @@ internal sealed unsafe class BloomFeature : Feature
         nint top = 0;
         if (a->Run != 0)
         {
-            var color = *(nint*)((byte*)a->Color + TextureSrv);
+            var color = *(nint*)((byte*)a->Color + KernelOffsets.Texture.Srv);
             if (color != 0)
             {
                 Pyramid(ctx, a, color);
@@ -553,7 +550,7 @@ internal sealed unsafe class BloomFeature : Feature
         {
             var t = *(KernelTexture**)(rtm + off);
             result[$"RTM+0x{off:X}"] = t == null ? "-" :
-                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{*(uint*)((byte*)t + TextureFormat):X}";
+                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{*(uint*)((byte*)t + KernelOffsets.Texture.Format):X}";
         }
         return result;
     }

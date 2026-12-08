@@ -37,8 +37,6 @@ namespace FFXIVLumina.Features.Water;
 /// </summary>
 internal sealed unsafe class WaterFeature : Feature
 {
-    private const int SunMaskOffset = 0xC0;
-    private const int CloudShadowOffset = 0x250;   // RTM: the cloud-shadow map, 256² B8G8R8A8
     // [FFXIV] the directional light draw (directionallighting, a DrawIndexed at 0xC3000032; EnvProbeService reads it too):
     // g_CameraParameter b1 (rows 0..2 the view, world → view), g_LightParam b2 (25 float4), g_CloudShadowMatrix b4
     private const uint LightingFrom = 0xC3000032, LightingTo = 0xC3000033;
@@ -59,9 +57,6 @@ internal sealed unsafe class WaterFeature : Feature
         "sun glint alone (bands: green 1-10, yellow -100, red -1000, white more)", "foam sources (left half)",
     ];
 
-    private const int LastPixelView = 6;
-    private const int FirstLatePixelView = 11;   // 11.. are drawn by the pixel shader again (after the geometry views)
-
     private struct Arg
     {
         // the Kernel::Texture, not its view: a resize (graphics setting change) re-creates the D3D views inside the same
@@ -79,7 +74,7 @@ internal sealed unsafe class WaterFeature : Feature
     private readonly WaterPart[] parts;
     private readonly HashSet<WaterPart> faulted = new();       // threw while recording: not retried until switched again
     private readonly Dictionary<string, string> partErrors = new();
-    private int view, pixelView;
+    private int view;
     private long frame;
     private int retryFrame;
 
@@ -88,8 +83,7 @@ internal sealed unsafe class WaterFeature : Feature
         this.manager = manager;
         this.log = log;
         surface = new ShaderReplacer(manager, "water", "shader/sm5/shpk/water.shpk", 9, "Water/water_surface.hlsl",
-                                     data, chat, log,
-                                     () => [("WATER_VIEW", pixelView.ToString(CultureInfo.InvariantCulture))]);
+                                     data, chat, log);
         gbuffer = new ShaderReplacer(manager, "water G-buffer", "shader/sm5/shpk/water.shpk", 4, "Water/water_gbuffer.hlsl",
                                      data, chat, log);
         waves = new WavesPart(manager, data, log, Tunable);
@@ -128,15 +122,10 @@ internal sealed unsafe class WaterFeature : Feature
             return $"{Id} has no setting {name}";
         if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) || v < 0 || v >= ViewNames.Length)
             return "view: " + string.Join(", ", ViewNames.Select((n, i) => $"{i} {n}"));
-        // a debug view: never restored on load (the manager restores saved settings before the first frame)
-        view = frame > 0 ? v : 0;
-        waves.Geometry = view switch { 7 => 15, 8 => 22, 9 => 23, 10 => 21, _ => 0 };
-        var ps = view <= LastPixelView || view >= FirstLatePixelView ? view : 0;
-        if (ps != pixelView)
-        {
-            pixelView = ps;
-            surface.Recompile();
-        }
+        var option = manager.Tunables(this).FirstOrDefault(t => t.Name == "WATER_VIEW");
+        if (option == null)
+            return "water debug views are unavailable";
+        manager.Set(this, option, v, commit: false);
         return null;
     }
 
@@ -302,6 +291,8 @@ internal sealed unsafe class WaterFeature : Feature
 
     public override void Update()
     {
+        view = manager.DebugMode(this, "WATER_VIEW");
+        waves.Geometry = view switch { 7 => 15, 8 => 22, 9 => 23, 10 => 21, _ => 0 };
         frame++;
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         surface.Update();
@@ -353,7 +344,7 @@ internal sealed unsafe class WaterFeature : Feature
     private static string SunMaskMap()
     {
         var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(Texture**)(rtm + SunMaskOffset);
+        var map = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.WaterSunMask);
         return map == null ? "none" : $"{map->ActualWidth}x{map->ActualHeight} format {map->TextureFormat}";
     }
 
@@ -361,7 +352,7 @@ internal sealed unsafe class WaterFeature : Feature
     private static string CloudMap()
     {
         var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(Texture**)(rtm + CloudShadowOffset);
+        var map = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.CloudShadow);
         return map == null ? "none" : $"{map->ActualWidth}x{map->ActualHeight} format {map->TextureFormat}";
     }
 
@@ -488,10 +479,10 @@ internal sealed unsafe class WaterFeature : Feature
         manager.Params.PushBind(context, BindKey);
         manager.Params.PushUnbind(context, UnbindKey);
         var rtm = (byte*)RenderTargetManager.Instance();
-        var mask = rtm == null ? null : *(Texture**)(rtm + SunMaskOffset);
+        var mask = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.WaterSunMask);
         if (mask == null)
             return;
-        var cloud = *(Texture**)(rtm + CloudShadowOffset);
+        var cloud = *(Texture**)(rtm + KernelOffsets.RenderTargets.CloudShadow);
         RenderHook.PushCallback(context, BindKey, &OnCommand, new Arg { SunMask = (nint)mask, CloudShadow = (nint)cloud });
         RenderHook.PushCallback(context, UnbindKey, &OnCommand, new Arg());
     }

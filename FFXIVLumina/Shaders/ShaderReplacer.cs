@@ -374,9 +374,12 @@ internal sealed unsafe class ShaderReplacer : IDisposable
         {
             try
             {
-                var defines = DxbcResources.Defines(DxbcResources.Read(original));
+                var stock = DxbcResources.Read(original);
+                var defines = DxbcResources.Defines(stock);
                 defines.AddRange(featureDefines);
                 var code = D3DCompiler.Compile(src, path, "main", "ps_5_0", defines, out var messages);
+                if (code != null)
+                    DxbcResources.ValidateReplacement(stock, code, src, defines);
                 nint created = 0;
                 var hr = 0;
                 if (code != null && create && !disposed)

@@ -67,11 +67,9 @@ float3 SkyMissing(float3 dir, float lod) { return cFog[0].xyz; }
 #define SKY_SAMPLER sVol
 #define SKY_FALLBACK SkyMissing
 #include "../Sky/sky.hlsli"
-#if VOL_DEBUG == 2
 Texture2D<float> tVolAtlas : register(SLOT_VOLUME_ATLAS);
 Texture2D<float> tVolMask : register(SLOT_VOLUME_MASK);
 SamplerComparisonState sVolCompare : register(SLOT_VOLUME_COMPARE);
-#endif
 
 // light shafts: the game's volume-shadow term, a factor on the fog colour
 float Shafts(float2 uv, float viewDepth)
@@ -124,14 +122,17 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET0
         if (vd > far)
             volume.a = (volume.a * far + (vd - far)) / vd;
         AtmoSunVisibility = lerp(saturate(volume.a), 1.0, horizonCoverage);
-#if VOL_DEBUG == 1 || VOL_DEBUG == 3
-        return float4(sqrt(max(volume.rgb, 0.0)) * VolRayU.w, 1.0);
-#elif VOL_DEBUG == 2
-        if (z <= 0.0)
-            return float4(0.0, 0.0, 0.0, 1.0);
-        float ours = VolCascadeVisibility(tVolAtlas, sVolCompare, wp - VolCamera.xyz);
-        return float4(ours, tVolMask.SampleLevel(sDepth, uvs, 0), 0.0, 1.0);
-#endif
+    if (VOL_DEBUG == 1 || VOL_DEBUG == 3)
+    {
+            return float4(sqrt(max(volume.rgb, 0.0)) * VolRayU.w, 1.0);
+    }
+    else if (VOL_DEBUG == 2)
+    {
+            if (z <= 0.0)
+                return float4(0.0, 0.0, 0.0, 1.0);
+            float ours = VolCascadeVisibility(tVolAtlas, sVolCompare, wp - VolCamera.xyz);
+            return float4(ours, tVolMask.SampleLevel(sDepth, uvs, 0), 0.0, 1.0);
+    }
     }
 
     // the game's fog, as Fog_GU.shcd computes it (path past its start distance, density at the pixel's height)

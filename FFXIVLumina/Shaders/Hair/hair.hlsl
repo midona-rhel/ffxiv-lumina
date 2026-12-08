@@ -224,49 +224,55 @@ float4 PSApply(float4 position : SV_Position) : SV_Target
 float4 PSDebug(float4 position : SV_Position) : SV_Target
 {
     int2 texel = int2(position.xy * g_Size.xy / g_Size.zw);
-#if HAIR_DEBUG == 4
-    float3 pv = tViewPosition.Load(int3(texel, 0)).xyz;
-    if (!(pv.z < -0.01 && pv.z > -4000.0))
-        discard;
-    int2 t;
-    float z;
-    int size;
-    if (!InMap(float3(dot(pv, g_ViewRow0.xyz), dot(pv, g_ViewRow1.xyz), dot(pv, g_ViewRow2.xyz)), t, z, size))
-        discard;
-    float sd = (z - tMap.Load(int3(t, 0))) * g_SpecialInfo.y;
-    if (sd < -0.003)
+    if (HAIR_DEBUG == 4)
     {
-        float m = saturate(log10(-sd / 0.003) / log10(333.0));   // 0 at 3 mm, 0.5 at 5.5 cm, 1 at 1 m in front
-        return float4(m < 0.5 ? lerp(float3(0.1, 0.1, 0.5), float3(0.1, 0.9, 0.9), m * 2.0)
-                              : lerp(float3(0.1, 0.9, 0.9), float3(0.9, 0.2, 0.9), m * 2.0 - 1.0), 1);
+        float3 pv = tViewPosition.Load(int3(texel, 0)).xyz;
+        if (!(pv.z < -0.01 && pv.z > -4000.0))
+            discard;
+        int2 t;
+        float z;
+        int size;
+        if (!InMap(float3(dot(pv, g_ViewRow0.xyz), dot(pv, g_ViewRow1.xyz), dot(pv, g_ViewRow2.xyz)), t, z, size))
+            discard;
+        float sd = (z - tMap.Load(int3(t, 0))) * g_SpecialInfo.y;
+        if (sd < -0.003)
+        {
+            float m = saturate(log10(-sd / 0.003) / log10(333.0));   // 0 at 3 mm, 0.5 at 5.5 cm, 1 at 1 m in front
+            return float4(m < 0.5 ? lerp(float3(0.1, 0.1, 0.5), float3(0.1, 0.9, 0.9), m * 2.0)
+                                  : lerp(float3(0.1, 0.9, 0.9), float3(0.9, 0.2, 0.9), m * 2.0 - 1.0), 1);
+        }
+        if (sd < 0.003)
+            return float4(0.1, 0.8, 0.1, 1);
+        float k = saturate(log10(sd / 0.01) / 2.0);   // 0 at 1 cm, 1 at 1 m
+        return float4(lerp(float3(0.9, 0.9, 0.1), float3(0.9, 0.1, 0.1), k), 1);
     }
-    if (sd < 0.003)
-        return float4(0.1, 0.8, 0.1, 1);
-    float k = saturate(log10(sd / 0.01) / 2.0);   // 0 at 1 cm, 1 at 1 m
-    return float4(lerp(float3(0.9, 0.9, 0.1), float3(0.9, 0.1, 0.1), k), 1);
-#else
-    bool hair;
-    Crossing x;
-    float3 glow = Glow(texel, hair, x);
-    if (!hair)
-        discard;
-#if HAIR_DEBUG == 3
-    float3 a = tG2.Load(int3(texel, 0)).rgb;
-    return float4(sqrt(glow * a * a), 1);
-#else
-    if (x.centre == -2)
-        return float4(0.35, 0.35, 0.35, 1);
-    if (x.centre < 0.0)
-        return float4(0.1, 0.2, 0.9, 1);
-    float r = x.centre / (HAIR_REACH * 0.01);
-    if (x.centre < 0.003)
-        return float4(0.1, 0.8, 0.1, 1);
-    if (r < 1.0)
-        return float4(lerp(float3(0.1, 0.8, 0.1), float3(0.9, 0.9, 0.1), r), 1);
-    if (r < 3.0)
-        return float4(lerp(float3(0.9, 0.9, 0.1), float3(0.9, 0.1, 0.1), (r - 1.0) * 0.5), 1);
-    return float4(0.3, 0.02, 0.02, 1);
-#endif
-#endif
+    else
+    {
+        bool hair;
+        Crossing x;
+        float3 glow = Glow(texel, hair, x);
+        if (!hair)
+            discard;
+    if (HAIR_DEBUG == 3)
+    {
+        float3 a = tG2.Load(int3(texel, 0)).rgb;
+        return float4(sqrt(glow * a * a), 1);
+    }
+    else
+    {
+        if (x.centre == -2)
+            return float4(0.35, 0.35, 0.35, 1);
+        if (x.centre < 0.0)
+            return float4(0.1, 0.2, 0.9, 1);
+        float r = x.centre / (HAIR_REACH * 0.01);
+        if (x.centre < 0.003)
+            return float4(0.1, 0.8, 0.1, 1);
+        if (r < 1.0)
+            return float4(lerp(float3(0.1, 0.8, 0.1), float3(0.9, 0.9, 0.1), r), 1);
+        if (r < 3.0)
+            return float4(lerp(float3(0.9, 0.9, 0.1), float3(0.9, 0.1, 0.1), (r - 1.0) * 0.5), 1);
+        return float4(0.3, 0.02, 0.02, 1);
+    }
+    }
 }
 #endif

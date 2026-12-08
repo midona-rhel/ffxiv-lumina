@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Concurrent;
-using System.Threading;
-using Dalamud.Hooking;
 
 namespace FFXIVLumina.Core;
 
@@ -31,18 +29,4 @@ internal static class NativeGuard
     /// <summary>Main thread (the feature manager): the next reported fault, oldest first.</summary>
     public static bool TryTake(out (string Owner, string Site, Exception Error) fault) => Faults.TryDequeue(out fault);
 
-    /// <summary>
-    /// The hook a detour runs under. Dalamud enables a hook before HookFromAddress returns, so the detour can run on
-    /// another thread before the field is assigned: spin until it is (the constructor assigns it right after).
-    /// </summary>
-    public static Hook<T> Await<T>(ref Hook<T>? hook) where T : Delegate
-    {
-        var h = Volatile.Read(ref hook);
-        if (h != null)
-            return h;
-        var spin = new SpinWait();
-        while ((h = Volatile.Read(ref hook)) == null)
-            spin.SpinOnce(-1);
-        return h;
-    }
 }

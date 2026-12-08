@@ -42,12 +42,7 @@ internal sealed unsafe class RainFeature : Feature
 
     // RenderTargetManager: opaque depth copy (with the water Z of stage A), render size,
     // the image of stage C (after the game's DoF / camera motion blur)
-    private const int RtmDepthCopy = 0x88, RtmRenderSize = 0x428, RtmStageC = 0x4D0, RtmSceneColor = 0x68;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRgba16F = 0x2460;
     // Render::Camera (MotionBlurFeature): view, jittered projection
-    private const int CamView = 0x10, CamProj = 0x50;
-    private const int EnvRain = 0x1C8;   // EnvManager + EnvState (0x58) + rain block (0x170): debug display only
 
     public const int Hits = 4096;               // RAIN_HITS in the shader
     private const int MaxCandidates = 1024;
@@ -65,9 +60,6 @@ internal sealed unsafe class RainFeature : Feature
     private const float SheetDmin = 1.0f, HazeStart = 14f;
     private const double MarshallPalmerN0 = 8000;                     // drops / m^3 / mm
     private const float RainRateAtOne = 5f;                            // mm/h at intensity 1 [unverified mapping]
-    private const int RuCommonScale = 0x8DD8;                          // RendererUtility: g_CommonParameter[3].x = k
-    private const string SigRendererUtility = "48 8B 05 ?? ?? ?? ?? F3 0F 11 44 24 44 F3 0F 10 80 D4 8D 00 00";
-    private const int EnvSunDirection = 0x4F0, EnvSunColour = 0x500;   // EnvManager: the sun's (or moon's) light direction and colour
     private const float TimeWrap = 600f;
     private const uint DxgiRgba32F = 2, DxgiR32Uint = 42;
 
@@ -203,7 +195,7 @@ internal sealed unsafe class RainFeature : Feature
         try
         {
             var t0 = Stopwatch.GetTimestamp();
-            var site = Plugin.SigScanner.ScanText(SigRendererUtility);
+            var site = Plugin.SigScanner.ScanText(KernelOffsets.Signatures.RendererUtility);
             var found = site + 7 + *(int*)(site + 3);
             log.Information($"rain: RendererUtility found in {(Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency:0.0} ms " +
                             $"on a worker (thread {Environment.CurrentManagedThreadId})");
@@ -430,7 +422,7 @@ internal sealed unsafe class RainFeature : Feature
         var env = (byte*)EnvManager.Instance();
         if (env != null)
         {
-            var block = (float*)(env + EnvRain);
+            var block = (float*)(env + KernelOffsets.Environment.CurrentRain);
             for (var i = 0; i < raw.Length; i++)
                 raw[i] = block[i];
         }
@@ -459,19 +451,19 @@ internal sealed unsafe class RainFeature : Feature
             state = "waiting for the render targets";
             return;
         }
-        var image = *(KernelTexture**)(rtm + RtmStageC);
+        var image = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.StageC);
         if (image == null)
-            image = *(KernelTexture**)(rtm + RtmSceneColor);
-        var depth = *(KernelTexture**)(rtm + RtmDepthCopy);
-        if (!Ready(image) || !Ready(depth) || *(nint*)((byte*)image + TextureD3D) == 0)
+            image = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
+        var depth = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.DepthCopy);
+        if (!Ready(image) || !Ready(depth) || *(nint*)((byte*)image + KernelOffsets.Texture.Resource) == 0)
         {
             state = "waiting for the render targets";
             return;
         }
-        var format = *(uint*)((byte*)image + TextureFormat);
-        if (format != FormatRgba16F)
+        var format = *(uint*)((byte*)image + KernelOffsets.Texture.Format);
+        if (format != KernelOffsets.Texture.Rgba16Float)
         {
-            state = $"image format 0x{format:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"image format 0x{format:X}, expected 0x{KernelOffsets.Texture.Rgba16Float:X}: not drawing";
             return;
         }
         uint allocW = image->AllocatedWidth, allocH = image->AllocatedHeight;
@@ -480,7 +472,7 @@ internal sealed unsafe class RainFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), h = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(image->ActualWidth, allocW), Math.Min(image->ActualHeight, allocH));
         if (w < 16 || h < 16)
@@ -494,7 +486,7 @@ internal sealed unsafe class RainFeature : Feature
             return;
         }
         var cam = (byte*)camera;
-        if ((byte*)&camera->ViewMatrix - cam != CamView || (byte*)&camera->ProjectionMatrix2 - cam != CamProj)
+        if ((byte*)&camera->ViewMatrix - cam != KernelOffsets.Camera.View || (byte*)&camera->ProjectionMatrix2 - cam != KernelOffsets.Camera.Projection)
         {
             state = "Render::Camera layout differs from the notes: not drawing";
             return;
@@ -512,7 +504,7 @@ internal sealed unsafe class RainFeature : Feature
                 hits = CreateHits();
                 hitsCleared = false;
             }
-            var key = *(nint*)((byte*)image + TextureD3D);
+            var key = *(nint*)((byte*)image + KernelOffsets.Texture.Resource);
             if (imageRtvKey != key)
             {
                 RetireRtv();
@@ -561,7 +553,7 @@ internal sealed unsafe class RainFeature : Feature
         arg.Constants.Haze.Z = arg.Fog != 0 ? 1 : 0;
         // the float tunables (RAIN_VISIBILITY …) for the compute and pixel shaders, around the callback
         var bound = manager.Params.PushBind(context, ParamsBindKey) & manager.Params.PushBindCompute(context, ParamsBindKey);
-        var pushed = bound && PushWrapped(context, Key, &Run, arg);
+        var pushed = bound && RenderHook.PushCallback(context, Key, &Run, arg, resetState: true);
         manager.Params.PushUnbind(context, ParamsUnbindKey);
         manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
         if (!pushed)
@@ -578,8 +570,8 @@ internal sealed unsafe class RainFeature : Feature
 
     private Constants BuildConstants(byte* cam, uint w, uint h, TopDownCapture.BedInfo bed)
     {
-        var view = Affine(Load(cam + CamView));
-        var proj = Load(cam + CamProj);
+        var view = Affine(Load(cam + KernelOffsets.Camera.View));
+        var proj = Load(cam + KernelOffsets.Camera.Projection);
         var camPos = Position(view);
         var vp = Mul(Rotation(view), proj);
         var invVp = Invert(vp);
@@ -712,7 +704,7 @@ internal sealed unsafe class RainFeature : Feature
             var ru = *(byte**)rendererUtility;
             if (ru != null)
             {
-                var v = *(float*)(ru + RuCommonScale);
+                var v = *(float*)(ru + KernelOffsets.RendererUtility.ExposureScale);
                 if (v is >= 0.05f and <= 4f)
                     k = v;
             }
@@ -722,8 +714,8 @@ internal sealed unsafe class RainFeature : Feature
         var env = (byte*)EnvManager.Instance();
         if (env == null)
             return;
-        var d = *(Vector3*)(env + EnvSunDirection);
-        var col = *(Vector3*)(env + EnvSunColour);
+        var d = *(Vector3*)(env + KernelOffsets.Environment.SunDirection);
+        var col = *(Vector3*)(env + KernelOffsets.Environment.SunColor);
         if (MathF.Abs(d.Length() - 1f) < 0.02f && col.X is >= 0 and < 100 && col.Y is >= 0 and < 100 && col.Z is >= 0 and < 100)
         {
             sunDir = d;
@@ -739,27 +731,9 @@ internal sealed unsafe class RainFeature : Feature
 
     /// <summary>RenderHook.PushCallback with flag bit 0: the executor resets its state cache after the callback, so
     /// later draws re-bind what we changed (VS resources included, which D3D11State does not save).</summary>
-    private static bool PushWrapped<T>(nint context, uint key, delegate* unmanaged<void*, void> fn, in T arg)
-        where T : unmanaged
-    {
-        var ctx = (Context*)context;
-        ctx->SortKey = key;
-        var a = (T*)ctx->AllocateCommand((ulong)sizeof(T));
-        var cmd = (RenderCommandCallback*)ctx->AllocateCommand((ulong)sizeof(RenderCommandCallback));
-        if (a == null || cmd == null)
-            return false;
-        *a = arg;
-        cmd->Type = RenderCommandType.Callback;
-        cmd->Function = fn;
-        cmd->Argument = a;
-        cmd->Flags = 1;
-        ctx->PushBackCommand(cmd);
-        return true;
-    }
+    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + KernelOffsets.Texture.Srv) != 0;
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
-
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);
 
     // ---- render thread ----
 

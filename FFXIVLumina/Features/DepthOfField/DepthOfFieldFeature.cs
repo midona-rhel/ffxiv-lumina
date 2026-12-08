@@ -55,13 +55,8 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     /// <summary>The one switch for where the pass runs and which depth it reads.</summary>
     private const DofSlot Slot = DofSlot.Transparent;
 
-    private const int RtmSceneColor = 0x68, RtmMainDepth = 0x70, RtmRenderSize = 0x428;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRgba16F = 0x2460;
     private const uint DxgiR16G16Float = 34;
-    private const int CamView = 0x10, CamProj = 0x50;
-    private const int PemFlags = 0x4470, FlagDof = 1 << 7;
-    private const int EnvDofOwner = 0x453;   // EnvManager override-block owner byte of effect 7
+    private const int FlagDof = 1 << 7;
 
     private const int RetireFrames = 4;
     private const long RetireMilliseconds = 500;
@@ -312,18 +307,18 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         }
         var image = *(KernelTexture**)(rtm + slot.ImageEntry);
         if (image == null)
-            image = *(KernelTexture**)(rtm + RtmSceneColor);
+            image = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
         var depth = *(KernelTexture**)(rtm + slot.Depth);
-        var depthMain = *(KernelTexture**)(rtm + RtmMainDepth);
-        if (!Ready(image) || !Ready(depth) || !Ready(depthMain) || *(nint*)((byte*)image + TextureD3D) == 0)
+        var depthMain = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.Depth);
+        if (!Ready(image) || !Ready(depth) || !Ready(depthMain) || *(nint*)((byte*)image + KernelOffsets.Texture.Resource) == 0)
         {
             state = "waiting for the render targets";
             return;
         }
-        var cf = *(uint*)((byte*)image + TextureFormat);
-        if (cf != FormatRgba16F)
+        var cf = *(uint*)((byte*)image + KernelOffsets.Texture.Format);
+        if (cf != KernelOffsets.Texture.Rgba16Float)
         {
-            state = $"image format 0x{cf:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"image format 0x{cf:X}, expected 0x{KernelOffsets.Texture.Rgba16Float:X}: not drawing";
             return;
         }
         uint allocW = image->AllocatedWidth, allocH = image->AllocatedHeight;
@@ -333,7 +328,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), h = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(image->ActualWidth, allocW), Math.Min(image->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -347,7 +342,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             return;
         }
         var cam = (byte*)camera;
-        if ((byte*)&camera->ViewMatrix - cam != CamView || (byte*)&camera->ProjectionMatrix2 - cam != CamProj)
+        if ((byte*)&camera->ViewMatrix - cam != KernelOffsets.Camera.View || (byte*)&camera->ProjectionMatrix2 - cam != KernelOffsets.Camera.Projection)
         {
             state = "Render::Camera layout differs from the expected one: not drawing";
             return;
@@ -403,19 +398,19 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     private Constants BuildConstants(byte* cam, uint w, uint h)
     {
-        var view = Load(cam + CamView);
-        var proj = Load(cam + CamProj);
+        var view = Load(cam + KernelOffsets.Camera.View);
+        var proj = Load(cam + KernelOffsets.Camera.Projection);
         var invProj = Invert(proj);
         var p22 = Math.Abs(proj[5]);
         focalLength = (float)(SensorHeight * 0.5 * p22);
 
         // the game's DoF state and focus values
         var pem = PostEffectManager.Instance();
-        gameDofOn = pem != null && (*(uint*)((byte*)pem + PemFlags) & FlagDof) != 0;
+        gameDofOn = pem != null && (*(uint*)((byte*)pem + KernelOffsets.PostEffectFlags) & FlagDof) != 0;
         if (gameDofOn)
             gameDofFrames++;
         var env = EnvManager.Instance();
-        gameDofOwner = env == null ? (byte)0 : *((byte*)env + EnvDofOwner);
+        gameDofOwner = env == null ? (byte)0 : *((byte*)env + KernelOffsets.Environment.DofOverrideOwner);
         float scale = 0, s = 0, n = DefaultFNumber;
         string source;
         var auto = AutoFocus(view, out focusTarget);
@@ -573,11 +568,11 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         return inv;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + KernelOffsets.Texture.Srv) != 0;
 
     // ---- render thread ----
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);
 
     [UnmanagedCallersOnly]
     private static void Run(void* argument)
@@ -804,8 +799,8 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     /// D3D textures; kept while they stay the same.</summary>
     private bool EnsureViews(KernelTexture* image, KernelTexture* depth, KernelTexture* depthMain)
     {
-        var keys = (*(nint*)((byte*)image + TextureD3D), *(nint*)((byte*)depth + TextureD3D),
-                    *(nint*)((byte*)depthMain + TextureD3D));
+        var keys = (*(nint*)((byte*)image + KernelOffsets.Texture.Resource), *(nint*)((byte*)depth + KernelOffsets.Texture.Resource),
+                    *(nint*)((byte*)depthMain + KernelOffsets.Texture.Resource));
         if (views != null && keys == viewKeys)
             return views->ImageRtv != 0;
         RetireViews();

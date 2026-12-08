@@ -21,7 +21,7 @@ internal sealed class FeatureManager : IDisposable
     private readonly Dictionary<Feature, List<ShaderTunables.Tunable>> tunables = new();
     private readonly Dictionary<Feature, string> loadErrors = new();
     private Dictionary<string, float> values = new();
-    private Dictionary<string, int> paramLayout = new();
+    private readonly Dictionary<string, int> paramLayout = new();
 
     public FeatureManager(Configuration config, Action save, string shaderDirectory, IPluginLog log)
     {
@@ -55,6 +55,18 @@ internal sealed class FeatureManager : IDisposable
 
     /// <summary>The master switch (saved): off, every feature is off and the game renders as vanilla.</summary>
     public bool LuminaOn => config.LuminaOn;
+
+    public string? SelectedFeature
+    {
+        get => config.SelectedFeature;
+        set
+        {
+            if (config.SelectedFeature == value)
+                return;
+            config.SelectedFeature = value;
+            save();
+        }
+    }
 
     public string SetLuminaOn(bool on)
     {
@@ -180,8 +192,18 @@ internal sealed class FeatureManager : IDisposable
 
     public string? LoadError(Feature f) => loadErrors.GetValueOrDefault(f);
 
-    public float Value(Feature f, ShaderTunables.Tunable t) =>
-        config.Tunables.TryGetValue(f.Id, out var set) && set.TryGetValue(t.Name, out var v) ? v : t.Default;
+    public float Value(Feature f, ShaderTunables.Tunable t)
+    {
+        if (!config.Tunables.TryGetValue(f.Id, out var set) || !set.TryGetValue(t.Name, out var value))
+            return t.Default;
+        return t.DebugOnly ? Math.Clamp(value, t.Min, t.Max) : value;
+    }
+
+    public int DebugMode(Feature owner, string name, int fallback = 0)
+    {
+        var option = tunables.GetValueOrDefault(owner)?.Find(t => t.Name == name);
+        return option == null ? fallback : (int)MathF.Round(Value(owner, option));
+    }
 
     /// <summary>
     /// Sets one value (the default removes it). A runtime one takes effect on the next frame; <paramref name="commit"/>
@@ -189,6 +211,8 @@ internal sealed class FeatureManager : IDisposable
     /// </summary>
     public void Set(Feature f, ShaderTunables.Tunable t, float value, bool commit, string source = "window")
     {
+        if (t.DebugOnly && t.Whole)
+            value = MathF.Round(value);
         var before = Value(f, t);
         if (before != value)
             pendingChanges.TryAdd((f, t.Name), (before, source));   // logged by the next Commit (a drag: once)
@@ -201,7 +225,7 @@ internal sealed class FeatureManager : IDisposable
         if (paramLayout.TryGetValue(t.Name, out var index))
             Params.Set(index, value);
         if (commit)
-            Commit(recompile: !paramLayout.ContainsKey(t.Name));
+            Commit(recompile: !t.DebugOnly && !paramLayout.ContainsKey(t.Name));
     }
 
     /// <summary>Sets tunables of any feature by name (clamped to their range) and recompiles once; returns unknown names.</summary>
@@ -218,7 +242,7 @@ internal sealed class FeatureManager : IDisposable
             else
             {
                 Set(owner.Feature, owner.Tunable, Math.Clamp(value, owner.Tunable.Min, owner.Tunable.Max), commit: false, source);
-                recompile |= !paramLayout.ContainsKey(name);
+                recompile |= !owner.Tunable.DebugOnly && !paramLayout.ContainsKey(name);
             }
         }
         Commit(recompile);
@@ -297,10 +321,11 @@ internal sealed class FeatureManager : IDisposable
                     log.Warning($"{f.Id}: saved {name}={Format(value)} kept, but its shader files have no such tunable now");
             }
         }
-        // every float tunable becomes a runtime parameter, in order, as far as the buffer goes
-        paramLayout = new Dictionary<string, int>();
-        foreach (var t in features.SelectMany(f => tunables[f]).Where(t => !t.Whole))
+        // Keep indices stable while a previous shader can still be active after a reload.
+        foreach (var t in features.SelectMany(f => tunables[f]).Where(t => !t.Whole || t.DebugOnly).OrderByDescending(t => t.DebugOnly))
         {
+            if (paramLayout.ContainsKey(t.Name))
+                continue;
             if (paramLayout.Count == ParamBuffer.SwitchIndex)
             {
                 log.Warning($"LuminaParams full: {t.Name} stays a compile-time tunable");
@@ -342,10 +367,10 @@ internal sealed class FeatureManager : IDisposable
             foreach (var t in tunables.GetValueOrDefault(f) ?? [])
             {
                 var changed = set != null && set.TryGetValue(t.Name, out var v);
-                var value = changed ? set![t.Name] : t.Default;
+                var value = Value(f, t);
                 if (paramLayout.TryGetValue(t.Name, out var index))
                     Params.Set(index, value);
-                else if (changed)
+                else if (changed && !t.DebugOnly)
                     values[t.Name] = value;
             }
         }

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text.RegularExpressions;
@@ -14,6 +15,8 @@ internal sealed partial class ShaderTunables
     public sealed record Tunable(string Name, string Section, float Default, float Min, float Max, bool Whole, string Help)
     {
         public bool Toggle => Whole && Min == 0 && Max == 1;
+        public bool DebugView => Whole && (Name.EndsWith("_DEBUG", StringComparison.Ordinal) || Name.EndsWith("_VIEW", StringComparison.Ordinal));
+        public bool DebugOnly => DebugView || string.Equals(Section, "Debug", StringComparison.OrdinalIgnoreCase);
     }
 
     [GeneratedRegex(@"^#define\s+(\w+)\s+(-?[\d.]+)\s*//\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]\s*(.*)$", RegexOptions.Multiline)]
