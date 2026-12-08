@@ -68,11 +68,9 @@ public sealed partial class Plugin : IDalamudPlugin
             features.Add(new Features.Hair.HairFeature());
             features.Add(new Features.SkyReflect.SkyReflectFeature());
             features.Add(new Features.Fsr4.Fsr4Feature(features, Log));
-#if DEBUG
-            features.Add(new Features.D3D12Interop.D3D12InteropFeature(features, Log));   // a test, not for players
-#endif
             window = new LuminaWindow(features, Log);
             renderHook = new RenderHook(Interop, Log);
+            renderHook.BeforeMainView += features.BeforeMainView;
             renderHook.MainViewRecorders += features.Record;
             renderHook.MainViewRecorders += features.Profiler.Record;
             renderHook.MainViewRecorders += probe.Record;

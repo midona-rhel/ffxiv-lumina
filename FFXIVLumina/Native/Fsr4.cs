@@ -5,24 +5,18 @@ using System.Runtime.InteropServices;
 namespace FFXIVLumina.Native;
 
 /// <summary>
-/// FSR 4 from the AMD driver, the way OptiScaler gets it (OptiScaler/fsr4/FSR4DriverProvider*.cpp): the driver's
-/// amdxcffx64.dll hands out FFX API providers through its UpdateFfxApiProvider export, but only once it sees a signed
-/// FidelityFX SDK dll (amd_fidelityfx_dx12.dll) loaded. Its GetModuleHandleW import is patched so that lookup returns
-/// the driver dll itself, which is signed with the same certificate. A first request with every amd_fidelityfx_* lookup
-/// answered that way has the driver take its own file version as the SDK version (it keeps the first one it sees).
-/// The provider's functions take the FFX API structs of the FidelityFX SDK (MIT; ffx_api.h, ffx_upscale.h,
-/// ffx_api_dx12.h), laid out below. Knows nothing of the game: a D3D12 device and command list in, FSR 4 out.
+/// FSR 4 from the AMD driver. The driver's amdxcffx64.dll only hands out FSR 4 once it sees AMD's signed FidelityFX
+/// SDK dll loaded, so its GetModuleHandleW import is patched to return the driver dll itself for that lookup (same
+/// signature). Knows nothing of the game: a D3D12 device and command list in, FSR 4 out.
 /// </summary>
 internal static unsafe partial class Fsr4
 {
-    // ---- FFX API (ffx_api.h, ffx_upscale.h, ffx_api_dx12.h) ----
+    // ---- FFX API structs ----
 
     public const ulong DescCreateBackendDx12 = 0x2, DescCreateUpscale = 0x10000, DescDispatchUpscale = 0x10001;
 
     // FfxApiCreateContextUpscaleFlags
-    public const uint CreateHdr = 1, CreateDisplayResMv = 2, CreateMvJitterCancellation = 4, CreateDepthInverted = 8,
-                      CreateDepthInfinite = 16, CreateAutoExposure = 32, CreateDynamicResolution = 64,
-                      CreateNonLinearColorspace = 256;
+    public const uint CreateDepthInverted = 8, CreateDepthInfinite = 16, CreateDynamicResolution = 64;
 
     // FfxApiSurfaceFormat
     public const uint FormatRgba16F = 4, FormatRgba8Unorm = 10, FormatBgra8Unorm = 14, FormatRgb10A2Unorm = 17, FormatRg16F = 18, FormatR32F = 28;
@@ -91,7 +85,7 @@ internal static unsafe partial class Fsr4
         public uint Flags;
     }
 
-    // ---- the driver's provider (OptiScaler FSR4DriverProvider.h) ----
+    // ---- driver provider ----
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ProviderInterface
@@ -144,7 +138,7 @@ internal static unsafe partial class Fsr4
 
     /// <summary>
     /// Loads the driver dll (from the folder of AMD's D3D11 or D3D12 user-mode driver, which the process has loaded),
-    /// patches it and gets the upscale provider. Null when done (or done before), else why not. Any thread; call
+    /// patches it and gets the upscale provider. Returns null on success, otherwise why it failed. Any thread; call
     /// <see cref="Unload"/> before this assembly goes away, the patched import points into it.
     /// </summary>
     public static string? Load()

@@ -638,6 +638,25 @@ internal sealed class FeatureManager : IDisposable
             log.Warning($"slow {call}: {f.Id} took {ms:0} ms");
     }
 
+    /// <summary>RenderHook.BeforeMainView. A feature that throws is switched off for this session, as in
+    /// <see cref="Record"/>.</summary>
+    public void BeforeMainView()
+    {
+        foreach (var f in features)
+        {
+            if (!f.Enabled)
+                continue;
+            try
+            {
+                f.BeforeMainView();
+            }
+            catch (Exception e)
+            {
+                NativeGuard.Fault(f.Id, nameof(BeforeMainView), e);
+            }
+        }
+    }
+
     /// <summary>RenderHook.MainViewRecorders. A feature whose recording throws is switched off for this session
     /// (by the next Update's <see cref="DrainFaults"/>).</summary>
     public void Record(nint context)

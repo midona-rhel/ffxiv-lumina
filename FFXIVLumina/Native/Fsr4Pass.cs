@@ -5,23 +5,19 @@ using System.Threading;
 namespace FFXIVLumina.Native;
 
 /// <summary>
-/// FSR 4 for a D3D11 device: a D3D12 device on the same adapter (<see cref="D3D12"/>) with four textures shared with the
-/// game's device: colour (RGBA16F), depth (R32F), motion vectors (RG16F) at render size in, the output at display size
-/// out. The D3D11 side writes the inputs, <see cref="Run"/> has the D3D12 queue wait for that, upscale with the driver's
-/// FSR 4 (<see cref="Fsr4"/>), and the D3D11 queue wait for the result. The command list is recorded every frame (FSR
-/// writes its constants per dispatch), round six allocators (the CPU runs up to three frames ahead of the GPU, plus the render thread's own lag). ID3D12GraphicsCommandList 10 Reset; ID3D12CommandAllocator
-/// 8 Reset; ID3D12Fence 8 GetCompletedValue. GPU time of the D3D12 list: a timestamp pair per allocator slot
-/// (ID3D12Device 39 CreateQueryHeap; list 53 EndQuery, 54 ResolveQueryData; queue 16 GetTimestampFrequency; resource 8
-/// Map, 10 GetDesc), read back when the slot comes round again.
+/// Runs FSR 4 for a D3D11 game. A D3D12 device on the same adapter shares four textures with the game's device:
+/// colour, depth and motion in (render size), output out (display size). <see cref="Run"/> syncs the two queues with a
+/// shared fence around the upscale. The command list is re-recorded every frame over six allocators, since the CPU can
+/// be several frames ahead of the GPU. Each slot also keeps a timestamp pair for the GPU time, read back when the slot
+/// comes round again.
 /// </summary>
 internal static unsafe class Fsr4Pass
 {
-    public const uint FormatColor = 10, FormatDepth = 41, FormatMotion = 34;   // DXGI: RGBA16F, R32F, RG16F
+    public const uint FormatColor = D3D11.FormatR16G16B16A16Float, FormatDepth = D3D11.FormatR32Float, FormatMotion = D3D11.FormatR16G16Float;
     private const int Allocators = 6;
     private const uint StateCopyDest = 0x400;
     private const uint QueryTimestamp = 2, QueryHeapTimestamp = 1, HeapReadback = 3;
     private static readonly Guid IidQueryHeap = new("0d9658ae-ed45-469e-a61d-970ec583cab4");
-
 
     [StructLayout(LayoutKind.Sequential)]
     public struct Pass
@@ -34,7 +30,7 @@ internal static unsafe class Fsr4Pass
         public ulong* Timestamps;                          // Readback, mapped
         public ulong TimestampFrequency;
         public double GpuMilliseconds;                     // render thread: the D3D12 list's GPU time, smoothed
-        public uint ResourceFlags;                         // D3D12_RESOURCE_FLAGS of the opened output texture (0x24)
+        public uint FfxOutputFormat;                       // the output's FfxApiSurfaceFormat
         public uint RenderWidth, RenderHeight, DisplayWidth, DisplayHeight;
         public ulong Value;                                // render thread: last fence value signalled
         public fixed ulong AllocatorDone[Allocators];      // fence value that ends each allocator's last list
@@ -44,22 +40,33 @@ internal static unsafe class Fsr4Pass
 
     private const int Objects = 22;   // COM pointers at the start of Pass
 
+    /// <summary>The FfxApiSurfaceFormat FSR 4 writes for a DXGI output format; 0 if it cannot write that one.</summary>
+    public static uint FfxFormat(uint dxgiFormat) => dxgiFormat switch
+    {
+        FormatColor => Fsr4.FormatRgba16F,
+        D3D11.FormatR8G8B8A8Unorm => Fsr4.FormatRgba8Unorm,
+        D3D11.FormatR10G10B10A2Unorm => Fsr4.FormatRgb10A2Unorm,
+        D3D11.FormatB8G8R8A8Unorm => Fsr4.FormatBgra8Unorm,
+        _ => 0,
+    };
+
     /// <summary>Worker or main thread: everything for upscaling <paramref name="renderWidth"/> × <paramref name="renderHeight"/>
-    /// (the most a frame renders) to the display size, the output in <paramref name="outputFormat"/> (DXGI, with
-    /// <paramref name="ffxOutputFormat"/> its FFX surface format). <paramref name="flags"/>: Fsr4.Create*. Throws with
-    /// what failed; nothing is left behind then.</summary>
+    /// (the most a frame renders) to the display size, the output in <paramref name="outputFormat"/> (DXGI, one
+    /// <see cref="FfxFormat"/> knows). <paramref name="flags"/>: Fsr4.Create*. Throws with what failed; nothing is left
+    /// behind then.</summary>
     public static Pass* Create(nint device11, uint renderWidth, uint renderHeight, uint displayWidth, uint displayHeight,
         uint outputFormat, uint flags)
     {
         if (Fsr4.Load() is { } error)
             throw new InvalidOperationException(error);
         var p = (Pass*)NativeMemory.AllocZeroed((nuint)sizeof(Pass));
+        p->FfxOutputFormat = FfxFormat(outputFormat);
         (p->RenderWidth, p->RenderHeight, p->DisplayWidth, p->DisplayHeight) = (renderWidth, renderHeight, displayWidth, displayHeight);
         try
         {
             var d = p->Device = D3D12.CreateDevice(device11);
             var dv = D3D12.Vtbl(d);
-            var queueDesc = stackalloc uint[4] { D3D12.ListDirect, 0, 0, 0 };
+            var queueDesc = stackalloc uint[4] { D3D12.ListDirect, 0, 0, 0 };   // a compute queue measured no faster
             var iid = D3D12.IidQueue;
             D3D12.Check(((delegate* unmanaged<nint, uint*, Guid*, nint*, int>)dv[8])(d, queueDesc, &iid, &p->Queue), "CreateCommandQueue");
             iid = D3D12.IidAllocator;
@@ -100,11 +107,8 @@ internal static unsafe class Fsr4Pass
             D3D12.Check(((delegate* unmanaged<nint, uint, void*, void**, int>)D3D12.Vtbl(p->Readback)[8])(p->Readback, 0, null, &mapped), "Map");
             p->Timestamps = (ulong*)mapped;
             ulong frequency = 0;
-            ((delegate* unmanaged<nint, ulong*, int>)D3D12.Vtbl(p->Queue)[16])(p->Queue, &frequency);
+            ((delegate* unmanaged<nint, ulong*, int>)D3D12.Vtbl(p->Queue)[16])(p->Queue, &frequency);   // GetTimestampFrequency
             p->TimestampFrequency = frequency;
-            var outputDesc = stackalloc ulong[7];
-            ((delegate* unmanaged<nint, void*, void*>)D3D12.Vtbl(p->Output)[10])(p->Output, outputDesc);
-            p->ResourceFlags = *(uint*)((byte*)outputDesc + 48);
 
             p->Context = Fsr4.CreateContext(d, flags, renderWidth, renderHeight, displayWidth, displayHeight, out var code);
             if (p->Context == 0)
@@ -122,17 +126,16 @@ internal static unsafe class Fsr4Pass
     /// Render thread, inside a callback, after the D3D11 side wrote the inputs (top-left renderWidth × renderHeight of
     /// <paramref name="desc"/>): records FSR 4 into the command list and queues D3D11 signal → D3D12 wait, upscale,
     /// signal → D3D11 wait, so later D3D11 commands see the output. Fills in the command list and the resources of
-    /// <paramref name="desc"/> (output in <paramref name="ffxOutputFormat"/>); the caller sets the rest. Changes no
-    /// D3D11 bindings. False after a failure (<see cref="Pass.Failed"/>); nothing is submitted then.
+    /// <paramref name="desc"/>; the caller sets the rest. Changes no D3D11 bindings. False after a failure (<see cref="Pass.Failed"/>); nothing is submitted then.
     /// </summary>
-    public static bool Run(Pass* p, nint context11, Fsr4.DispatchUpscale* desc, uint ffxOutputFormat)
+    public static bool Run(Pass* p, nint context11, Fsr4.DispatchUpscale* desc)
     {
         if (p->Failed != 0)
             return false;
         var slot = (int)(p->Frames % Allocators);
         var allocator = (&p->Allocator0)[slot];
         // that allocator's list ran five frames ago and D3D11 has waited for it since; only a GPU far behind still has it
-        var completed = (delegate* unmanaged<nint, ulong>)D3D12.Vtbl(p->Fence)[8];
+        var completed = (delegate* unmanaged<nint, ulong>)D3D12.Vtbl(p->Fence)[8];   // GetCompletedValue
         var until = Environment.TickCount64 + 100;
         while (completed(p->Fence) < p->AllocatorDone[slot])
         {
@@ -151,12 +154,12 @@ internal static unsafe class Fsr4Pass
             }
         }
 
-        var hr = ((delegate* unmanaged<nint, int>)D3D12.Vtbl(allocator)[8])(allocator);
+        var hr = ((delegate* unmanaged<nint, int>)D3D12.Vtbl(allocator)[8])(allocator);   // allocator Reset
         if (hr < 0)
             return Fail(p, hr);
         var l = p->List;
         var lv = D3D12.Vtbl(l);
-        hr = ((delegate* unmanaged<nint, nint, nint, int>)lv[10])(l, allocator, 0);
+        hr = ((delegate* unmanaged<nint, nint, nint, int>)lv[10])(l, allocator, 0);   // list Reset
         if (hr < 0)
             return Fail(p, hr);
 
@@ -170,20 +173,20 @@ internal static unsafe class Fsr4Pass
         desc->Color = Fsr4.Resource.Texture(p->Color, Fsr4.FormatRgba16F, p->RenderWidth, p->RenderHeight, false);
         desc->Depth = Fsr4.Resource.Texture(p->Depth, Fsr4.FormatR32F, p->RenderWidth, p->RenderHeight, false);
         desc->MotionVectors = Fsr4.Resource.Texture(p->Motion, Fsr4.FormatRg16F, p->RenderWidth, p->RenderHeight, false);
-        desc->Output = Fsr4.Resource.Texture(p->Output, ffxOutputFormat, p->DisplayWidth, p->DisplayHeight, true);
+        desc->Output = Fsr4.Resource.Texture(p->Output, p->FfxOutputFormat, p->DisplayWidth, p->DisplayHeight, true);
         var code = Fsr4.Dispatch(p->Context, desc);
 
         endQuery(l, p->QueryHeap, QueryTimestamp, (uint)slot * 2 + 1);
-        ((delegate* unmanaged<nint, nint, uint, uint, uint, nint, ulong, void>)lv[54])(
+        ((delegate* unmanaged<nint, nint, uint, uint, uint, nint, ulong, void>)lv[54])(   // ResolveQueryData
             l, p->QueryHeap, QueryTimestamp, (uint)slot * 2, 2, p->Readback, (ulong)slot * 16);
-        hr = ((delegate* unmanaged<nint, int>)lv[9])(l);
+        hr = ((delegate* unmanaged<nint, int>)lv[9])(l);   // Close
         if (code != 0)
             return Fail(p, 0x7F000000 | code);
         if (hr < 0)
             return Fail(p, hr);
 
-        var c4 = D3D12.Vtbl(p->Context11);
-        var qv = D3D12.Vtbl(p->Queue);
+        var c4 = D3D12.Vtbl(p->Context11);   // ID3D11DeviceContext4: 147 Signal, 148 Wait
+        var qv = D3D12.Vtbl(p->Queue);       // ID3D12CommandQueue: 10 ExecuteCommandLists, 14 Signal, 15 Wait
         ulong toD3D12 = p->Value + 1, toD3D11 = p->Value + 2;
         hr = ((delegate* unmanaged<nint, nint, ulong, int>)c4[147])(p->Context11, p->Fence11, toD3D12);
         if (hr < 0)

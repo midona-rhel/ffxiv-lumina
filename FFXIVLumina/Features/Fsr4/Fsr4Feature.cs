@@ -14,36 +14,27 @@ using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 namespace FFXIVLumina.Features.Fsr4;
 
 /// <summary>
-/// FSR 4 in place of the game's FSR 1, through the AMD driver (Native/Native.Fsr4.cs) on a D3D12 device next to the game's
-/// (Native/Fsr4Pass.cs). Runs while the game's upscaler is FSR; below 100% 3D resolution it upscales, at 100% it is
-/// FSR's native anti-aliasing (render size = output size; the game then ends stage D with a copy draw of RTM+0x258 to
-/// RTM+0x370 and has no upscale to switch off).
-/// - Jitter: the game jitters only for DLSS, never with FSR 1 (checked at every AA setting and scale). Just before
-///   RenderView records the main view, the jittered projection (Camera+0x50) gets FSR's Halton offset in M31 / M32;
-///   the previous projection the game keeps (+0xE0) then has last frame's. The game's velocity comes out without the
-///   jitter (its jitter delta is taken from the matrices): adding the delta back made a still image 4× noisier.
-/// - Input: all of stage D (bloom, tone map, colour filter, AA, FSR 1, the copy to RTM+0x370) is one sort key,
-///   0xCDFFFFFF, and the game's FSR 1 writes its display-size result back over RTM+0x258 and RTM+0x68, so nothing
-///   holds the render-size image by the end of it. After the main view is recorded, the game's dispatches and copies
-///   at that key after its last draw (FXAA, or the colour filter with edge smoothing off: FSR 1 and the copy of its
-///   result) become no-ops (<see cref="DisableGameUpscale"/>), which also saves their GPU time. Lumina's callback at
-///   0xCDFFFFFF runs after them (the engine's sort is stable), with the tone mapped render-size image in RTM+0x258.
-///   It packs that, the depth copy RTM+0x88 and velocity RTM+0x650 into the shared textures (fsr4pack.hlsl) and runs
-///   FSR 4.
-/// - Output: FSR 4 writes a texture of RTM+0x370's format; at E/0 + 1, before the UI, it is copied over RTM+0x370.
-/// Edge smoothing off is the better game setting: with FXAA, FSR 4 gets an image FXAA has already softened.
+/// Replaces the game's FSR 1 with FSR 4 from the AMD driver, while the game's upscaler is set to FSR.
+/// Below 100% 3D resolution it upscales; at 100% it is anti-aliasing only.
+/// - Jitter: the game doesn't jitter with FSR 1, so FSR's offset goes into the projection before the main view is
+///   recorded. The game's velocity already has the jitter removed.
+/// - Input: FSR 1 overwrites the render-size image, so its dispatches are turned into no-ops
+///   (<see cref="DisableGameUpscale"/>). Our callback runs after them, packs colour/depth/velocity and runs FSR 4.
+/// - Output: copied over the display image just before the UI draws.
+/// Turn edge smoothing off: with FXAA, FSR 4 gets an already blurred image.
 /// </summary>
 internal sealed unsafe class Fsr4Feature : Feature
 {
     private const string ShaderFile = "Fsr4/fsr4pack.hlsl";
     private const uint CaptureKey = 0xCDFFFFFF, Key = 0xCE000001;
 
-    // RenderTargetManager: the tone mapped image (after FXAA if on), the display image the UI draws on, depth
-    // copy, velocity, render size; Kernel::Texture: ID3D11Texture2D, SRV; Render::Camera: jittered projection
-    private const int RtmImage = 0x258, RtmDisplay = 0x370, RtmDepthCopy = 0x88, RtmVelocity = 0x650;
+    private const int RtmImage = 0x258;                       // tone mapped image, render size (after FXAA if on)
+    private const int RtmDisplay = 0x370;                     // display image the UI draws on
+    private const int RtmDepthCopy = 0x88;
+    private const int RtmVelocity = 0x650;
     private const int RtmRenderSize = 0x428;
-    private const int TextureD3D = 0x68, TextureSrv = 0x70;
-    private const int CamProj = 0x50;
+    private const int TextureD3D = 0x68, TextureSrv = 0x70;   // Kernel::Texture
+    private const int CamProj = 0x50;                         // Render::Camera, jittered projection
     private const byte UpscalerFsr = 1;
 
     private const int RetireFrames = 4;
@@ -72,12 +63,12 @@ internal sealed unsafe class Fsr4Feature : Feature
     {
         public Block* Block;
         public KernelTexture* Color, Depth, Velocity, Display;   // D3D views read in the callback (resizes re-create them)
-        public uint FfxOutputFormat;
         public PackConstants Pack;
         public Native.Fsr4.DispatchUpscale Dispatch;
     }
 
     private static long lastCpuTicks;   // render thread → main
+    private static readonly List<nint> UpscaleCommands = new();   // DisableGameUpscale, main thread
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
@@ -91,7 +82,6 @@ internal sealed unsafe class Fsr4Feature : Feature
     private bool jitterOn, reset = true;
     private (uint W, uint H) render;
     private (float X, float Y) jitter;
-    private object? formats;
 
     public Fsr4Feature(FeatureManager manager, IPluginLog log)
     {
@@ -118,9 +108,7 @@ internal sealed unsafe class Fsr4Feature : Feature
         appliedM31M32 = AppliedJitter(),
         fenceValue = block == null ? 0 : block->Pass->Value,
         d3d12GpuMs = block == null ? 0 : Math.Round(block->Pass->GpuMilliseconds, 3),
-        outputResourceFlags = block == null ? null : $"0x{block->Pass->ResourceFlags:X}",
         failed = block == null || block->Pass->Failed == 0 ? null : $"0x{block->Pass->Failed:X8}",
-        formats,
         cpuMicroseconds,
     };
 
@@ -133,13 +121,11 @@ internal sealed unsafe class Fsr4Feature : Feature
             return "device not ready";
         state = "waiting for the first frame";
         reset = true;
-        RenderHook.BeforeMainView += Jitter;
         return null;
     }
 
     protected override void OnDisable()
     {
-        RenderHook.BeforeMainView -= Jitter;
         jitterOn = false;
         build.Cancel();
         pending = failed = null;
@@ -174,9 +160,9 @@ internal sealed unsafe class Fsr4Feature : Feature
 
     // ---- main thread: jitter, then recording ----
 
-    /// <summary>RenderHook.BeforeMainView: this frame's Halton offset into the jittered projection, while FSR 4 ran
-    /// last frame (the game has no jitter of its own with FSR 1, so M31 / M32 are 0 before this).</summary>
-    private void Jitter()
+    /// <summary>This frame's Halton offset into the jittered projection, while FSR 4 ran last frame (the game has no
+    /// jitter of its own with FSR 1, so M31 / M32 are 0 before this).</summary>
+    public override void BeforeMainView()
     {
         if (!jitterOn || render.W == 0 || block == null)
             return;
@@ -240,20 +226,9 @@ internal sealed unsafe class Fsr4Feature : Feature
             state = "waiting for the render targets";
             return;
         }
-        var (outputFormat, outputW, outputH) = Describe(D3D(display));
-        formats = new
-        {
-            inputDxgi = Describe(D3D(color)).Format, displayDxgi = outputFormat, displaySize = $"{outputW}x{outputH}",
-        };
-        var ffxOutput = outputFormat switch
-        {
-            Fsr4Pass.FormatColor => Native.Fsr4.FormatRgba16F,
-            28 => Native.Fsr4.FormatRgba8Unorm,
-            24 => Native.Fsr4.FormatRgb10A2Unorm,
-            87 => Native.Fsr4.FormatBgra8Unorm,
-            _ => 0u,
-        };
-        if (ffxOutput == 0)
+        var displayDesc = D3D11.GetDesc(D3D(display));
+        uint outputFormat = displayDesc.Format, outputW = displayDesc.Width, outputH = displayDesc.Height;
+        if (Fsr4Pass.FfxFormat(outputFormat) == 0)
         {
             state = $"the display image is DXGI format {outputFormat}, which FSR 4 cannot write here";
             return;
@@ -304,7 +279,7 @@ internal sealed unsafe class Fsr4Feature : Feature
         var far = m33 == 0 ? 1e6f : MathF.Abs(m43 / m33);
         var arg = new Arg
         {
-            Block = block, Color = color, Depth = depth, Velocity = velocity, Display = display, FfxOutputFormat = ffxOutput,
+            Block = block, Color = color, Depth = depth, Velocity = velocity, Display = display,
             Pack = new PackConstants { Width = renderW, Height = renderH },
             Dispatch = new Native.Fsr4.DispatchUpscale
             {
@@ -332,12 +307,10 @@ internal sealed unsafe class Fsr4Feature : Feature
     }
 
     /// <summary>
-    /// Turns the game's dispatches and copies at <see cref="CaptureKey"/> that come after its last draw there into
-    /// no-ops (type 10: ExecuteCommands 0x140234B10 jumps from it straight to the next command, table 0x1402355F8), in
-    /// the main view's recorded entries; how many. The entries (Context::PushBackCommand
-    /// 0x140240CD0, GatherCommands 0x14023BEB0): per view at Ctx + view × 24 + 0x18 the first chunk, + 0x20 the
-    /// write position, + 0x2C the chunk count; a chunk is 0x4000 bytes of 16-byte {u32 key, cmd*} entries, 0x3FF of
-    /// them, and at + 0x3FF0 the next chunk.
+    /// Turns the game's dispatches and copies at <see cref="CaptureKey"/> after its last draw there into no-ops
+    /// (command type 10, which the executor skips). Returns how many it changed.
+    /// Per view at ctx + view × 24: +0x18 first chunk, +0x20 write position, +0x2C chunk count. A chunk holds 0x3FF
+    /// 16-byte {u32 key, cmd*} entries, with the next chunk at +0x3FF0.
     /// </summary>
     private static int DisableGameUpscale(Context* ctx)
     {
@@ -346,8 +319,9 @@ internal sealed unsafe class Fsr4Feature : Feature
         var chunks = *(int*)(v + 0x14);
         if (head == null || write == null || chunks <= 0 || chunks > 4096)
             return 0;
-        var commands = new List<nint>();
-        var lastDraw = -1;
+        var commands = UpscaleCommands;   // dispatches and copies since the last draw at the key
+        commands.Clear();
+        var drawn = false;
         var chunk = head;
         for (var c = 0; c < chunks && chunk != null; c++)
         {
@@ -360,37 +334,27 @@ internal sealed unsafe class Fsr4Feature : Feature
                 if (*(uint*)e != CaptureKey || cmd == null)
                     continue;
                 if (*cmd == 5)   // Draw
-                    lastDraw = commands.Count;
-                commands.Add((nint)cmd);
+                {
+                    commands.Clear();
+                    drawn = true;
+                }
+                else if (*cmd is 8 or 9 or 11)   // Dispatch, DispatchIndirect, CopySubresourceRegion
+                    commands.Add((nint)cmd);
             }
             if (last)
                 break;
             chunk = *(byte**)(chunk + 0x3FF0);
         }
-        var disabled = 0;
-        for (var i = lastDraw + 1; lastDraw >= 0 && i < commands.Count; i++)
-        {
-            var type = (int*)commands[i];
-            if (*type is 8 or 9 or 11)   // Dispatch, DispatchIndirect, CopySubresourceRegion
-            {
-                *type = 10;
-                disabled++;
-            }
-        }
-        return disabled;
+        if (!drawn)
+            return 0;
+        foreach (var cmd in commands)
+            *(int*)cmd = 10;
+        return commands.Count;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && Srv(t) != 0;
     private static nint D3D(KernelTexture* t) => *(nint*)((byte*)t + TextureD3D);
     private static nint Srv(KernelTexture* t) => *(nint*)((byte*)t + TextureSrv);
-
-    /// <summary>ID3D11Texture2D::GetDesc (10): DXGI format and size.</summary>
-    private static (uint Format, uint Width, uint Height) Describe(nint texture)
-    {
-        var d = stackalloc uint[11];
-        ((delegate* unmanaged<nint, uint*, void>)(*(void***)texture)[10])(texture, d);
-        return (d[4], d[0], d[1]);
-    }
 
     // ---- building and releasing ----
 
@@ -498,8 +462,8 @@ internal sealed unsafe class Fsr4Feature : Feature
         nint color = Srv(a->Color), depth = Srv(a->Depth), velocity = Srv(a->Velocity), display = D3D(a->Display);
         if (ctx == 0 || color == 0 || depth == 0 || velocity == 0 || display == 0 || p->Failed != 0)
             return;
-        var (_, w, h) = Describe(display);
-        if (w < p->DisplayWidth || h < p->DisplayHeight || a->Pack.Width > p->RenderWidth || a->Pack.Height > p->RenderHeight)
+        var d = D3D11.GetDesc(display);
+        if (d.Width < p->DisplayWidth || d.Height < p->DisplayHeight || a->Pack.Width > p->RenderWidth || a->Pack.Height > p->RenderHeight)
             return;   // resized since recording
         var start = Stopwatch.GetTimestamp();
 
@@ -525,11 +489,11 @@ internal sealed unsafe class Fsr4Feature : Feature
             D3D11State.Restore(&saved, ctx);   // also unbinds the UAVs before D3D12 reads the textures
         }
 
-        Fsr4Pass.Run(p, ctx, &a->Dispatch, a->FfxOutputFormat);
+        Fsr4Pass.Run(p, ctx, &a->Dispatch);
         Volatile.Write(ref lastCpuTicks, Stopwatch.GetTimestamp() - start);
     }
 
-    /// <summary>At E/0 + 1: the output over the display image, after the game's (moved) copy to it.</summary>
+    /// <summary>Copies FSR 4's output over the display image, just before the UI draws.</summary>
     [UnmanagedCallersOnly]
     private static void Copy(void* argument)
     {
@@ -541,8 +505,8 @@ internal sealed unsafe class Fsr4Feature : Feature
             var display = D3D(a->Display);
             if (ctx == 0 || display == 0 || p->Failed != 0 || p->Frames == 0)
                 return;
-            var (_, w, h) = Describe(display);
-            if (w >= p->DisplayWidth && h >= p->DisplayHeight)
+            var d = D3D11.GetDesc(display);
+            if (d.Width >= p->DisplayWidth && d.Height >= p->DisplayHeight)
                 D3D11.CopyTopLeft(ctx, display, p->Output11, p->DisplayWidth, p->DisplayHeight);
         }
         catch (Exception e)
@@ -553,7 +517,6 @@ internal sealed unsafe class Fsr4Feature : Feature
 
     public override void Dispose()
     {
-        RenderHook.BeforeMainView -= Jitter;
         build.Dispose();
         Retire();
         var since = Environment.TickCount64 - lastRecordTick;
