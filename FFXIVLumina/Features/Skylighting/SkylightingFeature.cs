@@ -4,7 +4,6 @@ using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -55,17 +54,15 @@ internal sealed unsafe class SkylightingFeature : Feature
         public nint Update, Vs, Apply, Debug, BlendVisibility, BlendReplace, DepthOff, Rasterizer, Constants, DepthSampler;
     }
 
-    private const int PipelineObjects = 10;
-
     /// <summary>Probe storage, with vertical layers split across atlas rows.</summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct Targets
     {
-        public nint Probes, ProbesSrv, ProbesUav, OcclusionBackup, DebugDepth, DebugDepthSrv;
         public uint OcclusionWidth, OcclusionHeight;
+        public nint Probes, ProbesSrv, ProbesUav, OcclusionBackup, DebugDepth, DebugDepthSrv;
     }
 
-    private const int TargetObjects = 6;
+    private const int TargetHeader = 8;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Constants
@@ -96,18 +93,11 @@ internal sealed unsafe class SkylightingFeature : Feature
     }
 
 
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly GpuRetirement retired = new();
     private readonly RoofDepthCapture roof = new();
-    private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
-    private Pipeline* pipeline;
+    private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
-    private string? compiledSource;   // the source the pipeline was built, or is being built, from
-    private string? compileError;
     private string state = "";
     private int debugMode;
-    private long frame;
     private long lastRecordTick;
     private TopDownCapture? capture;
     private string? captureError;
@@ -128,10 +118,10 @@ internal sealed unsafe class SkylightingFeature : Feature
     private TopDownCapture.SkyShot debugShot;
     private bool haveShot, haveDebugShot;
 
-    public SkylightingFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
+        program = AddShaders<Pipeline>(ShaderFile, Build);
+        var manager = Host;
         manager.Profiler.Add("skylight", "C/3 Lumina skylighting", ParamsBindKey - 1, ParamsUnbindKey + 1);
         manager.Profiler.Add("skylight", "C/3 Lumina skylight probes", ProbesKey - 1, ProbesKey + 1);
         manager.Profiler.Add("skylight", "C/3 Lumina bed tile", 0xC30005E3, 0xC30005E5);
@@ -145,7 +135,6 @@ internal sealed unsafe class SkylightingFeature : Feature
     // into the game's own sky-visibility channel. Background only (the game's character composite has no such
     // channel).
     public override string Summary => "Darkens the sky's light under roofs, trees and overhangs.";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     public override string Status
     {
@@ -153,17 +142,17 @@ internal sealed unsafe class SkylightingFeature : Feature
         {
             if (!Enabled)
                 return "off";
-            if (pipeline == null)
-                return compileError == null ? "on; compiling the shaders" : $"on; shaders failed: {compileError}";
+            if (program.Current == null)
+                return program.Error == null ? "on; compiling the shaders" : $"on; shaders failed: {program.Error}";
             var text = $"on; {state}";
-            return compileError == null ? text : $"{text}; last recompile failed (old shaders kept): {compileError}";
+            return program.Error == null ? text : $"{text}; last recompile failed (old shaders kept): {program.Error}";
         }
     }
 
     public override object? DebugState => new
     {
         state,
-        compileError,
+        compileError = program.Error,
         captureError,
         debugMode,
         grid = haveGrid ? $"{gx},{gy},{gz}" : null,
@@ -188,8 +177,6 @@ internal sealed unsafe class SkylightingFeature : Feature
 
     protected override string? OnEnable()
     {
-        compiledSource = null;
-        compileError = null;
         haveGrid = false;
         haveShot = false;
         haveDebugShot = false;
@@ -203,78 +190,15 @@ internal sealed unsafe class SkylightingFeature : Feature
         shots = 0;
         state = "waiting for the first frame";
         capture = TopDownCapture.Acquire(out captureError);
-        if (capture == null)
-            return captureError;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            log.Error($"skylight: {e.Message}");
-            return FirstLine(e.Message);
-        }
-        return null;
+        return capture == null ? captureError : null;
     }
 
     protected override void OnDisable()
     {
-        build.Cancel();
-        Retire(ref pipeline);
-        Retire(ref targets);
-        compiledSource = null;
-        compileError = null;
+        Retire(ref targets, TargetHeader);
         haveGrid = false;
         haveShot = false;
         capture?.CancelSky();
-    }
-
-    public override void ShadersChanged()
-    {
-        if (!Enabled)
-            return;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            log.Error($"skylight: cannot read the shaders, keeping the previous ones: {e.Message}");
-        }
-    }
-
-    // compiles on a worker (PipelineBuild); the old pipeline, or none, is used until TakeBuild swaps the new one in
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        if (source == compiledSource)
-            return;
-        compiledSource = source;
-        var defines = manager.Defines.ToList();
-        var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => GpuRetirement.ReleaseBlock(b, PipelineObjects));
-    }
-
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            log.Error(pipeline == null ? $"skylight: shaders failed: {error}" : $"skylight: recompile failed, keeping the previous shaders: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            GpuRetirement.ReleaseBlock(built, PipelineObjects);
-            return;
-        }
-        Retire(ref pipeline);
-        pipeline = (Pipeline*)built;
-        compileError = null;
     }
 
     private static Vector3 MainCameraPosition(RenderCamera* camera)
@@ -303,13 +227,10 @@ internal sealed unsafe class SkylightingFeature : Feature
     /// <summary>Main thread, before the game's render update: the grid's next origin and the shots it needs.</summary>
     public override void Update()
     {
-        var nextDebugMode = manager.DebugMode(this, "SKYLIGHT_DEBUG");
+        var nextDebugMode = Host.DebugMode(this, "SKYLIGHT_DEBUG");
         if (nextDebugMode != debugMode)
             haveDebugShot = false;
         debugMode = nextDebugMode;
-        frame++;
-        TakeBuild();
-        retired.Collect(frame);
         var game = GameMain.Instance();
         var currentTerritory = game == null ? 0u : game->CurrentTerritoryTypeId;
         if (currentTerritory != 0 && currentTerritory != observedTerritory)
@@ -318,7 +239,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             observedTerritoryAt = Environment.TickCount64;
             initialLightingMilliseconds = 0;
         }
-        if (!Enabled || pipeline == null || capture == null)
+        if (!Enabled || program.Current == null || capture == null)
             return;
         capture.RenderMainRoof = roof.Enable();
         var m = Manager.Instance();
@@ -367,6 +288,7 @@ internal sealed unsafe class SkylightingFeature : Feature
 
     public override void Record(nint context)
     {
+        var pipeline = program.Current;
         if (pipeline == null || capture == null)
             return;
         capture.Record(context);
@@ -424,7 +346,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             {
                 var nextTargets = CreateTargets(aoAllocW, aoAllocH, targets);
                 resetPending |= targets == null;
-                Retire(ref targets);
+                Retire(ref targets, TargetHeader);
                 targets = nextTargets;
             }
             catch (Exception e)
@@ -494,7 +416,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             },
         };
         SetCapture(ref arg.Constants, s);
-        var bound = manager.Params.PushBind(context, ParamsBindKey) & manager.Params.PushBindCompute(context, ParamsBindKey);
+        var bound = Host.Params.PushBind(context, ParamsBindKey) & Host.Params.PushBindCompute(context, ParamsBindKey);
         var probesReady = bound && (!runUpdate || RenderHook.PushCallback(context, ProbesKey, &RunProbes, arg, resetState: true));
         if (probesReady && runUpdate)
         {
@@ -517,14 +439,14 @@ internal sealed unsafe class SkylightingFeature : Feature
         else if (addSample)
             capture.SkyPending++;
         var pushed = probesReady && (arg.Occlusion == null || PushOcclusionPass(context, arg));
-        manager.Params.PushUnbind(context, ParamsUnbindKey);
-        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
+        Host.Params.PushUnbind(context, ParamsUnbindKey);
+        Host.Params.PushUnbindCompute(context, ParamsUnbindKey);
         if (!bound || !pushed)
         {
             state = bound ? "command memory full" : "could not bind the tunables buffer (LuminaParams)";
             return;
         }
-        if (arg.SceneColour != null && manager.Params.PushBind(context, DebugParamsBindKey))
+        if (arg.SceneColour != null && Host.Params.PushBind(context, DebugParamsBindKey))
         {
             // Hold the depth and its projection together while inspecting the capture.
             var saveDebugShot = debugMode == 2 && !haveDebugShot && shot;
@@ -539,7 +461,7 @@ internal sealed unsafe class SkylightingFeature : Feature
                 debugShot = s;
                 haveDebugShot = true;
             }
-            manager.Params.PushUnbind(context, DebugParamsUnbindKey);
+            Host.Params.PushUnbind(context, DebugParamsUnbindKey);
         }
         state = $"{w}×{h}, probes {GridX}×{GridY}×{GridZ}, {shots} shots ({capture.SkyPending} pending)" +
                 (arg.Occlusion == null ? ", waiting for ambient occlusion" : "") +
@@ -750,89 +672,58 @@ internal sealed unsafe class SkylightingFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    private static nint Device3D()
+    // runs on a build worker: touches no feature or manager state
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
+        p->Update = s.Compute("CSUpdate", ("SKY_PASS", "1"));
+        p->Vs = s.Vertex("VSFull", ("SKY_PASS", "2"));
+        p->Apply = s.Pixel("PSApply", ("SKY_PASS", "2"));
+        p->Debug = s.Pixel("PSDebug", ("SKY_PASS", "3"));
 
-    // worker thread (PipelineBuild): touches no feature or manager state
-    private static Pipeline* Build(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
+        // The opaque composite uses AO red to attenuate ambient light.
+        var blend = new D3D11.BlendDesc
         {
-            p->Update = Shader(device, source, path, defines, 1, "CSUpdate", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Vs = Shader(device, source, path, defines, 2, "VSFull", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->Apply = Shader(device, source, path, defines, 2, "PSApply", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->Debug = Shader(device, source, path, defines, 3, "PSDebug", "ps_5_0", D3D11.CreatePixelShaderIndex);
-
-            // The opaque composite uses AO red to attenuate ambient light.
-            var blend = new D3D11.BlendDesc
+            Rt0 = new D3D11.RenderTargetBlendDesc
             {
-                Rt0 = new D3D11.RenderTargetBlendDesc
-                {
-                    BlendEnable = 1, SrcBlend = D3D11.BlendZero, DestBlend = D3D11.BlendSrcColor, BlendOp = D3D11.BlendOpAdd,
-                    SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendZero, BlendOpAlpha = D3D11.BlendOpAdd,
-                    WriteMask = 1,
-                },
-            };
-            p->BlendVisibility = Check(D3D11.CreateBlendState(device, blend, out var hr), hr, "CreateBlendState");
-            blend.Rt0 = new D3D11.RenderTargetBlendDesc
-            {
-                BlendEnable = 0, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendZero, BlendOp = D3D11.BlendOpAdd,
+                BlendEnable = 1, SrcBlend = D3D11.BlendZero, DestBlend = D3D11.BlendSrcColor, BlendOp = D3D11.BlendOpAdd,
                 SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendZero, BlendOpAlpha = D3D11.BlendOpAdd,
-                WriteMask = 0xF,
-            };
-            p->BlendReplace = Check(D3D11.CreateBlendState(device, blend, out hr), hr, "CreateBlendState");
-            var depth = new D3D11.DepthStencilDesc
-            {
-                DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
-                FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
-                BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
-            };
-            p->DepthOff = Check(D3D11.CreateDepthStencilState(device, depth, out hr), hr, "CreateDepthStencilState");
-            var raster = new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 };
-            p->Rasterizer = Check(D3D11.CreateRasterizerState(device, raster, out hr), hr, "CreateRasterizerState");
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(Constants), out hr), hr, "CreateBuffer");
-            p->DepthSampler = Check(D3D11Views.CreateLinearClampSampler(device, comparison: 7), 0,
-                "create skylight depth comparison sampler");
-            return p;
-        }
-        catch
+                WriteMask = 1,
+            },
+        };
+        p->BlendVisibility = s.Blend(blend);
+        blend.Rt0 = new D3D11.RenderTargetBlendDesc
         {
-            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
-            throw;
-        }
+            BlendEnable = 0, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendZero, BlendOp = D3D11.BlendOpAdd,
+            SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendZero, BlendOpAlpha = D3D11.BlendOpAdd,
+            WriteMask = 0xF,
+        };
+        p->BlendReplace = s.Blend(blend);
+        var depth = new D3D11.DepthStencilDesc
+        {
+            DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
+            FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
+            BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
+        };
+        p->DepthOff = s.DepthStencil(depth);
+        p->Rasterizer = s.Rasterizer(new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 });
+        p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
+        p->DepthSampler = Gpu.Check(D3D11Views.CreateLinearClampSampler(s.Device, comparison: 7), 0,
+            "create skylight depth comparison sampler");
     }
-
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> features, int pass,
-                               string entry, string target, int createIndex)
-    {
-        var defines = features.Append(("SKY_PASS", pass.ToString())).ToList();
-        var code = D3DCompiler.Compile(source, path, entry, target, defines, out var messages)
-                   ?? throw new InvalidOperationException($"{entry} (pass {pass}): {messages}");
-        return Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");
-    }
-
-    private static nint Check(nint created, int hr, string what) =>
-        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
 
     private static Targets* CreateTargets(uint aoWidth, uint aoHeight, Targets* previous)
     {
-        var device = Device3D();
+        var device = Gpu.Device();
         var t = (Targets*)NativeMemory.AllocZeroed((nuint)sizeof(Targets));
         try
         {
             if (previous == null)
             {
-                (t->Probes, t->ProbesSrv, t->ProbesUav) = Texture(device, GridX * AtlasLayersPerRow,
+                (t->Probes, t->ProbesSrv, t->ProbesUav) = Gpu.Texture(GridX * AtlasLayersPerRow,
                     GridZ * (GridY / AtlasLayersPerRow) * AtlasBands, DxgiR32Uint);
-                t->DebugDepth = Check(D3D11.CreateTexture2D(device, TopDownCapture.Resolution, TopDownCapture.Resolution,
+                t->DebugDepth = Gpu.Check(D3D11.CreateTexture2D(device, TopDownCapture.Resolution, TopDownCapture.Resolution,
                     DxgiR24G8Typeless, D3D11.BindShaderResource, out var captureHr), captureHr, "create debug depth");
-                t->DebugDepthSrv = Check(D3D11.CreateShaderResourceView(device, t->DebugDepth, out captureHr,
+                t->DebugDepthSrv = Gpu.Check(D3D11.CreateShaderResourceView(device, t->DebugDepth, out captureHr,
                     DxgiR24UnormX8Typeless), captureHr, "create debug depth view");
             }
             else
@@ -851,7 +742,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             }
             if (aoWidth != 0 && aoHeight != 0)
             {
-                t->OcclusionBackup = Check(D3D11.CreateTexture2D(device, aoWidth, aoHeight, D3D11.FormatB8G8R8A8Unorm, 0, out var hr),
+                t->OcclusionBackup = Gpu.Check(D3D11.CreateTexture2D(device, aoWidth, aoHeight, D3D11.FormatB8G8R8A8Unorm, 0, out var hr),
                                            hr, "create ambient occlusion backup");
                 t->OcclusionWidth = aoWidth;
                 t->OcclusionHeight = aoHeight;
@@ -860,54 +751,14 @@ internal sealed unsafe class SkylightingFeature : Feature
         }
         catch
         {
-            GpuRetirement.ReleaseBlock((nint)t, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Targets>(TargetHeader), TargetHeader);
             throw;
         }
     }
 
-    private static (nint Texture, nint Srv, nint Uav) Texture(nint device, uint width, uint height, uint format)
-    {
-        var texture = D3D11.CreateTexture2D(device, width, height, format,
-                                            D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out var hr);
-        if (texture == 0)
-            throw new InvalidOperationException($"CreateTexture2D {width}×{height} format {format}: hr 0x{hr:X8}");
-        var srv = D3D11.CreateShaderResourceView(device, texture, out hr);
-        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, texture, out hr);
-        if (srv == 0 || uav == 0)
-        {
-            D3DCompiler.Release(srv);
-            D3DCompiler.Release(texture);
-            throw new InvalidOperationException($"views of a {width}×{height} format {format} texture: hr 0x{hr:X8}");
-        }
-        return (texture, srv, uav);
-    }
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add((nint)p, PipelineObjects, frame);
-        p = null;
-    }
-
-    private void Retire(ref Targets* t)
-    {
-        if (t != null)
-            retired.Add((nint)t, TargetObjects, frame);
-        t = null;
-    }
-
-    private static string FirstLine(string text)
-    {
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
-    }
-
     public override void Dispose()
     {
-        build.Dispose();
-        Retire(ref pipeline);
-        Retire(ref targets);
-        retired.Drain(lastRecordTick);
+        Retire(ref targets, TargetHeader);
         roof.Dispose();
         TopDownCapture.DisposeShared();
     }
