@@ -6,15 +6,19 @@ using FFXIVLumina.Native;
 
 namespace FFXIVLumina.Core;
 
-/// <summary>
-/// Puts our shaders in place of some of the game's: the D3D object slot (+0x60) of a game Kernel shader points at ours,
-/// so the game's draws, targets, states and constants stay and only the per-pixel work changes. Made with
-/// Feature.SwapGameShaders, which puts everything back when the feature is disposed. Main thread only.
-/// References: a slot holding ours owns one reference to it (taken when put in, retired when taken out), because the
-/// game releases what a slot holds when it frees the shader; while ours is in, we own the game original's reference.
-/// The game can unload and reload shaders (a graphics setting change): such a shader is forgotten without touching its
-/// memory (<see cref="Refresh"/>, also done by <see cref="Apply"/> and <see cref="Restore"/>).
-/// </summary>
+/// <summary>Runs our shaders in place of some of the game's, without changing anything else the game draws.</summary>
+/// <remarks>
+/// Create one with Feature.SwapGameShaders. Main thread only.
+/// <list type="bullet">
+/// <item>Each game shader holds a pointer to its D3D object. We point it at ours instead. The game's draws, targets,
+/// states and constants stay the same.</item>
+/// <item>While ours is in place, we hold an extra reference to it, because the game releases that object when it frees
+/// the shader. We also keep the game's original alive.</item>
+/// <item>The game can unload or reload its shaders, for example after a graphics setting change. Such a shader is
+/// forgotten without touching its memory.</item>
+/// <item>The game's shaders are put back when the feature is disposed.</item>
+/// </list>
+/// </remarks>
 internal sealed unsafe class GameShaderSwap
 {
     private readonly Feature owner;
@@ -31,14 +35,14 @@ internal sealed unsafe class GameShaderSwap
         this.dxbcSize = dxbcSize;
     }
 
-    /// <summary>How many game shaders hold ours.</summary>
+    /// <summary>How many game shaders run ours right now.</summary>
     public int Count => swapped.Count;
 
-    /// <summary>Why the last <see cref="Put"/> left a shader alone, or null.</summary>
+    /// <summary>Why the last <see cref="Put"/> left a shader alone, or null if it did not.</summary>
     public string? Problem { get; private set; }
 
-    /// <summary>For .shcd files: puts <paramref name="pick"/>(file name) in every loaded one (0: the game's own back).
-    /// Returns how many hold ours.</summary>
+    /// <summary>Swaps each loaded .shcd shader for the shader <paramref name="pick"/> returns for its file name.</summary>
+    /// <remarks>When <paramref name="pick"/> returns 0, the game's own shader goes back. Returns how many run ours.</remarks>
     public int Apply(Func<string, nint> pick)
     {
         Problem = null;
@@ -49,7 +53,7 @@ internal sealed unsafe class GameShaderSwap
         return swapped.Count;
     }
 
-    /// <summary>Forgets the shaders the game has unloaded or reloaded since; returns the loaded ones.</summary>
+    /// <summary>Forgets shaders the game has unloaded or reloaded, and returns the ones that are loaded.</summary>
     public HashSet<nint> Refresh()
     {
         var live = Loaded();
@@ -57,8 +61,8 @@ internal sealed unsafe class GameShaderSwap
         return live;
     }
 
-    /// <summary>Puts <paramref name="ours"/> in a loaded game shader (0: the game's own back); false when left alone
-    /// (the slot holds something unexpected, or a different build of the shader).</summary>
+    /// <summary>Runs <paramref name="ours"/> in place of one loaded game shader. Pass 0 to put the game's own back.</summary>
+    /// <remarks>Returns false if the game shader was left alone, because it is not the one we expect.</remarks>
     public bool Put(nint kernel, nint ours, string? what = null)
     {
         var slot = (nint*)(kernel + KernelOffsets.PixelShaderDirectXObject);
@@ -121,8 +125,8 @@ internal sealed unsafe class GameShaderSwap
     private HashSet<nint> Loaded() =>
         loaded != null ? loaded() : ShcdShaders.Find(names).Select(f => f.Shader).ToHashSet();
 
-    // unloaded (its memory is not touched), or reloaded at the same address (the slot holds the game's again): the
-    // game released the slot's reference to ours; the original's is ours to drop
+    // A shader that is no longer loaded, or no longer points at ours, was freed or reloaded by the game. The game has
+    // already released its reference to ours. We still hold one to the original, so we release that.
     private void Forget(HashSet<nint> live)
     {
         foreach (var kernel in swapped.Keys.ToList())

@@ -10,8 +10,8 @@ namespace FFXIVLumina.Features.Rain;
 /// WeatherRenderer, spliced at C/B/0xFFFFFF) draws with get a shader that discards
 /// (Kernel::PixelShader +0x60 swapped, as the Fog feature does with Fog_GU). Only the variants seen drawn in view 0x56
 /// while it rains are swapped; the draws stay (their vertex work remains, their pixels are dropped).
-/// Before a slot is touched, the kernel shader must still be in the resident weather.shpk's PS vector (a graphics
-/// setting change reloads packages; GameShaderSwap forgets a reloaded one's shaders). Main thread only.
+/// Only shaders of the weather.shpk that is loaded right now are touched. GameShaderSwap forgets the old ones when a
+/// graphics setting change reloads it. Main thread only.
 /// </summary>
 internal sealed unsafe class GameRainSwitch(Feature owner)
 {
@@ -20,11 +20,11 @@ internal sealed unsafe class GameRainSwitch(Feature owner)
     private readonly GameShaderSwap swap = owner.SwapGameShaders(ResidentShaders);
     private nint discard;
 
-    /// <summary>True while something is swapped (Update must keep being called).</summary>
+    /// <summary>True while any game shader runs ours. Keep calling Update while it is.</summary>
     public bool Busy => swap.Count > 0;
     public string State { get; private set; } = "off";
 
-    /// <summary>Our discard shader (one reference taken here; retired when replaced or disposed).</summary>
+    /// <summary>Sets the shader that hides the rain. This keeps its own reference, freed when replaced or disposed.</summary>
     public void SetShader(nint shader)
     {
         if (shader == discard)

@@ -105,8 +105,8 @@ internal sealed unsafe class FogFeature : Feature
     private static string[] Format(Vector4[] v) =>
         System.Array.ConvertAll(v, p => $"{p.X:G5} {p.Y:G5} {p.Z:G5} {p.W:G5}");
 
-    // fog.hlsl is built on a worker (the game's fog until then); Check swaps it in on the main thread, since this can run
-    // on the load worker
+    // fog.hlsl is built on a worker thread, and the game's fog stays until it is ready. Check swaps it in later on the
+    // main thread, because this can run on Dalamud's load thread.
     protected override string? OnEnable()
     {
         volume.Compile();   // on failure the fog runs without it (its state says why)
