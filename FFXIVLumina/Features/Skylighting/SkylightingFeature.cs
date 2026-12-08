@@ -37,13 +37,13 @@ internal sealed unsafe class SkylightingFeature : Feature
 
     // Keep GRID, CELL, NEAR_GRID and NEAR_CELL in skylighting.hlsl in sync with these values.
     // - The far grid covers a large area with coarse cells.
-    // - The near grid follows the player with cells half as large, so small details like eaves stay sharp.
+    // - The near grid follows the player with cells half as wide, so small details like eaves stay sharp.
     public const int GridX = 128, GridY = 128, GridZ = 128;
-    public const int NearGridX = 128, NearGridY = 64, NearGridZ = 128;
+    public const int NearGridX = 128, NearGridY = 32, NearGridZ = 128;
     private const int AtlasLayersPerRow = 32;
     private const int AtlasBands = 7;
     public static readonly Vector3 CellSize = new(3f, 2f, 3f);
-    public static readonly Vector3 NearCellSize = new(1.5f, 1f, 1.5f);
+    public static readonly Vector3 NearCellSize = new(1.5f, 2f, 1.5f);
     private const float MoveDistance = 18f;
     private const float CameraAnchorDistance = 30f;
     private const int ProbeFadeMilliseconds = 350;

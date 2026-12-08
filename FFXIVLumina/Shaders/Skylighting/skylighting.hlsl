@@ -14,16 +14,17 @@
 
 // Match the grid dimensions and spacing in SkylightingFeature.
 // - The far grid covers a large area with coarse cells.
-// - The near grid sits around the player with cells half as large, for small details like eaves.
+// - The near grid sits around the player with cells half as wide, for small details like eaves.
+// - Its cells stay 2 yalms tall. Shorter cells put probes right on the ground, where they see the ground itself and go dark.
 static const int3 GRID = int3(128, 128, 128);
-static const int3 NEAR_GRID = int3(128, 64, 128);
+static const int3 NEAR_GRID = int3(128, 32, 128);
 static const int ATLAS_LAYERS_PER_ROW = 32;
 static const int PUBLISHED = 0;
 static const int PREVIOUS = 2;
 static const int WORKING = 4;
 static const int SAMPLE_COUNT = 6;
 static const float3 CELL = float3(3.0, 2.0, 3.0);
-static const float3 NEAR_CELL = float3(1.5, 1.0, 1.5);
+static const float3 NEAR_CELL = float3(1.5, 2.0, 1.5);
 static const float WARMUP_SAMPLES = 20.0;
 static const float BIAS = 0.6;            // yalms: a probe this close behind the captured surface still counts as seeing
 static const float MAX_DEPTH = 4000.0;    // view depth beyond this is sky
