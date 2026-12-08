@@ -48,8 +48,7 @@ public sealed partial class Plugin : IDalamudPlugin
     {
         try
         {
-            config = ConfigStore.Load(PluginInterface.GetPluginConfigDirectory(), PluginInterface.ConfigFile.FullName, Log);
-            config.Migrate();
+            config = ConfigStore.Load(PluginInterface.GetPluginConfigDirectory(), Log);
             features = new FeatureManager(config, SaveConfig,
                 Path.Combine(PluginInterface.AssemblyLocation.DirectoryName!, "Shaders"), Log);
             features.Add(
