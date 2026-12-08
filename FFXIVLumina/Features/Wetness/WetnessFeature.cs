@@ -540,12 +540,14 @@ internal sealed unsafe class WetnessFeature : Feature
         if (!moved && frame % SpreadEvery == 0)
             flags |= 1;
 
-        // roof map: the rain feature's while it rains, the shared capture's afterwards (same texture)
+        // roof map: the rain feature's while it rains, the shared capture's afterwards (same texture). Rain's copy is
+        // used only while it is still the capture's current map: if Rain stopped updating it, a zone change frees the
+        // old map a second later
         var shared = RainFeature.Shared;
         var bed = TopDownCapture.Shared?.Bed ?? default;
         nint bedSrv = 0;
         var bedTransform = Vector4.Zero;
-        if (shared.Intensity > 0 && shared.OcclusionReady && shared.OcclusionSrv != 0)
+        if (shared.Intensity > 0 && shared.OcclusionReady && shared.OcclusionSrv != 0 && shared.OcclusionSrv == bed.Srv)
             (bedSrv, bedTransform) = (shared.OcclusionSrv, shared.OcclusionTransform);
         else if (bed.Ready && bed.Srv != 0)
             (bedSrv, bedTransform) = (bed.Srv, bed.Transform);
