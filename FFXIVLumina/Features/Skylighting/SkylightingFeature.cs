@@ -39,7 +39,7 @@ internal sealed unsafe class SkylightingFeature : Feature
     // - The far grid covers a large area with coarse cells.
     // - The near grid follows the player with cells half as wide, so small details like eaves stay sharp.
     public const int GridX = 128, GridY = 128, GridZ = 128;
-    public const int NearGridX = 128, NearGridY = 32, NearGridZ = 128;
+    public const int NearGridX = 128, NearGridY = 64, NearGridZ = 128;
     private const int AtlasLayersPerRow = 32;
     private const int AtlasBands = 7;
     public static readonly Vector3 CellSize = new(3f, 2f, 3f);

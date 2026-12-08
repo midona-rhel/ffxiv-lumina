@@ -17,7 +17,7 @@
 // - The near grid sits around the player with cells half as wide, for small details like eaves.
 // - Its cells stay 2 yalms tall. Shorter cells put probes right on the ground, where they see the ground itself and go dark.
 static const int3 GRID = int3(128, 128, 128);
-static const int3 NEAR_GRID = int3(128, 32, 128);
+static const int3 NEAR_GRID = int3(128, 64, 128);
 static const int ATLAS_LAYERS_PER_ROW = 32;
 static const int PUBLISHED = 0;
 static const int PREVIOUS = 2;
@@ -25,6 +25,7 @@ static const int WORKING = 4;
 static const int SAMPLE_COUNT = 6;
 static const float3 CELL = float3(3.0, 2.0, 3.0);
 static const float3 NEAR_CELL = float3(1.5, 2.0, 1.5);
+static const float NEAR_SKIP = 18.0;   // yalms: matches MoveDistance in SkylightingFeature
 static const float WARMUP_SAMPLES = 20.0;
 static const float BIAS = 0.6;            // yalms: a probe this close behind the captured surface still counts as seeing
 static const float MAX_DEPTH = 4000.0;    // view depth beyond this is sky
@@ -332,6 +333,8 @@ float SkyVisibility(float3 p, float3 n)
 
     // Near the player, use the finer grid instead.
     // - It fades into the far grid before its own edge, so there is no visible seam.
+    // - Its outer 18 yalms are skipped. When the grid moves, probes there are new and stay empty until the next
+    //   batch of captures finishes. Using them would flash a bright band ahead of the player.
     float4 nearC;
     float3 nearG;
     float nearSum = SampleGrid(tNearProbes, NEAR_GRID, NEAR_CELL, g_NearOrigin.xyz, p, n,
@@ -339,7 +342,8 @@ float SkyVisibility(float3 p, float3 n)
     if (nearSum >= 1e-4)
     {
         float3 nearEdge = min(nearG - g_NearOrigin.xyz, g_NearOrigin.xyz + NEAR_GRID - 1 - nearG) * NEAR_CELL;
-        float nearBlend = smoothstep(0.0, 1.0, min(min(nearEdge.x, nearEdge.z) / 24.0, nearEdge.y / 8.0));
+        float nearBlend = smoothstep(NEAR_SKIP, NEAR_SKIP + 24.0, min(nearEdge.x, nearEdge.z))
+                        * smoothstep(NEAR_SKIP, NEAR_SKIP + 8.0, nearEdge.y);
         c = lerp(c, nearC / nearSum, nearBlend);
     }
     return lerp(1.0, Visibility(c, n), fade);
