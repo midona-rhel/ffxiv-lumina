@@ -1,6 +1,7 @@
 // Checks Native/D3D12.cs without the game: a D3D11 device and texture, the image through the D3D12 pass and back
 // (inverted, then inverted again), read back and compared. D3D_DEBUG=1 turns on the D3D11 debug layer.
 // dotnet run -c Release -- ../../FFXIVLumina/Shaders/D3D12Interop/invert.hlsl
+// dotnet run -c Release -- fsr4    the same 0.25 image through FSR 4 (Native/Fsr4Pass.cs) at 2x: output must stay 0.25
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -22,6 +23,32 @@ unsafe
     {
         var init = stackalloc nint[2] { (nint)p, (nint)(W * 8) };
         Check(((delegate* unmanaged<nint, uint*, nint*, nint*, int>)V(dev)[5])(dev, desc, init, &tex), "CreateTexture2D");
+    }
+
+    if (args[0] == "fsr4")
+    {
+        var pass = Fsr4Pass.Create(dev, W, H, W * 2, H * 2, Rgba16F, Fsr4.CreateDepthInverted);
+        Console.WriteLine($"FSR 4 context created: {Fsr4.Version}");
+        for (var f = 0; f < 30; f++)
+        {
+            D3D11.CopyTopLeft(ctx, pass->Color11, tex, W, H);
+            var (jx, jy) = Fsr4.Jitter(f, W, W * 2);
+            var d = new Fsr4.DispatchUpscale
+            {
+                JitterX = jx, JitterY = jy, MotionVectorScaleX = W, MotionVectorScaleY = H, RenderWidth = W, RenderHeight = H,
+                UpscaleWidth = W * 2, UpscaleHeight = H * 2, FrameTimeDelta = 16.7f, PreExposure = 1, Reset = (byte)(f == 0 ? 1 : 0),
+                CameraNear = 0.1f, CameraFar = 1000, CameraFovAngleVertical = 1, ViewSpaceToMetersFactor = 1,
+            };
+            if (!Fsr4Pass.Run(pass, ctx, &d, Fsr4.FormatRgba16F))
+                throw new Exception($"frame {f}: Run failed 0x{pass->Failed:X8}");
+        }
+        Read(dev, ctx, pass->Output11, W * 2, H * 2, out var px, out var bad);
+        Console.WriteLine($"FSR 4 output pixel(0,0) {px}, {bad} pixels off 0.25 by > 0.02; fence {pass->Value}");
+        DumpMessages(dev);
+        Fsr4Pass.Release(pass);
+        Fsr4.Unload();
+        Console.WriteLine(bad == 0 ? "released; PASS" : "FAIL");
+        return;
     }
 
     var source = File.ReadAllText(args[0]);
@@ -65,6 +92,29 @@ unsafe
         Console.WriteLine($"{what}: pixel(0,0) rgb {first} a {alpha}, want {want}; {bad} wrong channels, fence {s->Value}");
         if (bad != 0) throw new Exception("FAIL");
     }
+}
+
+static unsafe void Read(nint dev, nint ctx, nint tex, uint w, uint h, out string first, out int bad)
+{
+    var desc = stackalloc uint[11] { w, h, 1, 1, 10, 1, 0, 3, 0, 0x20000, 0 };   // STAGING RGBA16F, CPU read
+    nint staging = 0;
+    Check(((delegate* unmanaged<nint, uint*, void*, nint*, int>)V(dev)[5])(dev, desc, null, &staging), "staging");
+    D3D11.CopyTopLeft(ctx, staging, tex, w, h);
+    var mapped = stackalloc nint[2];
+    Check(((delegate* unmanaged<nint, nint, uint, uint, uint, nint*, int>)V(ctx)[14])(ctx, staging, 0, 1, 0, mapped), "Map");
+    bad = 0;
+    first = "";
+    for (var y = 0; y < h; y++)
+    {
+        var row = (Half*)(mapped[0] + y * (int)(uint)mapped[1]);
+        for (var x = 0; x < w; x++)
+        {
+            if (x == 0 && y == 0) first = $"{(float)row[0]} {(float)row[1]} {(float)row[2]}";
+            for (var c = 0; c < 3; c++) if (Math.Abs((float)row[x * 4 + c] - 0.25f) > 0.02f) { bad++; break; }
+        }
+    }
+    ((delegate* unmanaged<nint, nint, uint, void>)V(ctx)[15])(ctx, staging, 0);
+    D3DCompiler.Release(staging);
 }
 
 static unsafe void DumpMessages(nint dev)

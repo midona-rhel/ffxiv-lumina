@@ -1,0 +1,524 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
+using FFXIVLumina.Core;
+using FFXIVLumina.Native;
+using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+
+namespace FFXIVLumina.Features.Fsr4;
+
+/// <summary>
+/// FSR 4 in place of the game's FSR 1, through the AMD driver (Native/Native.Fsr4.cs) on a D3D12 device next to the game's
+/// (Native/Fsr4Pass.cs). Runs while the game's upscaler is FSR and its 3D resolution is below 100%, so the game renders
+/// at the lower size; the game's own FSR 1 still runs, its result is overwritten.
+/// - Jitter: the game jitters only for DLSS, never with FSR 1 (checked at every AA setting and scale). Just before
+///   RenderView records the main view, the jittered projection (Camera+0x50) gets FSR's Halton offset in M31 / M32;
+///   the previous projection the game keeps (+0xE0) then has last frame's, so its velocity carries the jitter delta,
+///   which fsr4pack.hlsl removes.
+/// - Inputs at E/0 + 1 (after the game's upscale and its copy to RTM+0x370, before the UI): the game's FSR 1 input
+///   (tone mapped, after its AA: RTM+0x258 with FXAA, RTM+0x690 with TSCMAA, stage D of a frame dump), the depth copy
+///   RTM+0x88 and velocity RTM+0x650, packed into the shared textures (fsr4pack.hlsl).
+/// - Output: FSR 4 writes a texture of RTM+0x370's format; it is copied over RTM+0x370, which the UI then draws on.
+/// FXAA is the better AA setting: TSCMAA is temporal and smooths the jitter FSR needs.
+/// </summary>
+internal sealed unsafe class Fsr4Feature : Feature
+{
+    private const string ShaderFile = "Fsr4/fsr4pack.hlsl";
+    private const uint Key = 0xCE000001;
+
+    // RenderTargetManager: FSR 1 input with FXAA / with TSCMAA, the display image the UI draws on, depth copy,
+    // velocity, render size; Kernel::Texture: ID3D11Texture2D, SRV; Render::Camera: jittered projection
+    private const int RtmFxaaOut = 0x258, RtmTscmaaOut = 0x690, RtmDisplay = 0x370, RtmDepthCopy = 0x88, RtmVelocity = 0x650;
+    private const int RtmRenderSize = 0x428;
+    private const int TextureD3D = 0x68, TextureSrv = 0x70;
+    private const int CamProj = 0x50;
+    private const byte UpscalerFsr = 1;
+
+    private const int RetireFrames = 4;
+    private const long RetireMilliseconds = 500;
+
+    /// <summary>cbuffer Fsr4Pack.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PackConstants
+    {
+        public uint Width, Height;
+        public float JitterDeltaU, JitterDeltaV;
+    }
+
+    /// <summary>The D3D12 pass and the D3D11 objects that fill its inputs.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Block
+    {
+        public nint Shader, Constants, ColorUav, DepthUav, MotionUav;
+        public Fsr4Pass.Pass* Pass;
+        public uint OutputFormat, Flags;
+    }
+
+    private const int BlockObjects = 5;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Arg
+    {
+        public Block* Block;
+        public KernelTexture* Color, Depth, Velocity, Display;   // D3D views read in the callback (resizes re-create them)
+        public uint FfxOutputFormat;
+        public PackConstants Pack;
+        public Native.Fsr4.DispatchUpscale Dispatch;
+    }
+
+    private static long lastCpuTicks;   // render thread → main
+
+    private readonly FeatureManager manager;
+    private readonly IPluginLog log;
+    private readonly PipelineBuild build = new();
+    private readonly List<(nint Block, long Frame, long Tick)> retired = new();
+    private Block* block;
+    private (uint W, uint H, uint Format, uint Flags)? pending, failed;
+    private string state = "off";
+    private double cpuMicroseconds;
+    private long frame, lastRecordTick, jitterIndex, lastRecordTimestamp;
+    private bool jitterOn, reset = true;
+    private (uint W, uint H) render;
+    private (float X, float Y) jitter, prevJitter;
+    private object? formats;
+
+    /// <summary>Debug: which texture is the input ("auto" picks by the game's AA setting).</summary>
+    private string input = "auto";
+    /// <summary>Debug: take this frame's jitter delta out of the velocity (off: as the game wrote it).</summary>
+    private bool mvJitter = true;
+
+    public Fsr4Feature(FeatureManager manager, IPluginLog log)
+    {
+        this.manager = manager;
+        this.log = log;
+        manager.Profiler.Add("fsr4", "E Lumina FSR 4", Key - 1, Key + 1);
+    }
+
+    public override string Id => "fsr4";
+    public override string Title => "FSR 4";
+    public override string Summary =>
+        "AMD FSR 4 from the graphics driver in place of the game's FSR 1. Needs a Radeon RX 9000 or later, the game's " +
+        "upscaler set to FSR and 3D resolution below 100%; FXAA works better with it than TSCMAA.";
+    public override string Status => Enabled ? $"{state}; render thread {cpuMicroseconds:0} µs" : "off";
+
+    public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
+    {
+        ["input"] = input,
+        ["mvjitter"] = mvJitter ? "on" : "off",
+    };
+
+    public override bool IsDebugSetting(string name) => true;
+
+    public override string? SetSetting(string name, string value)
+    {
+        switch (name)
+        {
+            case "input" when value is "auto" or "fxaa" or "tscmaa":
+                input = value;
+                return null;
+            case "input":
+                return "input: auto, fxaa, tscmaa";
+            case "mvjitter" when value is "on" or "off":
+                mvJitter = value == "on";
+                return null;
+            case "mvjitter":
+                return "mvjitter: on, off";
+        }
+        return $"{Id} has no setting {name}";
+    }
+
+    public override object DebugState => new
+    {
+        state,
+        provider = Native.Fsr4.Version,
+        render = $"{render.W}x{render.H}",
+        display = block == null ? null : $"{block->Pass->DisplayWidth}x{block->Pass->DisplayHeight}",
+        flags = block == null ? null : $"0x{block->Flags:X}",
+        jitter = $"{jitter.X:0.###}, {jitter.Y:0.###}",
+        appliedM31M32 = AppliedJitter(),
+        fenceValue = block == null ? 0 : block->Pass->Value,
+        failed = block == null || block->Pass->Failed == 0 ? null : $"0x{block->Pass->Failed:X8}",
+        formats,
+        cpuMicroseconds,
+    };
+
+    // ---- lifecycle ----
+
+    protected override string? OnEnable()
+    {
+        var device = Device.Instance();
+        if (device == null || device->D3D11Forwarder == null)
+            return "device not ready";
+        state = "waiting for the first frame";
+        reset = true;
+        RenderHook.BeforeMainView += Jitter;
+        return null;
+    }
+
+    protected override void OnDisable()
+    {
+        RenderHook.BeforeMainView -= Jitter;
+        jitterOn = false;
+        build.Cancel();
+        pending = failed = null;
+        Retire();
+        state = "off";
+    }
+
+    public override void ShadersChanged()
+    {
+        build.Cancel();
+        pending = failed = null;
+        Retire();
+    }
+
+    public override void Update()
+    {
+        frame++;
+        TakeBuild();
+        var ticks = Volatile.Read(ref lastCpuTicks);
+        if (ticks > 0)
+            cpuMicroseconds += (ticks * 1e6 / Stopwatch.Frequency - cpuMicroseconds) * 0.05;
+        var now = Environment.TickCount64;
+        for (var i = retired.Count - 1; i >= 0; i--)
+        {
+            var r = retired[i];
+            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
+                continue;
+            Release((Block*)r.Block);
+            retired.RemoveAt(i);
+        }
+    }
+
+    // ---- main thread: jitter, then recording ----
+
+    /// <summary>RenderHook.BeforeMainView: this frame's Halton offset into the jittered projection, while FSR 4 ran
+    /// last frame (the game has no jitter of its own with FSR 1, so M31 / M32 are 0 before this).</summary>
+    private void Jitter()
+    {
+        if (!jitterOn || render.W == 0 || block == null)
+            return;
+        var camera = MainCamera();
+        if (camera == null)
+            return;
+        prevJitter = jitter;
+        jitter = Native.Fsr4.Jitter(jitterIndex++, render.W, block->Pass->DisplayWidth);
+        var proj = (float*)((byte*)camera + CamProj);
+        proj[8] = 2 * jitter.X / render.W * proj[11];
+        proj[9] = -2 * jitter.Y / render.H * proj[11];
+    }
+
+    private static Camera* MainCamera()
+    {
+        var m = Manager.Instance();
+        var camera = m == null ? null : m->MainCamera;
+        return camera == null || camera->IsOrtho ? null : camera;
+    }
+
+    private string? AppliedJitter()
+    {
+        var camera = MainCamera();
+        if (camera == null)
+            return null;
+        var p = (float*)((byte*)camera + CamProj);
+        return p[11] == 0 ? null : $"{p[8] / p[11]:0.#####}, {p[9] / p[11]:0.#####}";
+    }
+
+    public override void Record(nint context)
+    {
+        var wasOn = jitterOn;
+        jitterOn = false;
+        var rtm = (byte*)RenderTargetManager.Instance();
+        var gc = GraphicsConfig.Instance();
+        var device = Device.Instance();
+        var camera = MainCamera();
+        if (rtm == null || gc == null || device == null || camera == null)
+        {
+            state = "waiting for the renderer";
+            return;
+        }
+        if (gc->GraphicsRezoUpscaleType != UpscalerFsr)
+        {
+            state = "set the game's upscaler to AMD FSR (Graphics Settings)";
+            return;
+        }
+        uint displayW = device->Width, displayH = device->Height;
+        uint renderW = *(uint*)(rtm + RtmRenderSize), renderH = *(uint*)(rtm + RtmRenderSize + 4);
+        if (renderW == 0 || renderH == 0 || renderW >= displayW || renderH >= displayH)
+        {
+            state = "set the game's 3D resolution scaling below 100%";
+            return;
+        }
+
+        var useTscmaa = input == "tscmaa" || (input == "auto" && gc->AntiAliasing == 0);
+        var color = *(KernelTexture**)(rtm + (useTscmaa ? RtmTscmaaOut : RtmFxaaOut));
+        var depth = *(KernelTexture**)(rtm + RtmDepthCopy);
+        var velocity = *(KernelTexture**)(rtm + RtmVelocity);
+        var display = *(KernelTexture**)(rtm + RtmDisplay);
+        if (!Ready(color) || !Ready(depth) || !Ready(velocity) || display == null || D3D(display) == 0)
+        {
+            state = "waiting for the render targets";
+            return;
+        }
+        var (outputFormat, outputW, outputH) = Describe(D3D(display));
+        formats = new
+        {
+            input = useTscmaa ? "RTM+0x690 (TSCMAA)" : "RTM+0x258 (FXAA)",
+            inputDxgi = Describe(D3D(color)).Format, displayDxgi = outputFormat, displaySize = $"{outputW}x{outputH}",
+        };
+        var ffxOutput = outputFormat switch
+        {
+            Fsr4Pass.FormatColor => Native.Fsr4.FormatRgba16F,
+            28 => Native.Fsr4.FormatRgba8Unorm,
+            24 => Native.Fsr4.FormatRgb10A2Unorm,
+            87 => Native.Fsr4.FormatBgra8Unorm,
+            _ => 0u,
+        };
+        if (ffxOutput == 0)
+        {
+            state = $"the display image is DXGI format {outputFormat}, which FSR 4 cannot write here";
+            return;
+        }
+        if (outputW < displayW || outputH < displayH)
+        {
+            state = $"the display image is {outputW}x{outputH}, smaller than the display";
+            return;
+        }
+
+        var proj = (float*)((byte*)camera + CamProj);
+        var flags = Native.Fsr4.CreateDepthInverted | Native.Fsr4.CreateDynamicResolution | (proj[10] == 0 ? Native.Fsr4.CreateDepthInfinite : 0);
+        var want = (W: displayW, H: displayH, Format: outputFormat, Flags: flags);
+        if (block != null && (block->Pass->DisplayWidth, block->Pass->DisplayHeight, block->OutputFormat, block->Flags) != want)
+            Retire();
+        if (block == null)
+        {
+            if (pending != want && failed != want)
+                StartBuild(want);
+            return;
+        }
+        if (block->Pass->Failed != 0)
+        {
+            state = $"stopped: 0x{block->Pass->Failed:X8}" + ((block->Pass->Failed & 0x7F000000) == 0x7F000000
+                ? $" (FSR 4 dispatch: {Native.Fsr4.ReturnCode(block->Pass->Failed & 0xFFFF)})" : "");
+            return;
+        }
+
+        if ((renderW, renderH) != render)
+        {
+            render = (renderW, renderH);
+            reset = true;
+        }
+        if (!wasOn)   // no jitter went into this frame: the next one starts the sequence
+        {
+            jitterOn = true;
+            reset = true;
+            state = "starting";
+            return;
+        }
+
+        var now = Stopwatch.GetTimestamp();
+        var dt = lastRecordTimestamp == 0 ? 16.7f : (float)((now - lastRecordTimestamp) * 1000.0 / Stopwatch.Frequency);
+        lastRecordTimestamp = now;
+        // reverse Z: depth = (z·M33 + M43) / (z·M34): 1 at near, 0 at far (infinite when M33 = 0)
+        float m33 = proj[10], m34 = proj[11], m43 = proj[14];
+        var near = MathF.Abs(m43 / (m34 - m33));
+        var far = m33 == 0 ? 1e6f : MathF.Abs(m43 / m33);
+        var arg = new Arg
+        {
+            Block = block, Color = color, Depth = depth, Velocity = velocity, Display = display, FfxOutputFormat = ffxOutput,
+            Pack = new PackConstants
+            {
+                Width = renderW, Height = renderH,
+                JitterDeltaU = mvJitter ? (jitter.X - prevJitter.X) / renderW : 0,
+                JitterDeltaV = mvJitter ? (jitter.Y - prevJitter.Y) / renderH : 0,
+            },
+            Dispatch = new Native.Fsr4.DispatchUpscale
+            {
+                JitterX = jitter.X, JitterY = jitter.Y, MotionVectorScaleX = renderW, MotionVectorScaleY = renderH,
+                RenderWidth = renderW, RenderHeight = renderH, UpscaleWidth = displayW, UpscaleHeight = displayH,
+                FrameTimeDelta = Math.Clamp(dt, 1, 200), PreExposure = 1, Reset = (byte)(reset ? 1 : 0),
+                CameraNear = near, CameraFar = far, CameraFovAngleVertical = 2 * MathF.Atan(1 / proj[5]),
+                ViewSpaceToMetersFactor = 1,
+            },
+        };
+        if (!RenderHook.PushCallback(context, Key, &Run, arg))
+        {
+            state = "could not record (command memory)";
+            return;
+        }
+        jitterOn = true;
+        reset = false;
+        lastRecordTick = Environment.TickCount64;
+        state = $"on: {renderW}x{renderH} → {displayW}x{displayH}";
+    }
+
+    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static nint D3D(KernelTexture* t) => *(nint*)((byte*)t + TextureD3D);
+    private static nint Srv(KernelTexture* t) => *(nint*)((byte*)t + TextureSrv);
+
+    /// <summary>ID3D11Texture2D::GetDesc (10): DXGI format and size.</summary>
+    private static (uint Format, uint Width, uint Height) Describe(nint texture)
+    {
+        var d = stackalloc uint[11];
+        ((delegate* unmanaged<nint, uint*, void>)(*(void***)texture)[10])(texture, d);
+        return (d[4], d[0], d[1]);
+    }
+
+    // ---- building and releasing ----
+
+    private void StartBuild((uint W, uint H, uint Format, uint Flags) want)
+    {
+        var device = (nint)Device.Instance()->D3D11Forwarder;
+        var path = manager.ShaderPath(ShaderFile);
+        pending = want;
+        state = "loading FSR 4 and creating the D3D12 side";
+        build.Start(device, () => (nint)Create(device, path, want.W, want.H, want.Format, want.Flags), b => Release((Block*)b));
+    }
+
+    /// <summary>Worker (PipelineBuild): the pack shader, the D3D12 pass and the views; touches no feature state.</summary>
+    private static Block* Create(nint device, string path, uint width, uint height, uint format, uint flags)
+    {
+        var b = (Block*)NativeMemory.AllocZeroed((nuint)sizeof(Block));
+        b->OutputFormat = format;
+        b->Flags = flags;
+        try
+        {
+            var source = File.ReadAllText(path);
+            var code = D3DCompiler.Compile(source, path, "main", "cs_5_0", [], out var messages)
+                       ?? throw new InvalidOperationException($"fsr4pack.hlsl: {messages}");
+            b->Shader = Check(D3D11.CreateShader(device, D3D11.CreateComputeShaderIndex, code, out var hr), hr, "CreateComputeShader");
+            b->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(PackConstants), out hr), hr, "CreateBuffer");
+            // the inputs are allocated at display size: the render size may grow up to it (dynamic resolution)
+            b->Pass = Fsr4Pass.Create(device, width, height, width, height, format, flags);
+            b->ColorUav = Check(D3D11.CreateUnorderedAccessView(device, b->Pass->Color11, out hr), hr, "UAV (colour)");
+            b->DepthUav = Check(D3D11.CreateUnorderedAccessView(device, b->Pass->Depth11, out hr), hr, "UAV (depth)");
+            b->MotionUav = Check(D3D11.CreateUnorderedAccessView(device, b->Pass->Motion11, out hr), hr, "UAV (motion)");
+            return b;
+        }
+        catch
+        {
+            Release(b);
+            throw;
+        }
+    }
+
+    private static nint Check(nint created, int hr, string what) =>
+        created != 0 ? created : throw new InvalidOperationException($"{what}: hr 0x{hr:X8}");
+
+    private void TakeBuild()
+    {
+        if (!build.TryTake(out var built, out var error))
+            return;
+        var want = pending;
+        pending = null;
+        if (error != null)
+        {
+            failed = want;
+            state = error;
+            log.Error($"fsr4: {error}");
+            return;
+        }
+        if (!Enabled)
+        {
+            Release((Block*)built);
+            return;
+        }
+        block = (Block*)built;
+        reset = true;
+        log.Info($"fsr4: {Native.Fsr4.Version} from the driver, {block->Pass->DisplayWidth}x{block->Pass->DisplayHeight}, flags 0x{block->Flags:X}");
+    }
+
+    private void Retire()
+    {
+        jitterOn = false;
+        if (block != null)
+            retired.Add(((nint)block, frame, Environment.TickCount64));
+        block = null;
+    }
+
+    private static void Release(Block* b)
+    {
+        if (b == null)
+            return;
+        Fsr4Pass.Release(b->Pass);
+        var objects = (nint*)b;
+        for (var i = BlockObjects - 1; i >= 0; i--)
+            D3DCompiler.Release(objects[i]);
+        NativeMemory.Free(b);
+    }
+
+    // ---- render thread ----
+
+    [UnmanagedCallersOnly]
+    private static void Run(void* argument)
+    {
+        try
+        {
+            RunBody((Arg*)argument);
+        }
+        catch (Exception e)
+        {
+            NativeGuard.Fault("fsr4", nameof(Run), e);
+        }
+    }
+
+    private static void RunBody(Arg* a)
+    {
+        var ctx = RenderHook.D3DContext();
+        var b = a->Block;
+        var p = b->Pass;
+        nint color = Srv(a->Color), depth = Srv(a->Depth), velocity = Srv(a->Velocity), display = D3D(a->Display);
+        if (ctx == 0 || color == 0 || depth == 0 || velocity == 0 || display == 0 || p->Failed != 0)
+            return;
+        var (_, w, h) = Describe(display);
+        if (w < p->DisplayWidth || h < p->DisplayHeight || a->Pack.Width > p->RenderWidth || a->Pack.Height > p->RenderHeight)
+            return;   // resized since recording
+        var start = Stopwatch.GetTimestamp();
+
+        D3D11State saved;
+        D3D11State.Capture(&saved, ctx);
+        try
+        {
+            D3D11.UpdateSubresource(ctx, b->Constants, &a->Pack);
+            D3D11State.SetRenderTarget(ctx, 0);
+            D3D11State.CsSetConstantBuffer(ctx, b->Constants);
+            var s = stackalloc nint[D3D11State.Slots];
+            var u = stackalloc nint[D3D11State.Slots];
+            D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);   // nothing bound as SRV while bound as UAV
+            u[0] = b->ColorUav; u[1] = b->DepthUav; u[2] = b->MotionUav;
+            D3D11State.CsSetUnorderedAccessViews(ctx, D3D11State.Slots, u);
+            s[0] = color; s[1] = depth; s[2] = velocity;
+            D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
+            D3D11State.CsSetShader(ctx, b->Shader);
+            D3D11.Dispatch(ctx, (a->Pack.Width + 7) / 8, (a->Pack.Height + 7) / 8, 1);
+        }
+        finally
+        {
+            D3D11State.Restore(&saved, ctx);   // also unbinds the UAVs before D3D12 reads the textures
+        }
+
+        if (Fsr4Pass.Run(p, ctx, &a->Dispatch, a->FfxOutputFormat))
+            D3D11.CopyTopLeft(ctx, display, p->Output11, p->DisplayWidth, p->DisplayHeight);
+        Volatile.Write(ref lastCpuTicks, Stopwatch.GetTimestamp() - start);
+    }
+
+    public override void Dispose()
+    {
+        RenderHook.BeforeMainView -= Jitter;
+        build.Dispose();
+        Retire();
+        var since = Environment.TickCount64 - lastRecordTick;
+        if (lastRecordTick != 0 && since < RetireMilliseconds)
+            Thread.Sleep((int)(RetireMilliseconds - since));
+        foreach (var r in retired)
+            Release((Block*)r.Block);
+        retired.Clear();
+        Native.Fsr4.Unload();   // the driver dll's patched import points into this assembly
+    }
+}

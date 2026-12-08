@@ -32,6 +32,10 @@ internal sealed unsafe class RenderHook : IDisposable
         renderViewHook.Enable();
     }
 
+    /// <summary>Main thread, every frame just before RenderView records the main view (camera matrices can still be
+    /// changed for this frame here: FSR 4's jitter). A handler that throws is removed and logged.</summary>
+    public static event Action? BeforeMainView;
+
     /// <summary>Called every frame with the kernel Context* (as nint). A recorder that throws is removed and logged.</summary>
     public event Action<nint>? MainViewRecorders;
 
@@ -71,6 +75,21 @@ internal sealed unsafe class RenderHook : IDisposable
 
     private void RenderViewDetour(Manager* manager, byte enabled, uint view)
     {
+        if (view == KernelOffsets.MainView && !disposed && BeforeMainView is { } before)
+        {
+            foreach (var handler in before.GetInvocationList())
+            {
+                try
+                {
+                    ((Action)handler)();
+                }
+                catch (Exception e)
+                {
+                    BeforeMainView -= (Action)handler;
+                    log.Error(e, $"before-main-view handler {handler.Method.DeclaringType?.Name}.{handler.Method.Name} failed; removed");
+                }
+            }
+        }
         renderViewHook.OriginalDisposeSafe(manager, enabled, view);
         if (disposed)
             return;
@@ -124,6 +143,7 @@ internal sealed unsafe class RenderHook : IDisposable
     {
         disposed = true;
         MainViewRecorders = null;
+        BeforeMainView = null;
         renderViewHook.Dispose();
         // Commands already recorded point at callbacks in this assembly. They run at most two frames later (recorded in
         // N, executed by the render thread during N+1), so wait that out before the assembly unloads.
