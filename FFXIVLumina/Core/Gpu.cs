@@ -1,5 +1,4 @@
 using System;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVLumina.Native;
 
 namespace FFXIVLumina.Core;
@@ -14,6 +13,25 @@ internal static unsafe class Gpu
         if (device == null || device->D3D11Forwarder == null)
             throw new InvalidOperationException("device not ready");
         return (nint)device->D3D11Forwarder;
+    }
+
+    /// <summary>True once the game has created its D3D11 device.</summary>
+    public static bool Ready
+    {
+        get
+        {
+            var device = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device.Instance();
+            return device != null && device->D3D11Forwarder != null;
+        }
+    }
+
+    /// <summary>Compiles a short pixel shader from source. Its entry point is main.</summary>
+    /// <remarks>Throws with the compiler's messages if it fails.</remarks>
+    public static nint PixelShader(string name, string source)
+    {
+        var code = D3DCompiler.Compile(source, name, "main", "ps_5_0", [], out var messages)
+                   ?? throw new InvalidOperationException($"{name}: {messages}");
+        return Check(D3D11.CreateShader(Device(), D3D11.CreatePixelShaderIndex, code, out var hr), hr, $"create {name}");
     }
 
     /// <summary>Returns the created object, or throws with what failed and its error code.</summary>

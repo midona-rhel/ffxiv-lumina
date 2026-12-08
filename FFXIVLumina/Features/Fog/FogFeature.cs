@@ -1,12 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
-using System.Threading;
-using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 
 namespace FFXIVLumina.Features.Fog;
 
@@ -36,19 +32,18 @@ internal sealed unsafe class FogFeature : Feature
     private const uint FrameBindKey = 0xC90403EE;   // after the water's LuminaParams bind (0x403EC), before its surface
     private const uint FrameUnbindKey = 0xC9FFFFFF;
     private const int CheckFrames = 30;
-    private const int ReleaseDelay = 8;
     private static readonly string[] SkyShaders = ["Sky.shcd", "Sky2.shcd", "Clear.shcd"];   // Clear: a flat sky colour (fog weathers)
     private const string FogSuffix = "/" + ShaderName;
     private static readonly string[] CheckShaders = [.. SkyShaders, ShaderName];   // one resource-graph walk per Check
 
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly List<(nint Object, int Frames)> releases = new();
-    private nint kernel, original, mine;   // the swapped Kernel shader, the game's object, ours in the slot
-    private nint compiled;
-    private string? compiledKey;   // fog.hlsl and the defines it mentions, as `compiled` was built (ShaderSource.Key)
+    private struct Pipeline
+    {
+        public nint Ps;
+    }
+
+    private ShaderProgram<Pipeline> program = null!;
+    private GameShaderSwap swap = null!;
     private int frame;
-    private uint dxbcSize;
     private bool skyDrawn, fogDrawn;
     private readonly Vector4[] fogParam = new Vector4[8];
     private readonly Vector4[] heightParam = new Vector4[3];
@@ -69,17 +64,19 @@ internal sealed unsafe class FogFeature : Feature
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct SkyArg
     {
-        public nint Srv;   // the sky map (AddRef'd, in releases), or 0: an empty slot
+        public nint Srv;   // the sky map (AddRef'd, retired), or 0: an empty slot
     }
     private string state = "off";
-    private readonly FogVolume volume;   // volumetric light, composited in fog.hlsl
+    private FogVolume volume = null!;   // volumetric light, composited in fog.hlsl
 
-    public FogFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
-        volume = new FogVolume(manager, log);
+        program = AddShaders<Pipeline>(SourceFile, (s, p) => p->Ps = s.Pixel("main"));
+        swap = SwapGameShaders([ShaderName]);
+        volume = new FogVolume(Host, Log);
     }
+
+    private bool Replaced => swap.Count > 0;
 
     public override string Id => "fog";
     public override string Title => "Atmosphere";
@@ -95,9 +92,8 @@ internal sealed unsafe class FogFeature : Feature
     public override object DebugState => new
     {
         state,
-        kernel = $"0x{kernel:X}",
-        replaced = mine != 0,
-        dxbcSize,
+        replaced = Replaced,
+        compileError = program.Error,
         skyDrawn,
         fogDrawn,
         cFogParam = haveParams ? Format(fogParam) : null,
@@ -109,39 +105,32 @@ internal sealed unsafe class FogFeature : Feature
     private static string[] Format(Vector4[] v) =>
         System.Array.ConvertAll(v, p => $"{p.X:G5} {p.Y:G5} {p.Z:G5} {p.W:G5}");
 
+    // fog.hlsl is built on a worker (the game's fog until then); Check swaps it in on the main thread, since this can run
+    // on the load worker
     protected override string? OnEnable()
     {
-        if (!Compile(out var error))
-            return error;
         volume.Compile();   // on failure the fog runs without it (its state says why)
-        frame = CheckFrames - 1;   // Check (game state) on the next Update, on the main thread: this can run on the load worker
+        frame = CheckFrames - 1;
         return null;
     }
 
     protected override void OnDisable()
     {
         volume.Stop("off");
-        Restore();
+        swap.Restore();
         state = "off";
     }
 
     public override void ShadersChanged()
     {
-        var before = compiled;
-        if (!Enabled || !Compile(out _))
-            return;
-        volume.Compile();
-        if (compiled == before)
-            return;   // its source and the defines it reads are unchanged: nothing was rebuilt
-        if (mine != 0 && StillLoaded(ShcdShaders.Find([ShaderName])))
-            Swap(compiled);
-        else
-            Check();
+        if (Enabled)
+            volume.Compile();
     }
+
+    protected override void OnReady() => Check();
 
     public override void Update()
     {
-        TickReleases();
         volume.Tick();
         if (!Enabled || ++frame < CheckFrames)
             return;
@@ -153,14 +142,14 @@ internal sealed unsafe class FogFeature : Feature
     {
         PushFrame(context);
         // the volumetric light only where ours replaces the game's fog and the game draws it (not under water)
-        if (mine != 0 && fogDrawn && haveParams)
+        if (Replaced && fogDrawn && haveParams)
             volume.Record(context, heightParam);
         else
-            volume.Stop(mine == 0 ? "off with the game's fog" : !fogDrawn ? "off: the game drew no fog last check" : "waiting for the fog's constants");
-        if (mine == 0)
+            volume.Stop(!Replaced ? "off with the game's fog" : !fogDrawn ? "off: the game drew no fog last check" : "waiting for the fog's constants");
+        if (!Replaced)
             return;
-        manager.Params.PushBind(context, ParamsBindKey);
-        manager.Params.PushUnbind(context, ParamsUnbindKey);
+        Host.Params.PushBind(context, ParamsBindKey);
+        Host.Params.PushUnbind(context, ParamsUnbindKey);
         PushSkyMap(context);
     }
 
@@ -168,9 +157,8 @@ internal sealed unsafe class FogFeature : Feature
     /// draw; the slot is emptied when there is none, so the shader falls back to the weather fog's colour.</summary>
     private void PushSkyMap(nint context)
     {
-        var sky = (manager.Find("sky") as Sky.SkyMapFeature)?.SkyMapSrvForRecord() ?? 0;
-        if (sky != 0)
-            releases.Add((sky, ReleaseDelay));   // our reference, released after the frames that may draw with it
+        var sky = (Host.Find("sky") as Sky.SkyMapFeature)?.SkyMapSrvForRecord() ?? 0;
+        RetireObject(sky);   // our reference, released after the frames that may draw with it
         if (RenderHook.PushCallback(context, ParamsBindKey, &OnSkyMap, new SkyArg { Srv = sky }))
             RenderHook.PushCallback(context, ParamsUnbindKey, &OnSkyMap, new SkyArg());
     }
@@ -205,14 +193,13 @@ internal sealed unsafe class FogFeature : Feature
     {
         if (frameBuffer == 0 && !frameFailed)
         {
-            var device = Device.Instance();
-            if (device == null || device->D3D11Forwarder == null)
+            if (!Gpu.Ready)
                 return;
-            frameBuffer = D3D11.CreateConstantBuffer((nint)device->D3D11Forwarder, FrameFloats * 4, out var hr);
+            frameBuffer = D3D11.CreateConstantBuffer(Gpu.Device(), FrameFloats * 4, out var hr);
             if (frameBuffer == 0)
             {
                 frameFailed = true;
-                log.Error($"fog: FogFrame CreateBuffer hr 0x{hr:X8}");
+                Log.Error($"fog: FogFrame CreateBuffer hr 0x{hr:X8}");
                 return;
             }
         }
@@ -223,7 +210,7 @@ internal sealed unsafe class FogFeature : Feature
             Put(arg.Values, i, fogParam[i]);
         for (var i = 0; i < 3; i++)
             Put(arg.Values, 6 + i, heightParam[i]);
-        arg.Values[36] = mine != 0 && haveParams ? 1f : 0f;
+        arg.Values[36] = Replaced && haveParams ? 1f : 0f;
         if (RenderHook.PushCallback(context, FrameBindKey, &OnFrame, arg))
             RenderHook.PushCallback(context, FrameUnbindKey, &OnFrame, new FrameArg());
     }
@@ -263,21 +250,21 @@ internal sealed unsafe class FogFeature : Feature
     /// <summary>Reads the last frame (sky drawn? fog constants), then puts ours in or the game's back.</summary>
     private void Check()
     {
-        var found = ShcdShaders.Find(CheckShaders);
-        ReadFrame(found);
-        if (mine != 0 && !StillLoaded(found))
-            ForgetUnloaded();
-        else if (mine != 0 && *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject) != mine)
-            ForgetUnloaded();   // recreated at the same address
+        ReadFrame(ShcdShaders.Find(CheckShaders));
         if (!skyDrawn)
         {
-            if (mine != 0)
-                Restore(found);
+            swap.Restore();
             state = "no sky this frame (indoors?): the game's fog";
             return;
         }
-        if (mine == 0)
-            Apply(found);
+        if (program.Current == null)
+        {
+            state = program.Error is { } error ? $"fog.hlsl failed: {error}" : "compiling the shader (the game's fog until then)";
+            return;
+        }
+        var ps = program.Current->Ps;
+        state = swap.Apply(_ => ps) == 0 ? swap.Problem ?? $"{ShaderName} not loaded yet"
+              : fogDrawn ? "on: the game's fog shader replaced" : "on (the game drew no fog last frame)";
     }
 
     /// <summary>The stage-7 draws (a sky shader drawn?) and the fog draw at <see cref="FogKey"/> (its constants), by
@@ -343,142 +330,9 @@ internal sealed unsafe class FogFeature : Feature
         }
     }
 
-    private bool Compile(out string? error)
-    {
-        error = null;
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-        {
-            error = "device not ready";
-            return false;
-        }
-        var path = manager.ShaderPath(SourceFile);
-        string source;
-        try
-        {
-            source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        }
-        catch (System.Exception e)
-        {
-            error = $"cannot read {path}: {e.Message}";
-            return false;
-        }
-        var key = ShaderSource.Key(source, manager.Defines);
-        if (compiled != 0 && key == compiledKey)
-            return true;
-        var code = D3DCompiler.Compile(source, path, "main", "ps_5_0", manager.Defines, out var messages);
-        var created = code == null ? 0 : D3DCompiler.CreatePixelShader((nint)device->D3D11Forwarder, code, out _);
-        if (created == 0)
-        {
-            error = $"fog.hlsl failed: {messages}";
-            log.Error($"fog: {error}");
-            state = error;
-            return false;
-        }
-        if (compiled != 0)
-            releases.Add((compiled, ReleaseDelay));
-        compiled = created;
-        compiledKey = key;
-        return true;
-    }
-
-    /// <summary>Finds the loaded Fog_GU.shcd and puts ours in its slot.</summary>
-    private void Apply(List<(string Path, nint Shader)> found)
-    {
-        if (compiled == 0)
-            return;
-        var index = found.FindIndex(f => f.Path.EndsWith(FogSuffix, StringComparison.Ordinal));
-        if (index < 0)
-        {
-            state = "Fog_GU.shcd not loaded yet";
-            return;
-        }
-        var (path, shader) = found[index];
-        dxbcSize = *(uint*)(shader + KernelOffsets.PixelShaderDxbcSize);
-        var slot = (nint*)(shader + KernelOffsets.PixelShaderDirectXObject);
-        var current = *slot;
-        nint vtable = 0;
-        if (current == 0 || !ModuleInfo.TryRead(current, 8, &vtable) || vtable != *(nint*)compiled)
-        {
-            state = $"{path}: unexpected object at +0x60, left alone";
-            return;
-        }
-        kernel = shader;
-        original = current;
-        mine = 0;
-        Swap(compiled);
-        state = fogDrawn ? "on: the game's fog shader replaced" : "on (the game drew no fog last frame)";
-    }
-
-    private void Swap(nint shader)
-    {
-        D3DCompiler.AddRef(shader);   // the slot's reference
-        Interlocked.Exchange(ref *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject), shader);
-        if (mine != 0 && mine != shader)
-            releases.Add((mine, ReleaseDelay));
-        else if (mine == shader)
-            releases.Add((shader, ReleaseDelay));
-        mine = shader;
-    }
-
-    /// <summary>Whether our Kernel shader is still in <paramref name="found"/> (a <see cref="ShcdShaders.Find"/> result
-    /// that includes Fog_GU.shcd).</summary>
-    private bool StillLoaded(List<(string Path, nint Shader)> found)
-    {
-        foreach (var (_, shader) in found)
-            if (shader == kernel)
-                return true;
-        return false;
-    }
-
-    private void ForgetUnloaded()
-    {
-        D3DCompiler.Release(original);
-        kernel = original = mine = 0;
-        state = "Fog_GU.shcd was reloaded by the game; replacing again";
-    }
-
-    private void Restore() => Restore(ShcdShaders.Find([ShaderName]));
-
-    private void Restore(List<(string Path, nint Shader)> found)
-    {
-        if (mine == 0)
-            return;
-        if (StillLoaded(found) && *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject) == mine)
-        {
-            Interlocked.Exchange(ref *(nint*)(kernel + KernelOffsets.PixelShaderDirectXObject), original);
-            releases.Add((mine, ReleaseDelay));
-        }
-        else
-            D3DCompiler.Release(original);
-        kernel = original = mine = 0;
-    }
-
-    private void TickReleases()
-    {
-        for (var i = releases.Count - 1; i >= 0; i--)
-        {
-            var (obj, frames) = releases[i];
-            if (frames > 1)
-            {
-                releases[i] = (obj, frames - 1);
-                continue;
-            }
-            D3DCompiler.Release(obj);
-            releases.RemoveAt(i);
-        }
-    }
-
     public override void Dispose()
     {
-        Restore();
-        Thread.Sleep(500);   // the render thread may still bind ours (shader, FogFrame) for a frame or two
-        foreach (var (obj, _) in releases)
-            D3DCompiler.Release(obj);
-        releases.Clear();
-        D3DCompiler.Release(compiled);
-        compiled = 0;
-        D3DCompiler.Release(frameBuffer);
+        RetireObject(frameBuffer);
         frameBuffer = 0;
         volume.Dispose();
     }
