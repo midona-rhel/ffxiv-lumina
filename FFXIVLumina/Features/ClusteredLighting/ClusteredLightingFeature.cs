@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -136,6 +138,38 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         keys = $"0x{CaptureKey:X8}, 0x{PunctualKey:X8}, 0x{BuildKey:X8}, 0x{ShadeKey:X8}, 0x{GridKey:X8}",
     };
 
+    public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
+    {
+        ["slice"] = debugSlice.ToString(CultureInfo.InvariantCulture),
+    };
+
+    public override bool IsDebugSetting(string name) => name is "slice";
+
+    /// <summary>"slice": the depth slice the cluster grid view shows; -1 shows every slice and the contributing lights.</summary>
+    public override string? SetSetting(string name, string value)
+    {
+        if (name != "slice")
+            return $"{Id} has no setting {name}";
+        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var s) || s < -1 || s >= Slices)
+            return $"slice: -1 to {Slices - 1}";
+        debugSlice = s;
+        return null;
+    }
+
+    public override bool HasDebugControls => true;
+
+    public override void DrawDebug(Action<string, string> set)
+    {
+        if (mode != GridView)
+            return;
+        var slice = debugSlice;
+        ImGui.SetNextItemWidth(220);
+        if (ImGui.SliderInt("Grid depth slice", ref slice, -1, (int)Slices - 1, slice < 0 ? "All" : "%d"))
+            set("slice", slice.ToString(CultureInfo.InvariantCulture));
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Shows the lights listed for one depth slice. All also marks which lights actually light each tile.");
+    }
+
     protected override string? OnEnable()
     {
         state = "compiling";
@@ -212,7 +246,6 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     public override void Record(nint context)
     {
         mode = Math.Clamp(manager.DebugMode(this, "CLUSTERED_LIGHTS_VIEW", ClusteredView), ClusteredView, GridView);
-        debugSlice = Math.Clamp(manager.DebugMode(this, "CLUSTERED_LIGHTS_SLICE", -1), -1, (int)Slices - 1);
         if (pipeline == null)
             return;
         var rtm = (byte*)RenderTargetManager.Instance();

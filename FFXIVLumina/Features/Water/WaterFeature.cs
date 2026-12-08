@@ -32,7 +32,7 @@ namespace FFXIVLumina.Features.Water;
 /// A part that cannot start (or throws while recording) leaves the rest running; one that could not start is retried
 /// every <see cref="RetryFrames"/> frames.
 /// Debug: the debug view WATER_VIEW (window, or bridge `set WATER_VIEW=N`; not saved), and the setting "zonemap" (the
-/// zone bake's top-down pictures, <see cref="ZoneBakeService.View"/>: shown in the Water tab and written to
+/// zone bake's top-down pictures, <see cref="ZoneBakeService.View"/>: shown in the Water tab's Debug section and written to
 /// dumps/zonebake/; never restored on load).
 /// </summary>
 internal sealed unsafe class WaterFeature : Feature
@@ -121,14 +121,16 @@ internal sealed unsafe class WaterFeature : Feature
         parts = parts.ToDictionary(p => p.Name, p => (object?)new { on = p.Enabled, status = p.Enabled ? p.Status : PartOff(p), state = p.DebugState }),
     };
 
-    /// <summary>Debug: the zone bake's top-down pictures (the Waves' static shore map of this territory).</summary>
-    public override void DrawSettings(Action<string, string> set)
+    public override bool HasDebugControls => true;
+
+    /// <summary>The zone bake's top-down pictures (the Waves' static shore map of this territory).</summary>
+    public override void DrawDebug(Action<string, string> set)
     {
         var maps = waves.ZoneMaps;
         var current = maps.View;
         var kind = current >= 6 ? 6 : current;
-        ImGui.SetNextItemWidth(320);
-        if (ImGui.BeginCombo("Zone map (debug)", kind == 6 ? "fetch" : ZoneBakeService.ViewName(kind)))
+        ImGui.SetNextItemWidth(220);
+        if (ImGui.BeginCombo("Zone map", kind == 6 ? "fetch" : ZoneBakeService.ViewName(kind)))
         {
             for (var i = 0; i <= 6; i++)
                 if (ImGui.Selectable(i == 6 ? "fetch" : ZoneBakeService.ViewName(i), i == kind))
@@ -140,9 +142,11 @@ internal sealed unsafe class WaterFeature : Feature
         if (kind == 6)
         {
             var direction = current - 6;
-            ImGui.SetNextItemWidth(320);
-            if (ImGui.SliderInt("Fetch direction (x 22.5 deg from east toward south)", ref direction, 0, ZoneMap.Directions - 1))
+            ImGui.SetNextItemWidth(220);
+            if (ImGui.SliderInt("Fetch direction", ref direction, 0, ZoneMap.Directions - 1))
                 set("zonemap", (6 + direction).ToString(CultureInfo.InvariantCulture));
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Which way the open-water distance is measured, in 22.5 degree steps from east toward south.");
         }
         ImGui.TextDisabled(maps.PictureError is { } error ? $"{maps.State}; picture: {error}" : maps.State);
         if (maps.PictureWrap is { } picture)

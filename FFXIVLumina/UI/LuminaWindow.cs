@@ -192,21 +192,34 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         ImGui.SameLine();
         ImGui.TextDisabled(f.Status);
         ImGui.TextWrapped(f.Summary);
-        f.DrawSettings((name, value) => message = features.ApplySetting(f, name, value) ?? $"{f.Id}: {name} = {value}");
-        if (features.Tunables(f).Count > 0 && ImGui.Button("Reset to defaults"))
+        Action<string, string> set = (name, value) =>
+            message = features.ApplySetting(f, name, value) ?? $"{f.Id}: {name} = {value}";
+        f.DrawSettings(set);
+        var tunables = features.Tunables(f);
+        if (tunables.Count > 0 && ImGui.Button("Reset to defaults"))
             features.Reset(f);
         ImGui.Separator();
 
         if (features.LoadError(f) is { } error)
             ImGui.TextWrapped($"Cannot read {error}");
-        foreach (var section in features.Tunables(f).GroupBy(t => t.Section))
+        foreach (var section in tunables.Where(t => !IsDebug(t)).GroupBy(t => t.Section))
         {
             if (!ImGui.CollapsingHeader(section.Key.Length > 0 ? section.Key : "Other", ImGuiTreeNodeFlags.DefaultOpen))
                 continue;
             foreach (var t in section)
                 DrawTunable(f, t);
         }
+
+        // every feature's debug views and debug controls sit in one Debug section, last and closed by default
+        var debug = tunables.Where(IsDebug).ToList();
+        if ((debug.Count == 0 && !f.HasDebugControls) || !ImGui.CollapsingHeader("Debug"))
+            return;
+        foreach (var t in debug)
+            DrawTunable(f, t);
+        f.DrawDebug(set);
     }
+
+    private static bool IsDebug(ShaderTunables.Tunable t) => t.DebugOnly || t.Section == "Debug";
 
     private const float TooltipWidth = 450f;
 
