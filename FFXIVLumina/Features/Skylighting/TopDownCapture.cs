@@ -55,7 +55,6 @@ internal sealed unsafe class TopDownCapture : IDisposable
     private const uint BedKey = 0xC30005E4;       // after the capture views, before Skylighting (C/3/0x5E8)
     private const int StagingSlots = 4;
 
-    private const int TextureSrv = 0x70;
     private const uint DxgiR32Float = 41;
 
     public enum Job { None, Sky, Bed }
@@ -625,7 +624,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
         }
         if (a->Tile < 0 || a->Depth == null || a->BedTexture == 0)
             return;
-        var depth = *(nint*)((byte*)a->Depth + TextureSrv);
+        var depth = (nint)a->Depth->D3D11ShaderResourceView;
         if (depth == 0)
             return;
         D3D11State saved;

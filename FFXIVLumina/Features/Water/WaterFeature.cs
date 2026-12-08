@@ -39,8 +39,6 @@ namespace FFXIVLumina.Features.Water;
 /// </summary>
 internal sealed unsafe class WaterFeature : Feature
 {
-    private const int SunMaskOffset = 0xC0;
-    private const int CloudShadowOffset = 0x250;   // RTM: the cloud-shadow map, 256² B8G8R8A8
     // [FFXIV] the directional light draw (directionallighting, a DrawIndexed at 0xC3000032; EnvProbeService reads it too):
     // g_CameraParameter b1 (rows 0..2 the view, world → view), g_LightParam b2 (25 float4), g_CloudShadowMatrix b4
     private const uint LightingFrom = 0xC3000032, LightingTo = 0xC3000033;
@@ -341,7 +339,7 @@ internal sealed unsafe class WaterFeature : Feature
     private static string SunMaskMap()
     {
         var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(Texture**)(rtm + SunMaskOffset);
+        var map = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.WaterSunMask);
         return map == null ? "none" : $"{map->ActualWidth}x{map->ActualHeight} format {map->TextureFormat}";
     }
 
@@ -349,7 +347,7 @@ internal sealed unsafe class WaterFeature : Feature
     private static string CloudMap()
     {
         var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(Texture**)(rtm + CloudShadowOffset);
+        var map = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.CloudShadow);
         return map == null ? "none" : $"{map->ActualWidth}x{map->ActualHeight} format {map->TextureFormat}";
     }
 
@@ -476,10 +474,10 @@ internal sealed unsafe class WaterFeature : Feature
         manager.Params.PushBind(context, BindKey);
         manager.Params.PushUnbind(context, UnbindKey);
         var rtm = (byte*)RenderTargetManager.Instance();
-        var mask = rtm == null ? null : *(Texture**)(rtm + SunMaskOffset);
+        var mask = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.WaterSunMask);
         if (mask == null)
             return;
-        var cloud = *(Texture**)(rtm + CloudShadowOffset);
+        var cloud = *(Texture**)(rtm + KernelOffsets.RenderTargets.CloudShadow);
         RenderHook.PushCallback(context, BindKey, &OnCommand, new Arg { SunMask = (nint)mask, CloudShadow = (nint)cloud });
         RenderHook.PushCallback(context, UnbindKey, &OnCommand, new Arg());
     }

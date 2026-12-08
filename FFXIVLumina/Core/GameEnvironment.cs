@@ -15,9 +15,6 @@ namespace FFXIVLumina.Core;
 /// </summary>
 internal static unsafe class GameEnvironment
 {
-    private const int EnvStateOffset = 0x58;
-    private const int WindOffset = 0x1D8;
-
     public readonly record struct Wind(float Direction, float Angle, float Speed);
 
     // ---- the weather snapshot: one reading per frame that every weather-driven feature maps to its own parameters,
@@ -54,7 +51,6 @@ internal static unsafe class GameEnvironment
     /// other rain weathers is unverified.</summary>
     public const float RainPerAmount = 2f, RainMax = 1.5f;
 
-    private const int ShownOffset = 0x26, RainTextureOffset = 0x30;
     // the background G-buffer draws of stage 2: plain BG at order 0x600000.., special BG (dithered, dissolving,
     // flagged) at 0..; g_WetnessParameter is bg PS b4
     private const uint PlainBgFrom = 0xC2600000, PlainBgTo = 0xC2800000, SpecialBgFrom = 0xC2000000, SpecialBgTo = 0xC2200000;
@@ -109,14 +105,14 @@ internal static unsafe class GameEnvironment
         var m = (byte*)manager;
         var length = manager->ActiveTransitionTime;
         var progress = manager->TransitionProgress;
-        var shown = m[ShownOffset];
+        var shown = m[KernelOffsets.Environment.RainShown];
         var transitioning = float.IsFinite(length) && float.IsFinite(progress) && length > 0 && progress < 1;
         progress = transitioning ? Math.Clamp(progress, 0f, 1f) : 1f;
 
-        var block = m + EnvStateOffset + RainOffset;
+        var block = (byte*)&manager->EnvState + KernelOffsets.Environment.Rain;
         var rain = *(float*)block;
         rain = float.IsFinite(rain) ? Math.Max(rain, 0f) : 0f;
-        var rainTexture = *(uint*)(block + RainTextureOffset);
+        var rainTexture = *(uint*)(block + KernelOffsets.Environment.RainTexture);
 
         if (!haveLast)
         {
@@ -244,14 +240,15 @@ internal static unsafe class GameEnvironment
     /// </summary>
     public static System.Numerics.Vector4 ReadSunLight()
     {
-        var m = (byte*)EnvManager.Instance();
+        var manager = EnvManager.Instance();
+        var m = (byte*)manager;
         if (m == null)
             return default;
-        var light = *(byte**)(m + EnvLightOffset);
+        var light = *(byte**)(m + KernelOffsets.Environment.SunLight);
         if (light == null)
             return default;
-        var c = (float*)(light + LightColorOffset);
-        var sun = (float*)(m + EnvStateOffset + SunlightOffset);
+        var c = (float*)(light + KernelOffsets.Environment.LightColor);
+        var sun = (float*)((byte*)&manager->EnvState + KernelOffsets.Environment.LightSunlight);
         // the sun's colour (squared, as the light gets it) over the light's own: 1 when the light is the sun
         var ls = 0.2126f * sun[0] * sun[0] + 0.7152f * sun[1] * sun[1] + 0.0722f * sun[2] * sun[2];
         var ll = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
@@ -260,8 +257,6 @@ internal static unsafe class GameEnvironment
         var v = new System.Numerics.Vector4(c[0] * i, c[1] * i, c[2] * i, share);
         return float.IsFinite(v.X + v.Y + v.Z + v.W) ? v : default;
     }
-
-    private const int EnvLightOffset = 0x8A0, LightColorOffset = 0x28, SunlightOffset = 0x20;
 
     /// <summary>
     /// The directional light's direction this frame, world space, toward the light: EnvManager+0x4F0 (the direction
@@ -273,21 +268,17 @@ internal static unsafe class GameEnvironment
         var m = (byte*)EnvManager.Instance();
         if (m == null)
             return System.Numerics.Vector3.UnitY;
-        var travel = *(System.Numerics.Vector3*)(m + EnvSunDirectionOffset);
+        var travel = *(System.Numerics.Vector3*)(m + KernelOffsets.Environment.SunDirection);
         return MathF.Abs(travel.Length() - 1f) < 0.05f ? -System.Numerics.Vector3.Normalize(travel) : System.Numerics.Vector3.UnitY;
     }
-
-    private const int EnvSunDirectionOffset = 0x4F0;
-
-    private const int RainOffset = 0x170;
 
     /// <summary>The wind of the current weather; null when there is no environment (title screen, loading).</summary>
     public static Wind? ReadWind()
     {
-        var manager = (byte*)EnvManager.Instance();
+        var manager = EnvManager.Instance();
         if (manager == null)
             return null;
-        var w = (float*)(manager + EnvStateOffset + WindOffset);
+        var w = (float*)((byte*)&manager->EnvState + KernelOffsets.Environment.Wind);
         return new Wind(w[0], w[1], w[2]);
     }
 }

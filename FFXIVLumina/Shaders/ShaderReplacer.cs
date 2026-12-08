@@ -226,9 +226,8 @@ internal sealed unsafe class ShaderReplacer : IDisposable
             var handle = handles[i].Value;
             if (handle == null || handle->ShaderPackage == null || !handle->FileName.ToString().EndsWith("/" + packageName))
                 continue;
-            var vector = (byte*)handle->ShaderPackage + KernelOffsets.PackagePs;
-            var begin = *(nint**)(vector + 8);
-            var end = *(nint**)(vector + 0x10);
+            var begin = (nint*)handle->ShaderPackage->PixelShaders.Vector.First;
+            var end = (nint*)handle->ShaderPackage->PixelShaders.Vector.Last;
             var count = (int)(end - begin);
             if (begin == null || count != package.Shaders["ps"].Count)
                 return $"{packageName} in memory has {count} pixel shaders, the game data {package.Shaders["ps"].Count} (modded?)";
@@ -270,7 +269,7 @@ internal sealed unsafe class ShaderReplacer : IDisposable
             var handle = handles[i].Value;
             if (handle == null || (nint)handle->ShaderPackage != residentPackage)
                 continue;
-            return *(nint*)((byte*)handle->ShaderPackage + KernelOffsets.PackagePs + 8) == residentBegin
+            return (nint)handle->ShaderPackage->PixelShaders.Vector.First == residentBegin
                    && handle->FileName.ToString().EndsWith("/" + packageName);
         }
         return false;

@@ -113,13 +113,13 @@ internal sealed unsafe partial class CallbackProbe
         hit.ThreadId = GetCurrentThreadId();
         hit.Timestamp = Stopwatch.GetTimestamp();
         var device = Device.Instance();
-        var ic = device == null ? null : (byte*)device->ImmediateContext;
+        var ic = device == null ? null : device->ImmediateContext;
         if (ic == null)
             return;
-        hit.D3DContext = *(nint*)(ic + KernelOffsets.IcD3DContext);
+        hit.D3DContext = (nint)ic->D3D11DeviceContext_2;
         for (var i = 0; i < 5; i++)
-            hit.RenderTargets[i] = *(long*)(ic + KernelOffsets.IcRenderTargets + i * 8);
-        hit.Depth = *(nint*)(ic + KernelOffsets.IcDepthStencil);
+            hit.RenderTargets[i] = *(long*)((byte*)ic + KernelOffsets.IcRenderTargets + i * 8);
+        hit.Depth = (nint)ic->CurrentDepthStencilBuffer;
     }
 
     [LibraryImport("kernel32.dll")]

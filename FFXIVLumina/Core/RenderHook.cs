@@ -36,7 +36,7 @@ internal sealed unsafe class RenderHook : IDisposable
     public event Action<nint>? MainViewRecorders;
 
     /// <summary>Pushes a type-0xE callback at sort key <paramref name="key"/>; arg is copied into the command memory.</summary>
-    public static bool PushCallback<T>(nint context, uint key, delegate* unmanaged<void*, void> fn, in T arg)
+    public static bool PushCallback<T>(nint context, uint key, delegate* unmanaged<void*, void> fn, in T arg, bool resetState = false)
         where T : unmanaged
     {
         var ctx = (Context*)context;
@@ -46,20 +46,27 @@ internal sealed unsafe class RenderHook : IDisposable
         if (a == null || cmd == null)
             return false;
         *a = arg;
+        PushCallback(ctx, key, cmd, fn, a, resetState);
+        return true;
+    }
+
+    public static void PushCallback(Context* ctx, uint key, RenderCommandCallback* cmd, delegate* unmanaged<void*, void> fn,
+                                    void* arg, bool resetState)
+    {
+        ctx->SortKey = key;
         cmd->Type = RenderCommandType.Callback;
         cmd->Function = fn;
-        cmd->Argument = a;
-        cmd->Flags = 0;
+        cmd->Argument = arg;
+        cmd->Flags = resetState ? (byte)1 : (byte)0;
         ctx->PushBackCommand(cmd);
-        return true;
     }
 
     /// <summary>The D3D11 immediate context the render thread draws with (for use inside callbacks).</summary>
     public static nint D3DContext()
     {
         var device = Device.Instance();
-        var ic = device == null ? null : (byte*)device->ImmediateContext;
-        return ic == null ? 0 : *(nint*)(ic + KernelOffsets.IcD3DContext);
+        var ic = device == null ? null : device->ImmediateContext;
+        return ic == null ? 0 : (nint)ic->D3D11DeviceContext_2;
     }
 
     private void RenderViewDetour(Manager* manager, byte enabled, uint view)
@@ -85,8 +92,7 @@ internal sealed unsafe class RenderHook : IDisposable
         if (tls == null || !tls->IsInitialized || tls->GraphicsKernelContext == null)
             return;
         var ctx = tls->GraphicsKernelContext;
-        // CharaView locks the subview nibble (Ctx+0x2F70); never record there.
-        if (*((byte*)ctx + 0x2F70) != 0)
+        if (*((byte*)ctx + KernelOffsets.ContextSubViewLock) != 0)
             return;
         lastRecordTick = Environment.TickCount64;
         var oldView = ctx->ViewIndex;
