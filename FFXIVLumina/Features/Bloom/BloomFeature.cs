@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -41,8 +40,6 @@ internal sealed unsafe class BloomFeature : Feature
 
     private const int RetireFrames = 4;
     private const long RetireMilliseconds = 500;
-
-    public enum BloomMode { Lumina, Game, None }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
@@ -106,7 +103,6 @@ internal sealed unsafe class BloomFeature : Feature
         manager.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
     }
 
-    public BloomMode Mode { get; private set; } = BloomMode.Lumina;
     public bool Isolate { get; private set; }
     public bool Split { get; private set; }
     public GameBloomSwitch.Probe Probe { get; private set; } = GameBloomSwitch.Probe.Off;
@@ -129,7 +125,7 @@ internal sealed unsafe class BloomFeature : Feature
             if (pipeline == null)
                 return compileError == null ? "on; compiling the shaders (the game's bloom until then)"
                                             : $"on; shaders failed (the game's bloom): {compileError}";
-            var text = $"{Mode}{(Isolate ? ", isolated" : "")}; {state}";
+            var text = $"on{(Isolate ? ", isolated" : "")}; {state}";
             text += $"; {gameSwitch.State}";
             if (Isolate || Split || Probe != GameBloomSwitch.Probe.Off)
                 text += "; DIAGNOSTIC VIEW ON";
@@ -140,8 +136,6 @@ internal sealed unsafe class BloomFeature : Feature
     public override object? DebugState => new
     {
         state,
-        mode = Mode.ToString(),
-        effective = Mode.ToString(),
         isolate = Isolate,
         split = Split,
         probe = Probe.ToString(),
@@ -158,7 +152,6 @@ internal sealed unsafe class BloomFeature : Feature
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
     {
-        ["mode"] = Mode.ToString(),
         ["isolate"] = Isolate ? "1" : "0",
         ["split"] = Split ? "1" : "0",
         ["probe"] = Probe.ToString(),
@@ -170,11 +163,6 @@ internal sealed unsafe class BloomFeature : Feature
     {
         switch (name)
         {
-            case "mode":
-                if (!Enum.TryParse<BloomMode>(value, true, out var mode) || !Enum.IsDefined(mode))
-                    return $"mode: {string.Join(", ", Enum.GetNames<BloomMode>())}";
-                Mode = mode;
-                return null;
             // diagnostics: never restored from the saved config (applied before the first frame), off after a minute
             case "isolate":
                 Isolate = frame > 0 && value is "1" or "on" or "true";
@@ -192,20 +180,6 @@ internal sealed unsafe class BloomFeature : Feature
                 return null;
         }
         return $"{Id} has no setting {name}";
-    }
-
-    public override void DrawSettings(Action<string, string> set)
-    {
-        ImGui.SetNextItemWidth(220);
-        if (ImGui.BeginCombo("Bloom", Mode.ToString()))
-        {
-            foreach (var v in Enum.GetValues<BloomMode>())
-                if (ImGui.Selectable(v.ToString(), v == Mode))
-                    set("mode", v.ToString());
-            ImGui.EndCombo();
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Picks which glow is drawn around bright lights.");   // Lumina: the lens glow; Game: the game's bloom; None: none (for comparing)
     }
 
     // ---- lifecycle ----
@@ -296,7 +270,7 @@ internal sealed unsafe class BloomFeature : Feature
             Probe = GameBloomSwitch.Probe.Off;
         }
         if (Enabled)
-            gameSwitch.Update(Mode != BloomMode.Game && pipeline != null, Probe);
+            gameSwitch.Update(pipeline != null, Probe);
         var now = Environment.TickCount64;
         for (var i = retired.Count - 1; i >= 0; i--)
         {
@@ -314,9 +288,8 @@ internal sealed unsafe class BloomFeature : Feature
     {
         if (pipeline == null)
             return;
-        var run = Mode == BloomMode.Lumina;
         var arg = new Arg { Pipeline = pipeline, Isolate = Isolate ? 1 : 0, Split = Split ? 1 : 0 };
-        if (run && Prepare(ref arg))
+        if (Prepare(ref arg))
             arg.Run = 1;
         // always recorded: binds the pyramid (or null) at SLOT_BLOOM, so the tone map never reads a stale one
         var ok = manager.Params.PushBindCompute(context, ParamsBindKey)
