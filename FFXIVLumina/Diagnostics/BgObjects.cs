@@ -81,25 +81,26 @@ internal static unsafe class BgObjects
     private static int CullType(byte* entry)
     {
         byte type;
-        return entry != null && ModuleInfo.TryRead((nint)entry + 2, 1, &type) ? type : -1;
+        return entry != null && ModuleInfo.TryRead((nint)entry + KernelOffsets.Culling.ObjectType, 1, &type) ? type : -1;
     }
 
     private static void Add(byte* bg, Vector3 centre, float radius, float near, List<(float, object)> list,
                             Dictionary<string, int> counts)
     {
-        var pos = *(Vector3*)(bg + 0x50);
+        var o = (BgObject*)bg;
+        var pos = *(Vector3*)&o->Position;
         var dist = Vector3.Distance(pos, centre);
         if (dist > radius)
             return;
-        var mdl = *(byte**)(bg + 0x90);
+        var mdl = (byte*)o->ModelResourceHandle;
         var path = mdl == null ? "" : ((ResourceHandle*)mdl)->FileName.ToString();
         var verdict = StaticFilter.Classify(bg, centre, near, out var why);
         var key = verdict == 0 ? "kept" : why;
         counts[key] = counts.GetValueOrDefault(key) + 1;
-        var anim = *(byte**)(bg + 0xB8);
-        var entry = *(byte**)(bg + 0x80);
-        var scale = *(Vector3*)(bg + 0x70);
-        var r = mdl == null ? 0 : *(float*)(mdl + 0x294);
+        var anim = o->LoadedAnimationData;
+        var entry = *(byte**)(bg + KernelOffsets.Scenery.CullingEntry);
+        var scale = *(Vector3*)&o->Scale;
+        var r = mdl == null ? 0 : *(float*)(mdl + KernelOffsets.Scenery.ModelRadius);
         var sphere = StaticFilter.Sphere(bg);
         list.Add((dist, new
         {
@@ -109,12 +110,12 @@ internal static unsafe class BgObjects
             radius = MathF.Round(r, 2),
             scale = $"{scale.X:0.##} {scale.Y:0.##} {scale.Z:0.##}",
             sphere = $"{sphere.X:0.0} {sphere.Y:0.0} {sphere.Z:0.0} r {sphere.W:0.0}",
-            skeleton = anim != null && *(nint*)(anim + 0x110) != 0,
+            skeleton = anim != null && anim->RenderSkeleton != null,
             animData = anim != null,
-            movedModel = mdl == null ? -1 : *(mdl + 0x233),
-            movedInstance = *(nint*)(bg + 0xB0) != 0,
+            movedModel = mdl == null ? -1 : *(mdl + KernelOffsets.Scenery.ModelMoved),
+            movedInstance = *(nint*)(bg + KernelOffsets.Scenery.CachedTransform) != 0,
             cullType = CullType(entry),
-            flags88 = $"0x{bg[0x88]:X2}",
+            flags88 = $"0x{o->Flags:X2}",
             verdict = key,
         }));
     }

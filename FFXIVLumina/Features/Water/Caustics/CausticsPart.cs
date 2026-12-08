@@ -28,7 +28,6 @@ internal sealed unsafe class CausticsPart : WaterPart
 {
     private const uint BindKey = 0xC90403F1;     // after the water's own binds (0x403EC..0x403EF), before its surface
     private const uint UnbindKey = 0xC9FFFFFF;   // end of stage 9
-    private const int RtmAlbedo = 0x30, RtmLightDiffuse = 0x58;
     // layer B: the same animation read at 1/LayerB the size, so its ripples run √LayerB as fast (ω = √(g k))
     private const double LayerB = 1.7;
     private const long ReleaseMilliseconds = 500;
@@ -167,8 +166,8 @@ internal sealed unsafe class CausticsPart : WaterPart
         var rtm = (byte*)RenderTargetManager.Instance();
         if (rtm == null)
             return;
-        var albedo = *(KernelTexture**)(rtm + RtmAlbedo);
-        var light = *(KernelTexture**)(rtm + RtmLightDiffuse);
+        var albedo = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G2);
+        var light = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.Diffuse);
         if (albedo == null || light == null)
             return;
 

@@ -48,20 +48,19 @@ public sealed partial class Plugin : IDalamudPlugin
     {
         try
         {
-            config = ConfigStore.Load(PluginInterface.GetPluginConfigDirectory(), PluginInterface.ConfigFile.FullName, Log);
-            config.Migrate();
+            config = ConfigStore.Load(PluginInterface.GetPluginConfigDirectory(), Log);
             features = new FeatureManager(config, SaveConfig,
                 Path.Combine(PluginInterface.AssemblyLocation.DirectoryName!, "Shaders"), Log);
             features.Add(
                 new WaterFeature(features, Data, Chat, Log),
                 new Features.ClusteredLighting.ClusteredLightingFeature(features, Log),
-                new SsgiFeature(features, Log),
+                new SsgiFeature(),
                 new UpscalingFeature(Log));
-            features.Add(new Features.MotionBlur.MotionBlurFeature(features, Log));
+            features.Add(new Features.MotionBlur.MotionBlurFeature());
             features.Add(new Features.Sky.SkyMapFeature(features));
-            features.Add(new Features.Fog.FogFeature(features, Log));
-            features.Add(new Features.Tonemap.TonemapFeature(features, Log));
-            features.Add(new Features.DepthOfField.DepthOfFieldFeature(features, Log));
+            features.Add(new Features.Fog.FogFeature());
+            features.Add(new Features.Tonemap.TonemapFeature());
+            features.Add(new Features.DepthOfField.DepthOfFieldFeature());
             features.Add(new Features.Skylighting.SkylightingFeature(features, Log));
             features.Add(new Features.Bloom.BloomFeature(features, Log));
             features.Add(new Features.Rain.RainFeature(features, Log));
