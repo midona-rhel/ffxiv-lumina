@@ -170,7 +170,6 @@ internal sealed unsafe class SsgiFeature : Feature
             log.Error($"ssgi: {e.Message}");
             return FirstLine(e.Message);
         }
-        ReadDebugMode();
         return null;
     }
 
@@ -185,7 +184,6 @@ internal sealed unsafe class SsgiFeature : Feature
 
     public override void ShadersChanged()
     {
-        ReadDebugMode();
         if (!Enabled)
             return;
         try
@@ -253,6 +251,7 @@ internal sealed unsafe class SsgiFeature : Feature
 
     public override void Record(nint context)
     {
+        debugMode = manager.DebugMode(this, "SSGI_DEBUG");
         if (pipeline == null)
             return;
         var rtm = (byte*)RenderTargetManager.Instance();
@@ -621,12 +620,6 @@ internal sealed unsafe class SsgiFeature : Feature
         for (var i = 0; i < count; i++)
             D3DCompiler.Release(objects[i]);
         NativeMemory.Free((void*)block);
-    }
-
-    private void ReadDebugMode()
-    {
-        var t = manager.Tunables(this).FirstOrDefault(x => x.Name == "SSGI_DEBUG");
-        debugMode = t == null ? 0 : (int)MathF.Round(manager.Value(this, t));
     }
 
     private static string FirstLine(string text)

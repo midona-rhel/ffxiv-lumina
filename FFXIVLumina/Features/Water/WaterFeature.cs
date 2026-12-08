@@ -31,7 +31,7 @@ namespace FFXIVLumina.Features.Water;
 /// code only (Water/foam.hlsli).
 /// A part that cannot start (or throws while recording) leaves the rest running; one that could not start is retried
 /// every <see cref="RetryFrames"/> frames.
-/// Debug: the setting "view" (WATER_VIEW, bridge `setting water view=N`; never restored on load), and "zonemap" (the
+/// Debug: the debug view WATER_VIEW (window, or bridge `set WATER_VIEW=N`; not saved), and the setting "zonemap" (the
 /// zone bake's top-down pictures, <see cref="ZoneBakeService.View"/>: shown in the Water tab and written to
 /// dumps/zonebake/; never restored on load).
 /// </summary>
@@ -46,21 +46,6 @@ internal sealed unsafe class WaterFeature : Feature
     private const uint BindKey = 0xC90403EC;   // after the water reflection blur, before the surface (0x4070A…)
     private const uint UnbindKey = 0xC9FFFFFF; // end of stage 9
     private const int RetryFrames = 120;       // as FeatureManager's retry of a feature that could not start
-
-    /// <summary>
-    /// WATER_VIEW (water_surface.hlsl, which describes each): 0..6 drawn by the pixel shader; 7..10 the geometry views
-    /// (the waves' gDebug.y, the pixel shader as 0); 11.. drawn by the pixel shader again.
-    /// </summary>
-    private static readonly string[] ViewNames =
-    [
-        "final", "waves normal", "Fresnel", "reflection", "foam coverage (left half)",
-        "caustics added x10 (left half)", "caustics light x pattern (left half)", "flat", "no shore guard",
-        "deep everywhere", "legacy tessellation", "highlights alone", "roughness", "game LightSpecular",
-        "sun glint alone (bands: green 1-10, yellow -100, red -1000, white more)", "foam sources (left half)",
-    ];
-
-    private const int LastPixelView = 6;
-    private const int FirstLatePixelView = 11;   // 11.. are drawn by the pixel shader again (after the geometry views)
 
     private struct Arg
     {
@@ -79,7 +64,7 @@ internal sealed unsafe class WaterFeature : Feature
     private readonly WaterPart[] parts;
     private readonly HashSet<WaterPart> faulted = new();       // threw while recording: not retried until switched again
     private readonly Dictionary<string, string> partErrors = new();
-    private int view, pixelView;
+    private int view;
     private long frame;
     private int retryFrame;
 
@@ -88,8 +73,7 @@ internal sealed unsafe class WaterFeature : Feature
         this.manager = manager;
         this.log = log;
         surface = new ShaderReplacer(manager, "water", "shader/sm5/shpk/water.shpk", 9, "Water/water_surface.hlsl",
-                                     data, chat, log,
-                                     () => [("WATER_VIEW", pixelView.ToString(CultureInfo.InvariantCulture))]);
+                                     data, chat, log);
         gbuffer = new ShaderReplacer(manager, "water G-buffer", "shader/sm5/shpk/water.shpk", 4, "Water/water_gbuffer.hlsl",
                                      data, chat, log);
         waves = new WavesPart(manager, data, log, Tunable);
@@ -109,11 +93,10 @@ internal sealed unsafe class WaterFeature : Feature
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
     {
-        ["view"] = view.ToString(CultureInfo.InvariantCulture),
         ["zonemap"] = waves.ZoneMaps.View.ToString(CultureInfo.InvariantCulture),
     };
 
-    public override bool IsDebugSetting(string name) => name is "view" or "zonemap";
+    public override bool IsDebugSetting(string name) => name is "zonemap";
 
     public override string? SetSetting(string name, string value)
     {
@@ -124,25 +107,12 @@ internal sealed unsafe class WaterFeature : Feature
             waves.ZoneMaps.View = frame > 0 ? m : 0;   // a debug view: never restored on load
             return null;
         }
-        if (name != "view")
-            return $"{Id} has no setting {name}";
-        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) || v < 0 || v >= ViewNames.Length)
-            return "view: " + string.Join(", ", ViewNames.Select((n, i) => $"{i} {n}"));
-        // a debug view: never restored on load (the manager restores saved settings before the first frame)
-        view = frame > 0 ? v : 0;
-        waves.Geometry = view switch { 7 => 15, 8 => 22, 9 => 23, 10 => 21, _ => 0 };
-        var ps = view <= LastPixelView || view >= FirstLatePixelView ? view : 0;
-        if (ps != pixelView)
-        {
-            pixelView = ps;
-            surface.Recompile();
-        }
-        return null;
+        return $"{Id} has no setting {name}";
     }
 
     public override object DebugState => new
     {
-        surface = surface.Status, errors = surface.Errors, gbuffer = gbuffer.Status, gbufferErrors = gbuffer.Errors, view = $"{view} {ViewNames[view]}", materials = Materials(),
+        surface = surface.Status, errors = surface.Errors, gbuffer = gbuffer.Status, gbufferErrors = gbuffer.Errors, view, materials = Materials(),
         updateMs = parts.Select((p, i) => $"{p.Name} {partUpdateMs[i]:0.0000}").Prepend($"cloud shadow read {cloudReadMs:0.0000}").Prepend($"gbuffer {gbufferUpdateMs:0.0000}").Prepend($"surface {surfaceUpdateMs:0.0000}"),
         cloudShadow = cloudState,
         gameLight = lightState,
@@ -302,6 +272,9 @@ internal sealed unsafe class WaterFeature : Feature
 
     public override void Update()
     {
+        // WATER_VIEW 7..10 change the wave geometry; the pixel shader draws the others (water_surface.hlsl lists them)
+        view = manager.DebugMode(this, "WATER_VIEW");
+        waves.Geometry = view switch { 7 => 15, 8 => 22, 9 => 23, 10 => 21, _ => 0 };
         frame++;
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         surface.Update();

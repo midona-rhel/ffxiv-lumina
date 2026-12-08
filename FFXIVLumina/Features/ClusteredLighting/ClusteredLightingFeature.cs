@@ -149,18 +149,8 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             ReloadPipeline();
     }
 
-    private int ReadChoice(string name, int min, int max, int fallback)
-    {
-        foreach (var tunable in manager.Tunables(this))
-            if (tunable.Name == name)
-                return Math.Clamp((int)MathF.Round(manager.Value(this, tunable)), min, max);
-        return fallback;
-    }
-
     private void ReloadPipeline()
     {
-        mode = ReadChoice("CLUSTERED_LIGHTS_VIEW", 0, GridView, ClusteredView);
-        debugSlice = ReadChoice("CLUSTERED_LIGHTS_SLICE", -1, (int)Slices - 1, -1);
         try
         {
             var path = manager.ShaderPath(ShaderFile);
@@ -221,6 +211,8 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
 
     public override void Record(nint context)
     {
+        mode = Math.Clamp(manager.DebugMode(this, "CLUSTERED_LIGHTS_VIEW", ClusteredView), ClusteredView, GridView);
+        debugSlice = Math.Clamp(manager.DebugMode(this, "CLUSTERED_LIGHTS_SLICE", -1), -1, (int)Slices - 1);
         if (pipeline == null)
             return;
         var rtm = (byte*)RenderTargetManager.Instance();

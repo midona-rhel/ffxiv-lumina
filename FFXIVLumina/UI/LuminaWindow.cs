@@ -228,7 +228,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         if (DebugViewCache.TryGetValue(t, out var cached))
             return cached;
         List<(int Value, string Name, string Text)>? views = null;
-        if (t.Whole && !t.Toggle && (t.Name.EndsWith("_DEBUG", StringComparison.Ordinal) || t.Name.EndsWith("_VIEW", StringComparison.Ordinal)))
+        if (t.DebugOnly && !t.Toggle)
         {
             views = new List<(int Value, string Name, string Text)>();
             foreach (var part in t.Help.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -270,7 +270,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
             // a combo of the views by name; the selected one's sentence wrapped under it
             var current = (int)MathF.Round(value);
             var selectedView = views.FirstOrDefault(v => v.Value == current);
-            using (var combo = ImRaii.Combo(t.Name, selectedView.Name ?? current.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+            using (var combo = ImRaii.Combo("Debug view", selectedView.Name ?? current.ToString(System.Globalization.CultureInfo.InvariantCulture)))
             {
                 if (combo)
                     foreach (var v in views)
