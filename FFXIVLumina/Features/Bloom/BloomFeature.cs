@@ -45,7 +45,7 @@ internal sealed unsafe class BloomFeature : Feature
     private const int RetireFrames = 4;
     private const long RetireMilliseconds = 500;
 
-    public enum BloomMode { Lumina, Game, None }
+    public enum BloomMode { Lumina, None }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
@@ -199,7 +199,7 @@ internal sealed unsafe class BloomFeature : Feature
     public override void DrawSettings(Action<string, string> set)
     {
         ImGui.SetNextItemWidth(220);
-        if (ImGui.BeginCombo("Bloom", Mode.ToString()))
+        if (ImGui.BeginCombo("Bloom output", Mode.ToString()))
         {
             foreach (var v in Enum.GetValues<BloomMode>())
                 if (ImGui.Selectable(v.ToString(), v == Mode))
@@ -207,7 +207,7 @@ internal sealed unsafe class BloomFeature : Feature
             ImGui.EndCombo();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Picks which glow is drawn around bright lights.");   // Lumina: the lens glow; Game: the game's bloom; None: none (for comparing)
+            ImGui.SetTooltip("Use Lumina's glow or suppress bloom for comparison.");
     }
 
     // ---- lifecycle ----
@@ -298,7 +298,7 @@ internal sealed unsafe class BloomFeature : Feature
             Probe = GameBloomSwitch.Probe.Off;
         }
         if (Enabled)
-            gameSwitch.Update(Mode != BloomMode.Game && pipeline != null, Probe);
+            gameSwitch.Update(pipeline != null, Probe);
         var now = Environment.TickCount64;
         for (var i = retired.Count - 1; i >= 0; i--)
         {
