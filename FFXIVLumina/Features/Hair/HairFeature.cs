@@ -30,8 +30,8 @@ namespace FFXIVLumina.Features.Hair;
 /// (after the lights, the SSS blur, SSGI and Skylighting) into RTM+0x58; the soft-edge layer (semitransparent G-buffer
 /// RTM+0x98.., view position +0x118) at C/5/0xFFFFF0, the end of stage 5, into RTM+0xD0 (see PushWrapped for why not
 /// flag bit 0).
-/// Debug views (HAIR_DEBUG) write the scene colour at C/6/0xFFFFF5, the first point after the passes where the scene
-/// colour holds the lit image (the stage-6 composites overwrite it before then).
+/// Debug views (HAIR_DEBUG) draw into the scene colour at C/6/0xFFFFF5. That is the first point where it holds the lit
+/// image, since the stage-6 composites overwrite anything drawn before.
 /// </summary>
 internal sealed unsafe class HairFeature : Feature
 {
@@ -39,8 +39,9 @@ internal sealed unsafe class HairFeature : Feature
     private const uint CopyKey = 0xC300002A;   // after the sun's shadow function (0x28), before the lights (0x32)
     private const uint OpaqueKey = 0xC30005F0, OpaqueBindKey = 0xC30005EF, OpaqueUnbindKey = 0xC30005F1;
     private const uint EdgeKey = 0xC5FFFFF0, EdgeBindKey = 0xC5FFFFEF, EdgeUnbindKey = 0xC5FFFFF1;
-    // end of stage 6, right after the composites that show this feature's light (drawn earlier, they would be
-    // overwritten); after the other G-buffer features' views (Skylighting 0xC6FFFFF0), in the order the passes run
+    // Debug view: end of stage 6, right after the composites that show this feature's light.
+    // - Drawn earlier, it would be overwritten.
+    // - It runs after the other G-buffer features' views (Skylighting is 0xC6FFFFF0), matching the pass order.
     private const uint DebugKey = 0xC6FFFFF5, DebugBindKey = 0xC6FFFFF4, DebugUnbindKey = 0xC6FFFFF6;
 
     // RenderTargetManager: opaque G0, G1, G2, G4, view position, LightDiffuse; the

@@ -14,7 +14,7 @@
 #define BLOOM_RADIUS 0.7 // [0.3, 0.95] Changes how far the glow spreads.
 
 // ## Debug
-// BLOOM_DEBUG: drawn here, where the glow is mixed in (inside Lumina's tone map pass)
+// BLOOM_DEBUG: drawn here, where the glow is mixed in, inside Lumina's tone map pass
 #define BLOOM_DEBUG 0 // [0, 2] 0 Off; 1 Glow only: Shows only the light the glow adds.; 2 Blurred image: Shows the whole blurred image the glow is taken from.
 
 #ifndef LUMINA_BLOOM_COMPOSITE

@@ -41,9 +41,10 @@ internal sealed unsafe class WetnessFeature : Feature
     private const uint MapKey = 0xC3000010, CopyKey = 0xC3000012, CopyG2Key = 0xC3000014;
     private const uint Key = 0xC3000017;
     private const uint ParamsBindKey = 0xC3000016, ParamsUnbindKey = 0xC3000018;
-    // debug views: end of stage 6, right after the composites that turn this pass's G-buffer into the lit image (drawn
-    // earlier, they would be overwritten); first of the G-buffer features' views, as this pass runs first. PSDebug reads
-    // WET_DEBUG and the tunables, so LuminaParams is bound around it.
+    // Debug views: end of stage 6, right after the composites that turn this pass's G-buffer into the lit image.
+    // - Drawn earlier, they would be overwritten.
+    // - First of the G-buffer features' views, because this pass runs first.
+    // - PSDebug reads WET_DEBUG and the tunables, so the tunables buffer LuminaParams is bound around it.
     private const uint DebugBindKey = 0xC6FFFFE0, DebugKey = 0xC6FFFFE1, DebugUnbindKey = 0xC6FFFFE2;
 
     private const int RtmG0 = 0x20, RtmG1 = 0x28, RtmG2 = 0x30, RtmG3 = 0x38, RtmG4 = 0x40, RtmSceneColour = 0x68, RtmViewPosition = 0x110,

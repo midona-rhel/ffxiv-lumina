@@ -32,9 +32,10 @@ namespace FFXIVLumina.Features.Water;
 /// code only (Water/foam.hlsli).
 /// A part that cannot start (or throws while recording) leaves the rest running; one that could not start is retried
 /// every <see cref="RetryFrames"/> frames.
-/// Debug: the debug view WATER_VIEW (window, or bridge `set WATER_VIEW=N`; not saved), and the setting "zonemap" (the
-/// zone bake's top-down pictures, <see cref="ZoneBakeService.View"/>: shown in the Water tab's Debug section and written to
-/// dumps/zonebake/; never restored on load).
+/// Debug tools, never saved or restored on load:
+/// - The debug view WATER_VIEW, set in the window or with the bridge command `set WATER_VIEW=N`.
+/// - The setting "zonemap", the zone bake's top-down pictures (<see cref="ZoneBakeService.View"/>). Shown in the Water
+///   tab's Debug section and written to dumps/zonebake/.
 /// </summary>
 internal sealed unsafe class WaterFeature : Feature
 {
@@ -127,7 +128,7 @@ internal sealed unsafe class WaterFeature : Feature
     private static readonly string[] ZoneMapNames =
         ["Off", "Water bodies", "Depth", "Distance to shore", "Waterline", "Wall steepness", "Fetch"];
 
-    /// <summary>The zone bake's top-down pictures (the Waves' static shore map of this territory).</summary>
+    /// <summary>Shows the zone bake's top-down pictures, the static shore map the waves use in this zone.</summary>
     public override void DrawDebug(Action<string, string> set)
     {
         var maps = waves.ZoneMaps;
@@ -143,7 +144,7 @@ internal sealed unsafe class WaterFeature : Feature
         }
         if (kind > 0)
         {
-            // the picture's legend under the combo, as the debug view combo shows its view's sentence
+            // the picture's legend under the combo, like the debug view combo shows its description
             using var indent = ImRaii.PushIndent(30f);
             ImGui.TextDisabled(ZoneMapImages.Names[kind - 1]);
         }
@@ -286,7 +287,7 @@ internal sealed unsafe class WaterFeature : Feature
 
     public override void Update()
     {
-        // WATER_VIEW 7..10 change the wave geometry; the pixel shader draws the others (water_surface.hlsl lists them)
+        // WATER_VIEW 7 to 10 change the wave geometry. The pixel shader draws the rest, listed in water_surface.hlsl.
         view = manager.DebugMode(this, "WATER_VIEW");
         waves.Geometry = view switch { 7 => 15, 8 => 22, 9 => 23, 10 => 21, _ => 0 };
         frame++;

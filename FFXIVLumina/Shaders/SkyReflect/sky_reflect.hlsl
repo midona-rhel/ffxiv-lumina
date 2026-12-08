@@ -31,8 +31,9 @@
 #include "../Water/EnvProbe/probe.hlsli"
 
 // ## Debug
-// SKYREFLECT_DEBUG: written here by CSLive into the live slices (the reflections show it from the next frame on, as the
-// round robin reaches each mip); the colour X wanted in the reflection is written as c = X / D (see above)
+// SKYREFLECT_DEBUG: CSLive writes it here into the live slices.
+// - Reflections show it from the next frame on, as the round robin reaches each mip.
+// - To show colour X in the reflection, it writes c = X / D (see above).
 #define SKYREFLECT_DEBUG 0 // [0, 2] 0 Off; 1 Live sky only: Reflections show only the live sky, everything else dark.; 2 Sky share: Reflections show red where they take the live sky.
 
 #define DENOM_MIN   0.02    // smallest D (per channel) the sky is divided by; below it the texel stays baked
@@ -207,7 +208,7 @@ void CSLive(uint3 id : SV_DispatchThreadID)
     float3 D = lerp(2.356194 * P, 1.0, Mode);
     if (!sky || Sa < SKY_MIN || RefScale < 1e-3 || (Mode < 1.0 && min(D.x, min(D.y, D.z)) < DENOM_MIN))
     {
-        uOut[texel] = SKYREFLECT_DEBUG != 0 ? float4(0.0, 0.0, 0.0, 1.0) : b;   // debug: dark (c = the offset)
+        uOut[texel] = SKYREFLECT_DEBUG != 0 ? float4(0.0, 0.0, 0.0, 1.0) : b;   // debug: dark, c is just the offset
         return;
     }
     float3 Sk = saturate(float3(dot(R1, SkySh[0]), dot(R1, SkySh[1]), dot(R1, SkySh[2]))) * SkyScale;

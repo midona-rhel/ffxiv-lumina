@@ -24,7 +24,7 @@
 #define TM_EXPOSURE_EV 0.0 // [-2, 2] Changes the overall brightness.
 
 // ## Debug
-// TM_DEBUG: drawn here, in the tone map pass, on the exposed image the curve gets (tone map on only)
+// TM_DEBUG: drawn in the tone map pass on the exposed image before the curve. Works only with tone mapping on.
 #define TM_DEBUG 0 // [0, 2] 0 Off; 1 Before tone map: Shows the image with exposure but without the curve.; 2 Over white: Red where a colour channel is brighter than white before the curve.
 
 // registers of ToneMapping.shcd's RDEF (the only variant)

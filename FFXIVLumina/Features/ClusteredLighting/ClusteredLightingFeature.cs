@@ -24,9 +24,10 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     private const uint PunctualKey = 0xC3000430;
     // Opaque local lights have finished. Run before SSGI reads the diffuse target at C/3/0x5C4.
     private const uint BuildKey = 0xC30005B8, ShadeKey = 0xC30005BC;
-    // The grid view overlays the scene colour at the end of stage 6: the first point after this feature's pass where the
-    // scene colour holds the lit image (the stage-6 composites overwrite anything drawn earlier). After Wetness's debug
-    // view and before Skylighting's and Hair's, in the order the passes run.
+    // The grid view is drawn over the scene colour at the end of stage 6.
+    // - That is the first point after this pass where the scene colour holds the lit image.
+    // - Anything drawn earlier is overwritten by the stage-6 composites.
+    // - It runs after Wetness's debug view and before Skylighting's and Hair's, matching the pass order.
     private const uint GridKey = 0xC6FFFFE5;
     private const uint TileSize = 32, Slices = 24, MaxLights = 1024;
     private const int ClusteredView = 0, ReferenceView = 1, DifferenceView = 2, GridView = 3;

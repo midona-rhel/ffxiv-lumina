@@ -37,7 +37,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
 {
     private const string ShaderFile = "SkyReflect/sky_reflect.hlsl";
     private const uint Key = 0xC9040318;           // after the env cube (0x40310) and the sky map (0x40301), stage 9
-    // CS LuminaParams around it: SKYREFLECT_DEBUG is written by CSLive itself, into the cubes the reflections read
+    // Binds the tunables buffer around the pass, because CSLive writes the SKYREFLECT_DEBUG view into the cubes itself
     private const uint ParamsBindKey = Key - 1, ParamsUnbindKey = Key + 1;
     private const int EnvScene = 0x8, SceneArray = 0x8D0, ScenePending = 0x8EC;
     private const int TextureSrv = 0x70;
@@ -492,7 +492,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
         }
         if (sky != 0)
             retired.Add((sky, 2, Environment.TickCount64));   // the SkyMapFeature reference, released after the frame
-        manager.Params.PushBindCompute(context, ParamsBindKey);   // unbound, the shader reads 0: no debug view
+        manager.Params.PushBindCompute(context, ParamsBindKey);   // if not bound, the shader reads 0, so no debug view
         var pushed = RenderHook.PushCallback(context, Key, &OnFrame, arg);
         manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
         if (!pushed)
