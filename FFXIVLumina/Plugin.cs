@@ -53,20 +53,20 @@ public sealed partial class Plugin : IDalamudPlugin
                 Path.Combine(PluginInterface.AssemblyLocation.DirectoryName!, "Shaders"), Log);
             features.Add(
                 new WaterFeature(features, Data, Chat, Log),
-                new Features.ClusteredLighting.ClusteredLightingFeature(features, Log),
+                new Features.ClusteredLighting.ClusteredLightingFeature(),
                 new SsgiFeature(),
                 new UpscalingFeature(Log));
             features.Add(new Features.MotionBlur.MotionBlurFeature());
-            features.Add(new Features.Sky.SkyMapFeature(features));
+            features.Add(new Features.Sky.SkyMapFeature());
             features.Add(new Features.Fog.FogFeature());
             features.Add(new Features.Tonemap.TonemapFeature());
             features.Add(new Features.DepthOfField.DepthOfFieldFeature());
-            features.Add(new Features.Skylighting.SkylightingFeature(features, Log));
-            features.Add(new Features.Bloom.BloomFeature(features, Log));
+            features.Add(new Features.Skylighting.SkylightingFeature());
+            features.Add(new Features.Bloom.BloomFeature());
             features.Add(new Features.Rain.RainFeature(features, Log));
             features.Add(new Features.Wetness.WetnessFeature());
             features.Add(new Features.Hair.HairFeature());
-            features.Add(new Features.SkyReflect.SkyReflectFeature(features, Log));
+            features.Add(new Features.SkyReflect.SkyReflectFeature());
             window = new LuminaWindow(features, Log);
             renderHook = new RenderHook(Interop, Log);
             renderHook.MainViewRecorders += features.Record;

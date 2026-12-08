@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
@@ -35,7 +34,6 @@ internal sealed unsafe class SkyMapFeature : Feature
     private const uint BindKey = 0xC90403EF;
     private const uint UnbindKey = 0xC9FFFFFF;
     private const string ShaderFile = "Sky/sky_map.hlsl";
-    private const long RetireMilliseconds = 500;
     private const int ValidateFrames = 300;
     private static readonly string[] SkyShaders = ["Sky.shcd", "Sky2.shcd", "Clear.shcd"];
 
@@ -73,9 +71,8 @@ internal sealed unsafe class SkyMapFeature : Feature
         public Texture* Scene;
     }
 
-    private readonly FeatureManager manager;
-    private readonly List<(nint Block, nint Com, long Tick)> retired = new();
-    private Pipeline* pipeline;
+    private ShaderProgram<Pipeline> program = null!;
+    private bool pushed;                // a build of the current map was recorded since it was made
     private nint srvVtable;
     private nint held1, held2;          // the sky textures' SRVs, AddRef'd
     private readonly Vector4[] param = new Vector4[6];
@@ -98,12 +95,11 @@ internal sealed unsafe class SkyMapFeature : Feature
     private static readonly int TextureSrv = (int)Marshal.OffsetOf<Texture>(nameof(Texture.D3D11ShaderResourceView));
     private int frame, stateKey = -1;
     private string state = "off", found = "";
-    private long lastRecordTick;
 
-    public SkyMapFeature(FeatureManager manager)
+    protected override void Setup()
     {
-        this.manager = manager;
-        manager.Profiler.Add("sky", "C/9 Lumina sky map debug view", ViewKey - 1, ViewKey + 1);
+        program = AddShaders<Pipeline>(ShaderFile, Build);
+        Host.Profiler.Add("sky", "C/9 Lumina sky map debug view", ViewKey - 1, ViewKey + 1);
     }
 
     public override string Id => "sky";
@@ -112,8 +108,8 @@ internal sealed unsafe class SkyMapFeature : Feature
     // way, instead of the game's baked environment (a pale, colourless cube). Needs Water on.
     public override string Summary => "Shows the real sky in water reflections.";
     public override bool DefaultOn => true;
-    public override string Status => Enabled ? state : "off (the water reflects the game's baked environment)";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
+    public override string Status => !Enabled ? "off (the water reflects the game's baked environment)"
+                                     : program.Error is { } error ? $"{state}; shaders failed: {error}" : state;
 
     private double readMs, findMs;
 
@@ -133,31 +129,26 @@ internal sealed unsafe class SkyMapFeature : Feature
 
     protected override string? OnEnable()
     {
-        try
-        {
-            pipeline = Build();
-            lastRecordTick = 0;
-            locations.Clear();
-            searchedAt.Clear();
-            failedAt.Clear();
-            validated.Clear();
-            stateKey = -1;
-            state = "waiting for the game's sky draw";
-            return null;
-        }
-        catch (Exception e)
-        {
-            Plugin.Log.Error($"sky: {e.Message}");
-            return e.Message.Split('\n')[0];
-        }
+        locations.Clear();
+        searchedAt.Clear();
+        failedAt.Clear();
+        validated.Clear();
+        stateKey = -1;
+        state = "waiting for the game's sky draw";
+        return null;
+    }
+
+    // a new map is empty until a build of it is recorded
+    protected override void OnReady()
+    {
+        pushed = false;
+        srvVtable = *(nint*)program.Current->Srv;
     }
 
     protected override void OnDisable()
     {
-        Retire((nint)pipeline, 0);
-        pipeline = null;
-        Retire(0, held1);
-        Retire(0, held2);
+        RetireObject(held1);
+        RetireObject(held2);
         held1 = held2 = 0;
         haveParams = false;
         stateKey = -1;
@@ -170,29 +161,17 @@ internal sealed unsafe class SkyMapFeature : Feature
     /// draw, else the last frame's).</summary>
     internal nint SkyMapSrvForRecord()
     {
-        if (!Enabled || pipeline == null || lastRecordTick == 0 || pipeline->Srv == 0)
+        var pipeline = program.Current;
+        if (!Enabled || pipeline == null || !pushed)
             return 0;
         D3DCompiler.AddRef(pipeline->Srv);
         return pipeline->Srv;
     }
 
-    public override void Update()
-    {
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            if (now - retired[i].Tick < RetireMilliseconds)
-                continue;
-            if (retired[i].Block != 0)
-                Release((Pipeline*)retired[i].Block);
-            D3DCompiler.Release(retired[i].Com);
-            retired.RemoveAt(i);
-        }
-    }
-
     public override void Record(nint context)
     {
-        if (pipeline == null || manager.Find("water")?.Enabled != true)
+        var pipeline = program.Current;
+        if (pipeline == null || Host.Find("water")?.Enabled != true)
             return;
         var readStart = System.Diagnostics.Stopwatch.GetTimestamp();   // debug timing
         ModuleInfo.BeginReadScope();   // its guarded reads share VirtualQuery results (ModuleInfo)
@@ -223,17 +202,17 @@ internal sealed unsafe class SkyMapFeature : Feature
         var sky1 = clear ? 0 : held1;
         var sky2 = !clear && two ? held2 : 0;
         var arg = new BuildArg { Pipeline = pipeline, Sky1 = sky1, Sky2 = sky2, Constants = constants };
-        manager.Params.PushBindCompute(context, ParamsBindKey);   // if not bound, CSSky reads 0, so no debug view
+        Host.Params.PushBindCompute(context, ParamsBindKey);   // if not bound, CSSky reads 0, so no debug view
         var built = RenderHook.PushCallback(context, BuildKey, &OnBuild, arg);
-        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
+        Host.Params.PushUnbindCompute(context, ParamsUnbindKey);
         if (built)
         {
-            var scene = manager.DebugMode(this, "SKY_DEBUG") != 0 ? SceneColour() : null;
+            var scene = Host.DebugMode(this, "SKY_DEBUG") != 0 ? SceneColour() : null;
             if (scene != null)
                 RenderHook.PushCallback(context, ViewKey, &OnView, new ViewArg { Pipeline = pipeline, Scene = scene });
             RenderHook.PushCallback(context, BindKey, &OnBind, new BindArg { Srv = pipeline->Srv });
             RenderHook.PushCallback(context, UnbindKey, &OnBind, new BindArg());
-            lastRecordTick = Environment.TickCount64;
+            pushed = true;
             var key = (clear ? 1 : 0) | (two ? 2 : 0) | (seenThisFrame ? 4 : 0);   // the string only when it changes
             if (key != stateKey)
             {
@@ -546,7 +525,7 @@ internal sealed unsafe class SkyMapFeature : Feature
         if (srv == held)
             return;
         D3DCompiler.AddRef(srv);
-        Retire(0, held);
+        RetireObject(held);
         held = srv;
     }
 
@@ -672,91 +651,27 @@ internal sealed unsafe class SkyMapFeature : Feature
 
     // ---- main thread: creating and releasing ----
 
-    private Pipeline* Build()
+    // runs on a build worker: touches no feature or manager state
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        var d = (nint)device->D3D11Forwarder;
-        var source = ShaderSource.Load(manager.ShaderPath(ShaderFile), manager.Values, manager.ParamLayout);
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
+        p->Sky = s.Compute("CSSky");
+        p->Down = s.Compute("CSDown");
+        p->Constants = s.ConstantBuffer((uint)sizeof(MapConstants));
+        p->Sampler = s.LinearClampSampler();
+        const uint format = D3D11Views.FormatR16G16B16A16Float;
+        p->Texture = Gpu.Check(D3D11Views.CreateTexture(s.Device, Width, Height, Mips, 1, format,
+                                   D3D11.BindShaderResource | D3D11.BindUnorderedAccess, 0, out var hr), hr, "sky map");
+        p->Srv = Gpu.Check(D3D11Views.CreateSrv(s.Device, p->Texture, format, D3D11Views.SrvTexture2D, 0, Mips), -1, "sky map SRV");
+        for (uint m = 0; m < Mips; m++)
         {
-            p->Sky = Shader(d, source, "CSSky");
-            p->Down = Shader(d, source, "CSDown");
-            p->Constants = D3D11.CreateConstantBuffer(d, (uint)sizeof(MapConstants), out var hr);
-            p->Sampler = D3D11Views.CreateLinearClampSampler(d);
-            const uint format = D3D11Views.FormatR16G16B16A16Float;
-            p->Texture = D3D11Views.CreateTexture(d, Width, Height, Mips, 1, format,
-                                                  D3D11.BindShaderResource | D3D11.BindUnorderedAccess, 0, out var hr2);
-            if (p->Constants == 0 || p->Sampler == 0 || p->Texture == 0)
-                throw new InvalidOperationException($"sky map resources: hr 0x{hr:X8} / 0x{hr2:X8}");
-            p->Srv = D3D11Views.CreateSrv(d, p->Texture, format, D3D11Views.SrvTexture2D, 0, Mips);
-            for (uint m = 0; m < Mips; m++)
-            {
-                p->MipSrv[m] = D3D11Views.CreateSrv(d, p->Texture, format, D3D11Views.SrvTexture2D, m, 1);
-                p->MipUav[m] = D3D11Views.CreateUav(d, p->Texture, format, D3D11Views.UavTexture2D, m);
-                if (p->MipSrv[m] == 0 || p->MipUav[m] == 0)
-                    throw new InvalidOperationException($"sky map views of mip {m}");
-            }
-            if (p->Srv == 0)
-                throw new InvalidOperationException("sky map SRV");
-            srvVtable = *(nint*)p->Srv;
-            return p;
+            p->MipSrv[m] = Gpu.Check(D3D11Views.CreateSrv(s.Device, p->Texture, format, D3D11Views.SrvTexture2D, m, 1), -1, $"sky map SRV of mip {m}");
+            p->MipUav[m] = Gpu.Check(D3D11Views.CreateUav(s.Device, p->Texture, format, D3D11Views.UavTexture2D, m), -1, $"sky map UAV of mip {m}");
         }
-        catch
-        {
-            Release(p);
-            throw;
-        }
-    }
-
-    private nint Shader(nint device, string source, string entry)
-    {
-        var code = D3DCompiler.Compile(source, manager.ShaderPath(ShaderFile), entry, "cs_5_0", manager.Defines,
-                                       out var messages)
-                   ?? throw new InvalidOperationException($"{entry}: {messages}");
-        var shader = D3D11.CreateShader(device, D3D11.CreateComputeShaderIndex, code, out var hr);
-        return shader != 0 ? shader : throw new InvalidOperationException($"create {entry}: hr 0x{hr:X8}");
-    }
-
-    private void Retire(nint block, nint com)
-    {
-        if (block != 0 || com != 0)
-            retired.Add((block, com, Environment.TickCount64));
-    }
-
-    private static void Release(Pipeline* p)
-    {
-        if (p == null)
-            return;
-        for (var m = 0; m < Mips; m++)
-        {
-            D3DCompiler.Release((nint)p->MipSrv[m]);
-            D3DCompiler.Release((nint)p->MipUav[m]);
-        }
-        D3DCompiler.Release(p->Srv);
-        D3DCompiler.Release(p->Texture);
-        D3DCompiler.Release(p->Sky);
-        D3DCompiler.Release(p->Down);
-        D3DCompiler.Release(p->Constants);
-        D3DCompiler.Release(p->Sampler);
-        NativeMemory.Free(p);
     }
 
     public override void Dispose()
     {
-        if (Enabled)
-            OnDisable();
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-        {
-            if (r.Block != 0)
-                Release((Pipeline*)r.Block);
-            D3DCompiler.Release(r.Com);
-        }
-        retired.Clear();
+        RetireObject(held1);
+        RetireObject(held2);
     }
 }

@@ -5,12 +5,10 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.ClusteredLighting;
@@ -31,7 +29,6 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     private const uint GridKey = 0xC6FFFFE5;
     private const uint TileSize = 32, Slices = 24, MaxLights = 1024;
     private const int ClusteredView = 0, ReferenceView = 1, DifferenceView = 2, GridView = 3;
-    private const int RetireFrames = 4, RetireMilliseconds = 500;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Frame
@@ -55,12 +52,12 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
     {
+        public int Completed, Pad;
         public nint Build, Count, Vertex, Clustered, Reference, Difference, Grid;
         public nint Blend, GridBlend, DepthOff, Rasterizer, Constants, Lights, LightsSrv;
-        public int Completed;
     }
 
-    private const int PipelineObjects = 14;
+    private const int PipelineHeader = 8;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Image
@@ -95,29 +92,21 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         // The frame's GpuLight records follow this header in the game's command arena.
     }
 
-    private readonly record struct Retired(nint Resource, bool Pipeline, int Frame, long Tick);
-    private readonly List<Retired> retired = new();
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly PipelineBuild build = new();
-    private static readonly Dictionary<string, float> ShaderDefaults = new();
-    private Pipeline* pipeline;
+    private ShaderProgram<Pipeline> program = null!;
     private nint maskBuffer, maskSrv, maskUav;
     private DiffuseCopies diffuseCopies;
     private uint diffuseWidth, diffuseHeight;
     private nint gridBuffer, gridSrv, gridUav;
     private uint gridElements;
     private uint maskElements;
-    private int frame, mode, debugSlice = -1;
+    private int mode, debugSlice = -1;
     private uint lights, width, height;
-    private long lastRecord;
-    private string? compiledSource, error;
     private string state = "waiting";
 
-    public ClusteredLightingFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
+        program = AddShaders<Pipeline>(ShaderFile, Build, offset: PipelineHeader);
+        var manager = Host;
         manager.Profiler.Add(Id, "C/3 clustered directional copy", CaptureKey - 1, CaptureKey + 1);
         manager.Profiler.Add(Id, "C/3 clustered punctual copy", PunctualKey - 1, PunctualKey + 1);
         manager.Profiler.Add(Id, "C/3 clustered light lists", BuildKey - 1, BuildKey + 1);
@@ -128,12 +117,11 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     public override string Id => "clusteredlighting";
     public override string Title => "Clustered Lighting";
     public override string Summary => "Groups local lights by depth and screen tile, with a grid for inspecting light counts.";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
-    public override string Status => !Enabled ? "off" : error ?? state;
+    public override string Status => !Enabled ? "off" : program.Error ?? state;
     public override object DebugState => new
     {
-        state, error, mode, debugSlice, lights, width, height, maskElements, slices = Slices,
-        completed = pipeline == null ? 0 : Volatile.Read(ref pipeline->Completed),
+        state, error = program.Error, mode, debugSlice, lights, width, height, maskElements, slices = Slices,
+        completed = program.Current == null ? 0 : Volatile.Read(ref program.Current->Completed),
         keys = $"0x{CaptureKey:X8}, 0x{PunctualKey:X8}, 0x{BuildKey:X8}, 0x{ShadeKey:X8}, 0x{GridKey:X8}",
     };
 
@@ -172,79 +160,21 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     protected override string? OnEnable()
     {
         state = "compiling";
-        ReloadPipeline();
-        return error;
-    }
-
-    public override void ShadersChanged()
-    {
-        if (Enabled)
-            ReloadPipeline();
-    }
-
-    private void ReloadPipeline()
-    {
-        try
-        {
-            var path = manager.ShaderPath(ShaderFile);
-            var source = ShaderSource.Load(path, ShaderDefaults);
-            if (source == compiledSource)
-                return;
-            var device = Device3D();
-            build.Start(device, () => CreatePipeline(device, source, path), ReleasePipeline);
-            compiledSource = source;
-            error = null;
-        }
-        catch (Exception e)
-        {
-            error = e.Message;
-            log.Error($"{Id}: {error}");
-        }
+        return null;
     }
 
     protected override void OnDisable()
     {
-        build.Cancel();
         SceneLights.StopFullCapture(SceneLights.Consumer.ClusteredLighting);
-        Retire((nint)pipeline, true);
-        pipeline = null;
         RetireMasks();
         RetireGrid();
         RetireDiffuse();
-        compiledSource = error = null;
-    }
-
-    public override void Update()
-    {
-        frame++;
-        if (build.TryTake(out var result, out var failure))
-        {
-            error = failure;
-            if (result != 0)
-            {
-                Retire((nint)pipeline, true);
-                pipeline = (Pipeline*)result;
-            }
-            else
-            {
-                compiledSource = null;
-                log.Error($"{Id}: {failure}");
-            }
-        }
-        long now = Environment.TickCount64;
-        for (int i = retired.Count - 1; i >= 0; i--)
-        {
-            var entry = retired[i];
-            if (frame - entry.Frame < RetireFrames || now - entry.Tick < RetireMilliseconds)
-                continue;
-            Release(entry);
-            retired.RemoveAt(i);
-        }
     }
 
     public override void Record(nint context)
     {
-        mode = Math.Clamp(manager.DebugMode(this, "CLUSTERED_LIGHTS_VIEW", ClusteredView), ClusteredView, GridView);
+        mode = Math.Clamp(Host.DebugMode(this, "CLUSTERED_LIGHTS_VIEW", ClusteredView), ClusteredView, GridView);
+        var pipeline = program.Current;
         if (pipeline == null)
             return;
         var rtm = RenderTargetManager.Instance();
@@ -381,7 +311,6 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
                 state = "could not record directional diffuse copy";
                 return;
             }
-            lastRecord = Environment.TickCount64;
             if (!RenderHook.PushCallback(context, PunctualKey, &CaptureDiffuse,
                 new Capture { Work = work, Destination = work->Copies.Punctual.Texture, Flag = 2 }))
             {
@@ -394,7 +323,6 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             state = "could not record light list pass";
             return;
         }
-        lastRecord = Environment.TickCount64;
         state = !RenderHook.PushCallback(context, grid ? GridKey : ShadeKey, &Shade, arg)
             ? "could not record clustered lighting" : grid ? "cluster grid overlay" : "clustered opaque diffuse";
     }
@@ -548,21 +476,13 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     {
         if (maskElements >= elements)
             return true;
-        var device = Device3D();
-        uint capacity = BitOperations.RoundUpToPowerOf2(elements);
-        var buffer = D3D11.CreateStructuredBuffer(device, capacity, sizeof(uint),
-            D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out _);
-        var srv = buffer == 0 ? 0 : D3D11.CreateShaderResourceView(device, buffer, out _);
-        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, buffer, out _);
-        if (uav == 0)
+        if (!MakeBuffer(elements, sizeof(uint), out var made))
         {
-            D3DCompiler.Release(srv);
-            D3DCompiler.Release(buffer);
             state = "could not allocate cluster masks";
             return false;
         }
         RetireMasks();
-        (maskBuffer, maskSrv, maskUav, maskElements) = (buffer, srv, uav, capacity);
+        (maskBuffer, maskSrv, maskUav, maskElements) = made;
         return true;
     }
 
@@ -570,38 +490,44 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     {
         if (gridElements >= elements)
             return true;
-        var device = Device3D();
-        uint capacity = BitOperations.RoundUpToPowerOf2(elements);
-        var buffer = D3D11.CreateStructuredBuffer(device, capacity, 2 * sizeof(uint),
-            D3D11.BindShaderResource | D3D11.BindUnorderedAccess, out _);
-        var srv = buffer == 0 ? 0 : D3D11.CreateShaderResourceView(device, buffer, out _);
-        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, buffer, out _);
-        if (uav == 0)
+        if (!MakeBuffer(elements, 2 * sizeof(uint), out var made))
         {
-            D3DCompiler.Release(srv);
-            D3DCompiler.Release(buffer);
             state = "could not allocate cluster counts";
             return false;
         }
         RetireGrid();
-        (gridBuffer, gridSrv, gridUav, gridElements) = (buffer, srv, uav, capacity);
+        (gridBuffer, gridSrv, gridUav, gridElements) = made;
         return true;
+    }
+
+    // rounds the size up so small changes in the count reuse the buffer
+    private static bool MakeBuffer(uint elements, uint stride, out (nint, nint, nint, uint) made)
+    {
+        var capacity = BitOperations.RoundUpToPowerOf2(elements);
+        try
+        {
+            var (buffer, srv, uav) = Gpu.Buffer(capacity, stride);
+            made = (buffer, srv, uav, capacity);
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            made = default;
+            return false;
+        }
     }
 
     private bool EnsureDiffuse(uint width, uint height)
     {
         if (diffuseCopies.Final.Texture != 0 && diffuseWidth == width && diffuseHeight == height)
             return true;
-        var device = Device3D();
-        Image CreateImage()
+        var copies = new DiffuseCopies();
+        try
         {
-            var texture = D3D11.CreateTexture2D(device, width, height, D3D11.FormatR11G11B10Float,
-                D3D11.BindShaderResource, out _);
-            return new Image { Texture = texture, Srv = texture == 0 ? 0 : D3D11.CreateShaderResourceView(device, texture, out _) };
+            foreach (ref var image in new Span<Image>(&copies, 3))
+                (image.Texture, image.Srv, _) = Gpu.Texture(width, height, D3D11.FormatR11G11B10Float, uav: false);
         }
-
-        var copies = new DiffuseCopies { Directional = CreateImage(), Punctual = CreateImage(), Final = CreateImage() };
-        if (copies.Directional.Srv == 0 || copies.Punctual.Srv == 0 || copies.Final.Srv == 0)
+        catch (InvalidOperationException)
         {
             foreach (var image in new ReadOnlySpan<Image>(&copies, 3))
             {
@@ -616,135 +542,75 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         return true;
     }
 
-    private static nint Device3D()
+    // runs on a build worker: touches no feature or manager state
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        return device == null || device->D3D11Forwarder == null
-            ? throw new InvalidOperationException("no D3D11 device") : (nint)device->D3D11Forwarder;
-    }
-
-    private static nint CreatePipeline(nint device, string source, string path)
-    {
-        nint Shader(string entry, string target, int index, int mode = 0)
+        static (string, string) Pass(int pass) => ("CLUSTERED_LIGHTS_PASS", pass.ToString());
+        p->Build = s.Compute("Build", Pass(0));
+        p->Count = s.Compute("CountGrid", Pass(0));
+        p->Vertex = s.Vertex("Fullscreen", Pass(0));
+        p->Clustered = s.Pixel("ShadeOpaque", Pass(0));
+        p->Reference = s.Pixel("ShadeOpaque", Pass(ReferenceView));
+        p->Difference = s.Pixel("ShadeOpaque", Pass(DifferenceView));
+        p->Grid = s.Pixel("DrawGrid", Pass(0));
+        p->Blend = s.Blend(new D3D11.BlendDesc { Rt0 = new D3D11.RenderTargetBlendDesc { WriteMask = 0xF } });
+        p->GridBlend = s.Blend(new D3D11.BlendDesc
         {
-            var code = D3DCompiler.Compile(source, path, entry, target, [("CLUSTERED_LIGHTS_PASS", mode.ToString())], out var messages)
-                ?? throw new InvalidOperationException($"{entry} ({mode}): {messages}");
-            return Check(D3D11.CreateShader(device, index, code, out var hr), hr, entry);
-        }
-
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
-        {
-            p->Build = Shader("Build", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Count = Shader("CountGrid", "cs_5_0", D3D11.CreateComputeShaderIndex);
-            p->Vertex = Shader("Fullscreen", "vs_5_0", D3D11.CreateVertexShaderIndex);
-            p->Clustered = Shader("ShadeOpaque", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            p->Reference = Shader("ShadeOpaque", "ps_5_0", D3D11.CreatePixelShaderIndex, 1);
-            p->Difference = Shader("ShadeOpaque", "ps_5_0", D3D11.CreatePixelShaderIndex, DifferenceView);
-            p->Grid = Shader("DrawGrid", "ps_5_0", D3D11.CreatePixelShaderIndex);
-            var replace = new D3D11.BlendDesc { Rt0 = new D3D11.RenderTargetBlendDesc { WriteMask = 0xF } };
-            p->Blend = Check(D3D11.CreateBlendState(device, replace, out var hr), hr, "replace blend");
-            var grid = new D3D11.BlendDesc
+            Rt0 = new D3D11.RenderTargetBlendDesc
             {
-                Rt0 = new D3D11.RenderTargetBlendDesc
-                {
-                    BlendEnable = 1, SrcBlend = D3D11.BlendSrcAlpha, DestBlend = D3D11.BlendInvSrcAlpha,
-                    BlendOp = D3D11.BlendOpAdd, SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendZero,
-                    BlendOpAlpha = D3D11.BlendOpAdd, WriteMask = 0x7,
-                },
-            };
-            p->GridBlend = Check(D3D11.CreateBlendState(device, grid, out hr), hr, "grid blend");
-            var depth = new D3D11.DepthStencilDesc
-            {
-                DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
-                FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
-                BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
-            };
-            p->DepthOff = Check(D3D11.CreateDepthStencilState(device, depth, out hr), hr, "depth state");
-            var raster = new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 };
-            p->Rasterizer = Check(D3D11.CreateRasterizerState(device, raster, out hr), hr, "rasterizer");
-            p->Constants = Check(D3D11.CreateConstantBuffer(device, (uint)sizeof(Frame), out hr), hr, "frame buffer");
-            p->Lights = Check(D3D11.CreateStructuredBuffer(device, MaxLights, (uint)sizeof(GpuLight),
-                D3D11.BindShaderResource, out hr), hr, "light buffer");
-            p->LightsSrv = Check(D3D11.CreateShaderResourceView(device, p->Lights, out hr), hr, "light SRV");
-            return (nint)p;
-        }
-        catch
+                BlendEnable = 1, SrcBlend = D3D11.BlendSrcAlpha, DestBlend = D3D11.BlendInvSrcAlpha,
+                BlendOp = D3D11.BlendOpAdd, SrcBlendAlpha = D3D11.BlendOne, DestBlendAlpha = D3D11.BlendZero,
+                BlendOpAlpha = D3D11.BlendOpAdd, WriteMask = 0x7,
+            },
+        });
+        p->DepthOff = s.DepthStencil(new D3D11.DepthStencilDesc
         {
-            ReleasePipeline((nint)p);
-            throw;
-        }
+            DepthFunc = 8, StencilReadMask = 0xFF, StencilWriteMask = 0xFF,
+            FrontFail = 1, FrontDepthFail = 1, FrontPass = 1, FrontFunc = 8,
+            BackFail = 1, BackDepthFail = 1, BackPass = 1, BackFunc = 8,
+        });
+        p->Rasterizer = s.Rasterizer(new D3D11.RasterizerDesc { FillMode = 3, CullMode = 1, DepthClipEnable = 1 });
+        p->Constants = s.ConstantBuffer((uint)sizeof(Frame));
+        p->Lights = Gpu.Check(D3D11.CreateStructuredBuffer(s.Device, MaxLights, (uint)sizeof(GpuLight),
+            D3D11.BindShaderResource, out var hr), hr, "light buffer");
+        p->LightsSrv = Gpu.Check(D3D11.CreateShaderResourceView(s.Device, p->Lights, out hr), hr, "light SRV");
     }
-
-    private static nint Check(nint resource, int hr, string name) =>
-        resource != 0 ? resource : throw new InvalidOperationException($"{name}: hr 0x{hr:X8}");
 
     private void RetireMasks()
     {
-        Retire(maskUav);
-        Retire(maskSrv);
-        Retire(maskBuffer);
+        RetireObject(maskUav);
+        RetireObject(maskSrv);
+        RetireObject(maskBuffer);
         maskBuffer = maskSrv = maskUav = 0;
         maskElements = 0;
     }
 
     private void RetireGrid()
     {
-        Retire(gridUav);
-        Retire(gridSrv);
-        Retire(gridBuffer);
+        RetireObject(gridUav);
+        RetireObject(gridSrv);
+        RetireObject(gridBuffer);
         gridBuffer = gridSrv = gridUav = 0;
         gridElements = 0;
     }
 
     private void RetireDiffuse()
     {
-        Retire(diffuseCopies.Directional.Srv);
-        Retire(diffuseCopies.Directional.Texture);
-        Retire(diffuseCopies.Punctual.Srv);
-        Retire(diffuseCopies.Punctual.Texture);
-        Retire(diffuseCopies.Final.Srv);
-        Retire(diffuseCopies.Final.Texture);
+        var copies = diffuseCopies;
+        foreach (var image in new ReadOnlySpan<Image>(&copies, 3))
+        {
+            RetireObject(image.Srv);
+            RetireObject(image.Texture);
+        }
         diffuseCopies = default;
         diffuseWidth = diffuseHeight = 0;
     }
 
-    private void Retire(nint resource, bool isPipeline = false)
-    {
-        if (resource != 0)
-            retired.Add(new Retired(resource, isPipeline, frame, Environment.TickCount64));
-    }
-
-    private static void Release(Retired retired)
-    {
-        if (retired.Pipeline)
-            ReleasePipeline(retired.Resource);
-        else
-            D3DCompiler.Release(retired.Resource);
-    }
-
-    private static void ReleasePipeline(nint address)
-    {
-        var objects = (nint*)address;
-        for (var i = 0; i < PipelineObjects; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free(objects);
-    }
-
     public override void Dispose()
     {
-        build.Dispose();
         SceneLights.StopFullCapture(SceneLights.Consumer.ClusteredLighting);
-        Retire((nint)pipeline, true);
-        pipeline = null;
         RetireMasks();
         RetireGrid();
         RetireDiffuse();
-        long elapsed = Environment.TickCount64 - lastRecord;
-        if (lastRecord != 0 && elapsed < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - elapsed));
-        foreach (var entry in retired)
-            Release(entry);
-        retired.Clear();
     }
 }

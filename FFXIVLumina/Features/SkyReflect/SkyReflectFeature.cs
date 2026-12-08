@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Environment;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVLumina.Core;
@@ -43,7 +42,6 @@ internal sealed unsafe class SkyReflectFeature : Feature
     private const uint FormatBgra8 = 87;           // DXGI_FORMAT_B8G8R8A8_UNORM (engine 0x1450)
     private const uint Half4 = D3D11Views.FormatR16G16B16A16Float;
     private const int PendingFrames = 3;           // the copy repeats this many frames after the game's copy is done
-    private const long RetireMilliseconds = 500;
     private static readonly uint[] LobeSamples = [1, 8, 16, 16, 16, 16, 16, 16];
     private const uint FormatR32Uint = 42;
     private const int CountSlots = 64;             // cubes the sky count covers (debug)
@@ -57,24 +55,29 @@ internal sealed unsafe class SkyReflectFeature : Feature
     }
 
     /// <summary>Ours, matched to one game array: its texture and views, and views of the game's texture.</summary>
+    /// <remarks>Plain data comes first. Every field from <see cref="BakedLayers"/> on is a D3D object we own.</remarks>
     [StructLayout(LayoutKind.Sequential)]
     private struct Array
     {
         public KernelTexture* Game;     // the game's Kernel::Texture (compared, never dereferenced once replaced)
         public nint GameResource;       // its ID3D11Texture2D (our views hold it)
-        public nint BakedLayers, BakedCubes;   // our SRVs of the game's texture: Texture2DArray, TextureCubeArray
-        public nint Texture, Srv;
-        // one cube the passes write (UAV per mip, 6 layers), then copied into ours: ours may be bound as an SRV in any
-        // stage when the pass runs, and binding a UAV of it would make D3D11 unbind that SRV behind the game's back
-        public nint Scratch;
-        public fixed long Uav[(int)Mips];
         public uint Cubes;
         public int Copied;              // render thread: 1 once every layer of every mip was copied
-        // debug: sky texels per cube (CSCount at each full copy → staging, mapped without waiting a later frame)
-        public nint CountTexture, CountUav, CountStaging;
         public int CountState;          // 0 none, 1 copied to staging (render thread maps it), 2 SkyTexels valid
+        public int Pad;
         public fixed uint SkyTexels[CountSlots];
+        public nint BakedLayers, BakedCubes;   // our SRVs of the game's texture: Texture2DArray, TextureCubeArray
+        public nint Texture, Srv;
+        // One cube the passes write, then copied into ours.
+        // - Ours may be bound as a shader input anywhere when the pass runs.
+        // - Binding a writable view of it would make D3D11 unbind that input behind the game's back.
+        public nint Scratch;
+        public fixed long Uav[(int)Mips];
+        // debug: sky texels per cube, counted at each full copy and read back a later frame
+        public nint CountTexture, CountUav, CountStaging;
     }
+
+    private static readonly int ArrayHeader = (int)Marshal.OffsetOf<Array>(nameof(Array.BakedLayers));
 
     /// <summary>cbuffer Live (sky_reflect.hlsl).</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -121,13 +124,8 @@ internal sealed unsafe class SkyReflectFeature : Feature
         public Constants C;
     }
 
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly EnvProbeService probe;
-    private readonly List<(nint Block, int Kind, long Tick)> retired = new();   // kind 0 pipeline, 1 array, 2 COM
-    private readonly PipelineBuild build = new();   // compiles and creates on a worker (Core/PipelineBuild.cs)
-    private Pipeline* pipeline;
-    private string? compiledSource;   // the source the pipeline was built, or is being built, from
+    private EnvProbeService probe = null!;
+    private ShaderProgram<Pipeline> program = null!;
     private Array* array;
     private nint original;          // the game's SRV, ours to hold while ours is in the slot
     private bool swapped;
@@ -138,16 +136,14 @@ internal sealed unsafe class SkyReflectFeature : Feature
     private int cameraRecord = -1;  // the record bg_composite picks at the camera (debug)
     private uint cursor;            // round robin over (slice, mip)
     private uint frame;
-    private long lastRecordTick;
     private string state = "off";
     private string liveState = "";
 
-    public SkyReflectFeature(FeatureManager manager, IPluginLog log)
+    protected override void Setup()
     {
-        this.manager = manager;
-        this.log = log;
-        probe = EnvProbeService.Register(manager);
-        manager.Profiler.Add("skyreflect", "C/9 Lumina sky reflections", ParamsBindKey - 1, ParamsUnbindKey + 1);
+        program = AddShaders<Pipeline>(ShaderFile, Build);
+        probe = EnvProbeService.Register(Host);
+        Host.Profiler.Add("skyreflect", "C/9 Lumina sky reflections", ParamsBindKey - 1, ParamsUnbindKey + 1);
     }
 
     public override string Id => "skyreflect";
@@ -157,8 +153,9 @@ internal sealed unsafe class SkyReflectFeature : Feature
         "baked reflection saw sky, instead of the zone's ambient light. The baked buildings, terrain and interiors in the " +
         "reflections stay the game's (an interior's bake has no sky, so it stays as it was).";
 
-    public override string Status => !Enabled ? "off (the game's baked reflections)" : $"{state}{liveState}";
-    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
+    public override string Status => !Enabled ? "off (the game's baked reflections)"
+                                     : program.Error is { } error ? $"{state}{liveState}; shaders failed: {error}"
+                                     : $"{state}{liveState}";
 
     public override object DebugState => new
     {
@@ -176,15 +173,6 @@ internal sealed unsafe class SkyReflectFeature : Feature
 
     protected override string? OnEnable()
     {
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            log.Error($"skyreflect: {e.Message}");
-            return e.Message.Split('\n')[0];
-        }
         probe.AcquireLighting(this);
         state = "compiling the shaders (the game's baked reflections until then)";
         return null;
@@ -192,83 +180,21 @@ internal sealed unsafe class SkyReflectFeature : Feature
 
     protected override void OnDisable()
     {
-        build.Cancel();
         Unswap();
         RetireArray();
-        RetirePipeline();
         probe.ReleaseLighting(this);
-        compiledSource = null;
         slots = [];
         anyLive = restoreAll = false;
         state = "off";
         liveState = "";
     }
 
-    public override void ShadersChanged()
-    {
-        if (!Enabled)
-            return;
-        try
-        {
-            StartBuild();
-        }
-        catch (Exception e)
-        {
-            state = $"cannot read the shaders (old ones kept): {e.Message.Split('\n')[0]}";
-            log.Error($"skyreflect: {e.Message}");
-        }
-    }
-
-    // compiles on a worker (PipelineBuild); the old pipeline, or none, is used until TakeBuild swaps the new one in
-    private void StartBuild()
-    {
-        var path = manager.ShaderPath(ShaderFile);
-        var source = Source();
-        if (source == compiledSource)
-            return;
-        compiledSource = source;
-        var defines = new List<(string Name, string Value)>(manager.Defines);
-        var device = Device3D();
-        build.Start(device, () => (nint)Build(device, source, path, defines), b => Release(b, 0));
-    }
-
-    private void TakeBuild()
-    {
-        if (!build.TryTake(out var built, out var error))
-            return;
-        if (error != null)
-        {
-            state = pipeline == null ? $"shaders failed (the game's baked reflections): {error.Split('\n')[0]}"
-                                     : $"recompile failed (old shaders kept): {error.Split('\n')[0]}";
-            log.Error($"skyreflect: {error}");
-            return;
-        }
-        if (!Enabled)
-        {
-            Release(built, 0);
-            return;
-        }
-        RetirePipeline();
-        pipeline = (Pipeline*)built;
-    }
-
-    private string Source() => ShaderSource.Load(manager.ShaderPath(ShaderFile), manager.Values, manager.ParamLayout);
-
     // ---- main thread ----
 
     public override void Update()
     {
-        TakeBuild();
         probe.Update();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            if (now - retired[i].Tick < RetireMilliseconds)
-                continue;
-            Release(retired[i].Block, retired[i].Kind);
-            retired.RemoveAt(i);
-        }
-        if (!Enabled || pipeline == null)
+        if (!Enabled || program.Current == null)
             return;
         frame++;
         var env = EnvManager.Instance();
@@ -312,7 +238,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
     private void ChooseLive()
     {
         var why = "";
-        var sky = manager.Find("sky");
+        var sky = Host.Find("sky");
         var a = probe.AmbientBytes;
         var count = a.Length >= 4 ? BitConverter.ToUInt32(a) : 0;
         if (slots.Length != array->Cubes)
@@ -435,6 +361,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
     public override void Record(nint context)
     {
         probe.Record(context);
+        var pipeline = program.Current;
         if (pipeline == null || array == null)
             return;
         var arg = new Arg { Pipeline = pipeline, Array = array };
@@ -469,7 +396,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
         }
         nint sky = 0;
         var pick = swapped && anyLive ? Pick(out arg.LiveMips) : -1;
-        if (pick >= 0 && (sky = (manager.Find("sky") as Sky.SkyMapFeature)?.SkyMapSrvForRecord() ?? 0) != 0)
+        if (pick >= 0 && (sky = (Host.Find("sky") as Sky.SkyMapFeature)?.SkyMapSrvForRecord() ?? 0) != 0)
         {
             arg.Sky = sky;
             arg.Probe = probe.RadianceForRecord;   // 0 unless the water holds the cube and it recorded this frame
@@ -488,14 +415,10 @@ internal sealed unsafe class SkyReflectFeature : Feature
                 D3DCompiler.Release(sky);
             return;
         }
-        if (sky != 0)
-            retired.Add((sky, 2, Environment.TickCount64));   // the SkyMapFeature reference, released after the frame
-        manager.Params.PushBindCompute(context, ParamsBindKey);   // if not bound, the shader reads 0, so no debug view
-        var pushed = RenderHook.PushCallback(context, Key, &OnFrame, arg);
-        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
-        if (!pushed)
-            return;
-        lastRecordTick = Environment.TickCount64;
+        RetireObject(sky);   // the sky map's reference, released once the frame is done with it
+        Host.Params.PushBindCompute(context, ParamsBindKey);   // if not bound, the shader reads 0, so no debug view
+        RenderHook.PushCallback(context, Key, &OnFrame, arg);
+        Host.Params.PushUnbindCompute(context, ParamsUnbindKey);
     }
 
     /// <summary>This frame's live work: the first live slice still to fill (every mip), else the next live (slice, mip)
@@ -654,42 +577,14 @@ internal sealed unsafe class SkyReflectFeature : Feature
 
     // ---- creating, swapping, releasing (main thread) ----
 
-    private static nint Device3D()
+    // runs on a build worker: touches no feature or manager state
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
-
-    // worker thread (PipelineBuild): touches no feature or manager state
-    private static Pipeline* Build(nint device, string source, string path, List<(string Name, string Value)> defines)
-    {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
-        {
-            p->Copy = Shader(device, source, path, defines, "CSCopy");
-            p->Live = Shader(device, source, path, defines, "CSLive");
-            p->Count = Shader(device, source, path, defines, "CSCount");
-            p->Constants = D3D11.CreateConstantBuffer(device, (uint)sizeof(Constants), out var hr);
-            p->Sampler = D3D11Views.CreateLinearClampSampler(device);
-            if (p->Constants == 0 || p->Sampler == 0)
-                throw new InvalidOperationException($"constants / sampler: hr 0x{hr:X8}");
-            return p;
-        }
-        catch
-        {
-            Release((nint)p, 0);
-            throw;
-        }
-    }
-
-    private static nint Shader(nint device, string source, string path, List<(string Name, string Value)> defines, string entry)
-    {
-        var code = D3DCompiler.Compile(source, path, entry, "cs_5_0", defines, out var messages)
-                   ?? throw new InvalidOperationException($"{entry}: {messages}");
-        var shader = D3D11.CreateShader(device, D3D11.CreateComputeShaderIndex, code, out var hr);
-        return shader != 0 ? shader : throw new InvalidOperationException($"create {entry}: hr 0x{hr:X8}");
+        p->Copy = s.Compute("CSCopy");
+        p->Live = s.Compute("CSLive");
+        p->Count = s.Compute("CSCount");
+        p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
+        p->Sampler = s.LinearClampSampler();
     }
 
     /// <summary>Ours for the game's array, when it is the shape this build makes (256², 8 mips, B8G8R8A8, cubes).</summary>
@@ -710,7 +605,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
                     $"{desc.ArraySize} layers, misc 0x{desc.MiscFlags:X}): left alone";
             return false;
         }
-        var device = Device3D();
+        var device = Gpu.Device();
         var cubes = desc.ArraySize / 6;
         var t = (Array*)NativeMemory.AllocZeroed((nuint)sizeof(Array));
         t->Game = game;
@@ -745,7 +640,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
         }
         if (!ok)
         {
-            Release((nint)t, 1);
+            GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Array>(ArrayHeader), ArrayHeader);
             state = $"could not create ours ({cubes} cubes): hr 0x{hr:X8} / 0x{hr2:X8}";
             return false;
         }
@@ -776,65 +671,11 @@ internal sealed unsafe class SkyReflectFeature : Feature
         swapped = false;
     }
 
-    private void RetireArray()
-    {
-        if (array != null)
-            retired.Add(((nint)array, 1, Environment.TickCount64));
-        array = null;
-    }
+    private void RetireArray() => Retire(ref array, ArrayHeader);
 
-    private void RetirePipeline()
-    {
-        if (pipeline != null)
-            retired.Add(((nint)pipeline, 0, Environment.TickCount64));
-        pipeline = null;
-    }
-
-    private static void Release(nint block, int kind)
-    {
-        if (block == 0)
-            return;
-        if (kind == 2)
-        {
-            D3DCompiler.Release(block);
-            return;
-        }
-        if (kind == 1)
-        {
-            var t = (Array*)block;
-            for (var m = 0; m < Mips; m++)
-                D3DCompiler.Release((nint)t->Uav[m]);
-            D3DCompiler.Release(t->Srv);
-            D3DCompiler.Release(t->Texture);
-            D3DCompiler.Release(t->Scratch);
-            D3DCompiler.Release(t->BakedLayers);
-            D3DCompiler.Release(t->BakedCubes);
-            D3DCompiler.Release(t->CountUav);
-            D3DCompiler.Release(t->CountTexture);
-            D3DCompiler.Release(t->CountStaging);
-        }
-        else
-        {
-            var p = (Pipeline*)block;
-            D3DCompiler.Release(p->Copy);
-            D3DCompiler.Release(p->Live);
-            D3DCompiler.Release(p->Count);
-            D3DCompiler.Release(p->Constants);
-            D3DCompiler.Release(p->Sampler);
-        }
-        NativeMemory.Free((void*)block);
-    }
-
-    /// <summary>After OnDisable (the game's SRV is back): waits out the commands recorded last, then releases.</summary>
     public override void Dispose()
     {
-        build.Dispose();
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            Release(r.Block, r.Kind);
-        retired.Clear();
+        RetireArray();
         EnvProbeService.Unregister();
     }
 }
