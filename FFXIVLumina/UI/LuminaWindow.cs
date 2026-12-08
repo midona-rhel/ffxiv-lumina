@@ -19,7 +19,6 @@ namespace FFXIVLumina.UI;
 internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plugin.Services.IPluginLog? log = null)
 {
     private string message = "";
-    private string? selected;   // the feature shown on the right (its id); null: the first
     private bool details;       // the GPU details window open
 
     // a draw over SlowDrawMs is logged with the time of each part (begin, header, list, feature, details), like the
@@ -35,7 +34,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         if (total < SlowDrawMs || log == null)
             return;
         log.Warning($"window draw {total:0.0} ms: begin {Ms(marks[0], marks[1]):0.0}, header {Ms(marks[1], marks[2]):0.0}, " +
-                    $"feature list {Ms(marks[2], marks[3]):0.0}, feature '{selected ?? "(first)"}' {Ms(marks[3], marks[4]):0.0}, " +
+                    $"feature list {Ms(marks[2], marks[3]):0.0}, feature '{features.SelectedFeature ?? "(first)"}' {Ms(marks[3], marks[4]):0.0}, " +
                     $"details {Ms(marks[4], marks[5]):0.0}; message '{message.Split('\n')[0]}'");
     }
 
@@ -113,7 +112,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         Mark(2);
 
         // master: every feature with its switch (and, while timing, the GPU ms of its own passes)
-        var current = features.Find(selected ?? "") ?? features.Features.FirstOrDefault();
+        var current = features.Find(features.SelectedFeature ?? "") ?? features.Features.FirstOrDefault();
         using (var list = ImRaii.Child("list", new Vector2(results != null ? 215 : 160, 0), true))
         {
             if (list.Success)
@@ -126,7 +125,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
                         message = features.SetEnabled(f, on);
                     ImGui.SameLine();
                     if (ImGui.Selectable(f.Title, f == current))
-                        selected = f.Id;
+                        features.SelectedFeature = f.Id;
                     if (results != null)
                         DrawFeatureTime(f, results);
                 }
