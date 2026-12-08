@@ -58,8 +58,8 @@ internal sealed unsafe class RenderHook : IDisposable
     public static nint D3DContext()
     {
         var device = Device.Instance();
-        var ic = device == null ? null : (byte*)device->ImmediateContext;
-        return ic == null ? 0 : *(nint*)(ic + KernelOffsets.IcD3DContext);
+        var ic = device == null ? null : device->ImmediateContext;
+        return ic == null ? 0 : (nint)ic->D3D11DeviceContext_2;
     }
 
     private void RenderViewDetour(Manager* manager, byte enabled, uint view)
@@ -85,7 +85,7 @@ internal sealed unsafe class RenderHook : IDisposable
         if (tls == null || !tls->IsInitialized || tls->GraphicsKernelContext == null)
             return;
         var ctx = tls->GraphicsKernelContext;
-        if (*((byte*)ctx + KernelOffsets.Views.ContextSubViewLock) != 0)
+        if (*((byte*)ctx + KernelOffsets.ContextSubViewLock) != 0)
             return;
         lastRecordTick = Environment.TickCount64;
         var oldView = ctx->ViewIndex;

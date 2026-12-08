@@ -522,18 +522,18 @@ internal sealed unsafe class WavesPart : WaterPart
             return;
         var renderManager = Manager.Instance();
         var camera = renderManager == null ? null : renderManager->MainCamera;
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (camera == null || camera->IsOrtho || rtm == null)
         {
             drawState = "no perspective main camera";
             return;
         }
         var proj = (float*)&camera->ProjectionMatrix2;
-        uint rw = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), rh = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
+        uint rw = rtm->Resolution_Width, rh = rtm->Resolution_Height;
         if (rh == 0)
             return;
         // the scene position target: passed as its Kernel texture, its view read on the render thread
-        var position = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ViewPosition);
+        var position = rtm->ViewPosition;
         if (position != null && (rw > position->AllocatedWidth || rh > position->AllocatedHeight))
             (rw, rh) = (position->AllocatedWidth, position->AllocatedHeight);
 

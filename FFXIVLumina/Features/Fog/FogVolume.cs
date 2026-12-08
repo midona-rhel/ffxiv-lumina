@@ -10,6 +10,7 @@ using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.Fog;
 
@@ -294,14 +295,8 @@ internal sealed unsafe class FogVolume : IDisposable
             state = "no device, targets or perspective camera";
             return;
         }
-        var cam = (byte*)camera;
-        if ((byte*)&camera->ViewMatrix - cam != KernelOffsets.Camera.View || (byte*)&camera->ProjectionMatrix2 - cam != KernelOffsets.Camera.Projection)
-        {
-            state = "Render::Camera layout differs from the notes: off";
-            return;
-        }
         var atlas = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ShadowAtlas);
-        if (atlas == null || *(nint*)((byte*)atlas + KernelOffsets.Texture.Srv) == 0 || atlas->AllocatedWidth == 0)
+        if (atlas == null || atlas->D3D11ShaderResourceView == null || atlas->AllocatedWidth == 0)
         {
             state = "no cascade atlas (shadows off?)";
             return;
@@ -314,8 +309,9 @@ internal sealed unsafe class FogVolume : IDisposable
             return;
 
         // main camera: view (no fourth column kept), jittered projection, last frame's
-        Load(cam + KernelOffsets.Camera.View, view, affine: true);
-        Load(cam + KernelOffsets.Camera.Projection, proj, affine: false);
+        var cam = (byte*)camera;
+        Load((byte*)&camera->ViewMatrix, view, affine: true);
+        Load((byte*)&camera->ProjectionMatrix2, proj, affine: false);
         Load(cam + KernelOffsets.Camera.PreviousView, prevView, affine: true);
         Load(cam + KernelOffsets.Camera.PreviousProjection, prevProj, affine: false);
         var camPos = Position(view);
@@ -344,11 +340,11 @@ internal sealed unsafe class FogVolume : IDisposable
         cascades = 0;
         for (var i = 0; i < tiles; i++)
         {
-            var sc = *(byte**)((byte*)m + KernelOffsets.Views.MainSubViewCameras + i * KernelOffsets.Views.SubViewStride);
+            var sc = m->Views[KernelOffsets.MainView].SubViews[i].Camera;
             if (sc == null || !Readable(sc))
                 break;
-            Load(sc + KernelOffsets.Camera.View, tmp, affine: true);
-            Load(sc + KernelOffsets.Camera.Projection, tmp2, affine: false);
+            Load((byte*)&sc->ViewMatrix, tmp, affine: true);
+            Load((byte*)&sc->ProjectionMatrix2, tmp2, affine: false);
             Mul(tmp, tmp2, tmp);
             shadow[i] = Relative(tmp, camPos);
             cascades++;
@@ -511,12 +507,13 @@ internal sealed unsafe class FogVolume : IDisposable
     // cascade camera objects found readable (they live as long as the ShadowManager; VirtualQuery once per pointer)
     private readonly HashSet<nint> readable = new();
 
-    private bool Readable(byte* camera)
+    private bool Readable(RenderCamera* camera)
     {
         if (readable.Contains((nint)camera))
             return true;
-        var probe = stackalloc byte[KernelOffsets.Camera.Projection + 64];
-        if (!ModuleInfo.TryRead((nint)camera, KernelOffsets.Camera.Projection + 64, probe))
+        var size = (int)((byte*)(&camera->ProjectionMatrix2 + 1) - (byte*)camera);   // through the matrices read
+        var probe = stackalloc byte[size];
+        if (!ModuleInfo.TryRead((nint)camera, size, probe))
             return false;
         if (readable.Count > 64)
             readable.Clear();
@@ -766,7 +763,7 @@ internal sealed unsafe class FogVolume : IDisposable
         {
             var a = (RunArg*)argument;
             var ctx = RenderHook.D3DContext();
-            var atlas = a->Atlas == null ? 0 : *(nint*)((byte*)a->Atlas + KernelOffsets.Texture.Srv);
+            var atlas = a->Atlas == null ? 0 : (nint)a->Atlas->D3D11ShaderResourceView;
             if (ctx == 0 || atlas == 0)
                 return;
             D3D11State saved;
@@ -834,8 +831,8 @@ internal sealed unsafe class FogVolume : IDisposable
             D3D11Views.PsSetConstantBuffer(ctx, TextureSlots.VolumeFrame, a->Buffer);
             D3D11Views.PsSetShaderResource(ctx, TextureSlots.Volume, a->IntegratedSrv);
             D3D11Views.PsSetSampler(ctx, TextureSlots.VolumeSampler, a->Linear);
-            var atlas = a->Atlas == null ? 0 : *(nint*)((byte*)a->Atlas + KernelOffsets.Texture.Srv);
-            var mask = a->Mask == null ? 0 : *(nint*)((byte*)a->Mask + KernelOffsets.Texture.Srv);
+            var atlas = a->Atlas == null ? 0 : (nint)a->Atlas->D3D11ShaderResourceView;
+            var mask = a->Mask == null ? 0 : (nint)a->Mask->D3D11ShaderResourceView;
             if (atlas != 0)
             {
                 D3D11Views.PsSetShaderResource(ctx, TextureSlots.VolumeAtlas, atlas);

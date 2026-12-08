@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using FFXIVLumina.Native;
+using BgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
 
 namespace FFXIVLumina.Features.EnvProbe;
 
@@ -198,13 +199,13 @@ internal sealed unsafe partial class StaticFilter : IDisposable
 
     private static int ClassifyCore(byte* bg, Vector3 centre, float near)
     {
-        var mdl = *(byte**)(bg + 0x90);
-        var anim = *(byte**)(bg + 0xB8);
-        if (anim != null && *(nint*)(anim + 0x110) != 0)
+        var mdl = (byte*)((BgObject*)bg)->ModelResourceHandle;
+        var anim = ((BgObject*)bg)->LoadedAnimationData;
+        if (anim != null && anim->RenderSkeleton != null)
             return 1;
-        if (mdl != null && *(mdl + 0x233) == 1)
+        if (mdl != null && *(mdl + KernelOffsets.Scenery.ModelMoved) == 1)
             return 2;
-        if (*(nint*)(bg + 0xB0) != 0)
+        if (*(nint*)(bg + KernelOffsets.Scenery.CachedTransform) != 0)
             return 3;
         if (mdl == null)
             return 0;
@@ -224,17 +225,18 @@ internal sealed unsafe partial class StaticFilter : IDisposable
     /// </summary>
     public static Vector4 Sphere(byte* bg)
     {
-        var mdl = *(byte**)(bg + 0x90);
-        var pos = *(Vector3*)(bg + 0x50);
-        var box = mdl == null ? null : *(Vector3**)(mdl + 0x160);
+        var o = (BgObject*)bg;
+        var mdl = o->ModelResourceHandle;
+        var pos = *(Vector3*)&o->Position;
+        var box = mdl == null ? null : mdl->AxisAlignedBounds;
         if (box == null)
             return new Vector4(pos, 0);
-        var scale = *(Vector3*)(bg + 0x70);
+        var scale = *(Vector3*)&o->Scale;
         var largest = MathF.Max(MathF.Abs(scale.X), MathF.Max(MathF.Abs(scale.Y), MathF.Abs(scale.Z)));
-        var min = box[0];
-        var max = *(Vector3*)((byte*)box + 0x10);
+        var min = *(Vector3*)&box->Min;
+        var max = *(Vector3*)&box->Max;
         var local = (min + max) * 0.5f * scale;
-        var centre = pos + Vector3.Transform(local, *(Quaternion*)(bg + 0x60));
+        var centre = pos + Vector3.Transform(local, *(Quaternion*)&o->Rotation);
         return new Vector4(centre, Vector3.Distance(min, max) * 0.5f * largest);
     }
 

@@ -219,7 +219,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     {
         if (pipeline == null)
             return;
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         var renderer = Manager.Instance();
         var camera = renderer == null ? null : renderer->MainCamera;
         if (rtm == null || camera == null || camera->IsOrtho)
@@ -228,18 +228,18 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             return;
         }
 
-        var normal = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G0);
-        var diffuse = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.Diffuse);
-        var depth = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.DepthCopy);
+        var normal = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
+        var diffuse = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.Diffuse);
+        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
         if (Srv(normal) == 0 || Srv(depth) == 0 || Rtv(diffuse) == 0
-            || *(uint*)((byte*)diffuse + KernelOffsets.Texture.Format) != KernelOffsets.Texture.R11G11B10Float
-            || *(uint*)((byte*)depth + KernelOffsets.Texture.Format) != KernelOffsets.Texture.D24S8
+            || diffuse->TextureFormat != TextureFormat.R11G11B10_FLOAT
+            || depth->TextureFormat != TextureFormat.D24_UNORM_S8_UINT_3
             || !SameSize(normal, diffuse) || !SameSize(depth, diffuse))
         {
             state = "waiting for matching opaque targets";
             return;
         }
-        uint w = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), h = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > diffuse->AllocatedWidth || h > diffuse->AllocatedHeight)
             (w, h) = (Math.Min(diffuse->ActualWidth, diffuse->AllocatedWidth),
                       Math.Min(diffuse->ActualHeight, diffuse->AllocatedHeight));
@@ -248,10 +248,10 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         var target = diffuse;
         if (mode == GridView)
         {
-            target = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.StageD);
+            target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
             if (target == null)
-                target = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
-            if (!ReadyTarget(target, w, h, KernelOffsets.Texture.Rgba16Float))
+                target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+            if (!ReadyTarget(target, w, h, TextureFormat.R16G16B16A16_FLOAT))
             {
                 state = "waiting for the scene color target";
                 return;
@@ -374,13 +374,13 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     private static bool SameSize(KernelTexture* a, KernelTexture* b) =>
         a->AllocatedWidth == b->AllocatedWidth && a->AllocatedHeight == b->AllocatedHeight;
     private static bool UsesStockDiffuse(int view) => view is ClusteredView or ReferenceView;
-    private static bool ReadyTarget(KernelTexture* t, uint width, uint height, uint format) =>
+    private static bool ReadyTarget(KernelTexture* t, uint width, uint height, TextureFormat format) =>
         Rtv(t) != 0 && width <= t->AllocatedWidth && height <= t->AllocatedHeight
-        && *(uint*)((byte*)t + KernelOffsets.Texture.Format) == format;
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);
+        && t->TextureFormat == format;
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
     private static nint Rtv(KernelTexture* t)
     {
-        var views = t == null ? null : *(nint**)((byte*)t + KernelOffsets.Texture.Rtvs);
+        var views = t == null ? null : (nint*)t->MipRenderTargets;
         return views == null ? 0 : views[0];
     }
 
@@ -394,9 +394,9 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             var ctx = RenderHook.D3DContext();
             uint w = work->Frame.Width, h = work->Frame.Height;
             var target = work->Target;
-            if (ctx == 0 || !ReadyTarget(target, w, h, KernelOffsets.Texture.R11G11B10Float))
+            if (ctx == 0 || !ReadyTarget(target, w, h, TextureFormat.R11G11B10_FLOAT))
                 return;
-            nint source = *(nint*)((byte*)target + KernelOffsets.Texture.Resource);
+            nint source = (nint)target->D3D11Texture2D;
             if (source == 0)
                 return;
 
@@ -477,12 +477,12 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             bool grid = work->Mode == GridView;
             var target = work->Target;
             uint w = work->Frame.Width, h = work->Frame.Height;
-            if (!ReadyTarget(target, w, h, grid ? KernelOffsets.Texture.Rgba16Float : KernelOffsets.Texture.R11G11B10Float))
+            if (!ReadyTarget(target, w, h, grid ? TextureFormat.R16G16B16A16_FLOAT : TextureFormat.R11G11B10_FLOAT))
                 return;
             nint normal = grid ? 0 : Srv(work->Normal), depth = grid ? 0 : Srv(work->Depth);
             if (!grid && (normal == 0 || depth == 0 || !SameSize(work->Normal, target) || !SameSize(work->Depth, target)))
                 return;
-            nint source = mixStock ? *(nint*)((byte*)target + KernelOffsets.Texture.Resource) : 0;
+            nint source = mixStock ? (nint)target->D3D11Texture2D : 0;
             if (mixStock && source == 0)
                 return;
             D3D11State saved;

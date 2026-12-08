@@ -15,7 +15,6 @@ namespace FFXIVLumina.Core;
 /// </summary>
 internal static unsafe class GameEnvironment
 {
-
     public readonly record struct Wind(float Direction, float Angle, float Speed);
 
     // ---- the weather snapshot: one reading per frame that every weather-driven feature maps to its own parameters,
@@ -110,7 +109,7 @@ internal static unsafe class GameEnvironment
         var transitioning = float.IsFinite(length) && float.IsFinite(progress) && length > 0 && progress < 1;
         progress = transitioning ? Math.Clamp(progress, 0f, 1f) : 1f;
 
-        var block = m + KernelOffsets.Environment.State + KernelOffsets.Environment.Rain;
+        var block = (byte*)&manager->EnvState + KernelOffsets.Environment.Rain;
         var rain = *(float*)block;
         rain = float.IsFinite(rain) ? Math.Max(rain, 0f) : 0f;
         var rainTexture = *(uint*)(block + KernelOffsets.Environment.RainTexture);
@@ -241,14 +240,15 @@ internal static unsafe class GameEnvironment
     /// </summary>
     public static System.Numerics.Vector4 ReadSunLight()
     {
-        var m = (byte*)EnvManager.Instance();
+        var manager = EnvManager.Instance();
+        var m = (byte*)manager;
         if (m == null)
             return default;
         var light = *(byte**)(m + KernelOffsets.Environment.SunLight);
         if (light == null)
             return default;
         var c = (float*)(light + KernelOffsets.Environment.LightColor);
-        var sun = (float*)(m + KernelOffsets.Environment.State + KernelOffsets.Environment.LightSunlight);
+        var sun = (float*)((byte*)&manager->EnvState + KernelOffsets.Environment.LightSunlight);
         // the sun's colour (squared, as the light gets it) over the light's own: 1 when the light is the sun
         var ls = 0.2126f * sun[0] * sun[0] + 0.7152f * sun[1] * sun[1] + 0.0722f * sun[2] * sun[2];
         var ll = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
@@ -275,10 +275,10 @@ internal static unsafe class GameEnvironment
     /// <summary>The wind of the current weather; null when there is no environment (title screen, loading).</summary>
     public static Wind? ReadWind()
     {
-        var manager = (byte*)EnvManager.Instance();
+        var manager = EnvManager.Instance();
         if (manager == null)
             return null;
-        var w = (float*)(manager + KernelOffsets.Environment.State + KernelOffsets.Environment.Wind);
+        var w = (float*)((byte*)&manager->EnvState + KernelOffsets.Environment.Wind);
         return new Wind(w[0], w[1], w[2]);
     }
 }

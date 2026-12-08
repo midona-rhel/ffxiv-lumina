@@ -10,6 +10,7 @@ using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.EnvProbe;
 
@@ -210,7 +211,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
         public Vector4 Face0, Face1, Face2, Face3, Face4, Face5;
     }
 
-    // up to KernelOffsets.Views.CaptureCount faces: their G0..G4 and depth (Kernel textures) and constants; then the relight
+    // up to CaptureViews.MaxSlots faces: their G0..G4 and depth (Kernel textures) and constants; then the relight
 #pragma warning disable CS0649   // written through pointers
     private struct FrameArg
     {
@@ -928,16 +929,16 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     /// <summary>The water-height measurement for the next frame's water plane (water_level.hlsl).</summary>
     private void RecordLevel(nint context)
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         var m = Manager.Instance();
         var camera = m == null ? null : m->MainCamera;
         if (rtm == null || camera == null)
             return;
-        var depth = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.DepthCopy);
-        var position = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ViewPosition);
+        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
+        var position = rtm->ViewPosition;
         if (depth == null || position == null)
             return;
-        uint rw = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), rh = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
+        uint rw = rtm->Resolution_Width, rh = rtm->Resolution_Height;
         if (rw == 0 || rh == 0 || rw > position->AllocatedWidth || rh > position->AllocatedHeight)
             (rw, rh) = (position->AllocatedWidth, position->AllocatedHeight);
         var p = (float*)&camera->ProjectionMatrix2;
@@ -962,12 +963,12 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     /// cascade clip per cascade camera, up to the atlas's tile count; the atlas, or null with none found.</summary>
     private KernelTexture* ReadCascades(RelightConstants* c)
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var m = (byte*)Manager.Instance();
+        var rtm = RenderTargetManager.Instance();
+        var m = Manager.Instance();
         if (rtm == null || m == null)
             return null;
-        var atlas = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ShadowAtlas);
-        if (atlas == null || *(nint*)((byte*)atlas + KernelOffsets.Texture.Srv) == 0 || atlas->AllocatedWidth == 0)
+        var atlas = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ShadowAtlas);
+        if (atlas == null || atlas->D3D11ShaderResourceView == null || atlas->AllocatedWidth == 0)
         {
             cascadeState = "no atlas";
             return null;
@@ -977,13 +978,13 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
         var found = 0;
         for (var i = 0; i < tiles; i++)
         {
-            var sc = *(byte**)(m + KernelOffsets.Views.MainSubViewCameras + i * KernelOffsets.Views.SubViewStride);
+            var sc = m->Views[KernelOffsets.MainView].SubViews[i].Camera;
             if (sc == null || !CameraReadable(sc))
                 break;
-            var view = *(Matrix4x4*)(sc + KernelOffsets.Camera.View);
+            var view = *(Matrix4x4*)&sc->ViewMatrix;
             view.M14 = view.M24 = view.M34 = 0;
             view.M44 = 1;
-            var vp = view * *(Matrix4x4*)(sc + KernelOffsets.Camera.Projection);
+            var vp = view * *(Matrix4x4*)&sc->ProjectionMatrix2;
             if (!float.IsFinite(vp.M11 + vp.M22 + vp.M33 + vp.M41 + vp.M42 + vp.M43 + vp.M44))
                 break;
             cascades[i] = vp;
@@ -997,12 +998,13 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     // cascade camera objects found readable (they live as long as the ShadowManager; VirtualQuery once per pointer)
     private readonly HashSet<nint> readableCameras = new();
 
-    private bool CameraReadable(byte* camera)
+    private bool CameraReadable(RenderCamera* camera)
     {
         if (readableCameras.Contains((nint)camera))
             return true;
-        var probe = stackalloc byte[KernelOffsets.Camera.Projection + 64];
-        if (!ModuleInfo.TryRead((nint)camera, KernelOffsets.Camera.Projection + 64, probe))
+        var size = (int)((byte*)(&camera->ProjectionMatrix2 + 1) - (byte*)camera);   // through the matrices read
+        var probe = stackalloc byte[size];
+        if (!ModuleInfo.TryRead((nint)camera, size, probe))
             return false;
         if (readableCameras.Count > 64)
             readableCameras.Clear();
@@ -1015,7 +1017,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     // before the constants are uploaded: an atlas whose view is gone (graphics settings changed) means no cascades
     private static void AtlasCheck(FrameArg* a)
     {
-        if (a->Atlas == null || *(nint*)((byte*)a->Atlas + KernelOffsets.Texture.Srv) == 0)
+        if (a->Atlas == null || a->Atlas->D3D11ShaderResourceView == null)
         {
             a->Atlas = null;
             a->Relight.CascadeInfo.X = 0;
@@ -1025,7 +1027,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     // the cascade atlas (t19) and its comparison sampler (s0) for CSRelight (AtlasCheck first)
     private static void BindAtlas(nint ctx, FrameArg* a)
     {
-        D3D11Views.CsSetShaderResource(ctx, AtlasSlot, a->Atlas == null ? 0 : *(nint*)((byte*)a->Atlas + KernelOffsets.Texture.Srv));
+        D3D11Views.CsSetShaderResource(ctx, AtlasSlot, a->Atlas == null ? 0 : (nint)a->Atlas->D3D11ShaderResourceView);
         D3D11Views.CsSetSampler(ctx, 0, a->Pipeline->Compare);
     }
 
@@ -1070,8 +1072,8 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     {
         var a = (LevelArg*)argument;
         var ctx = RenderHook.D3DContext();
-        var depth = *(nint*)((byte*)a->Depth + KernelOffsets.Texture.Srv);
-        var position = *(nint*)((byte*)a->Position + KernelOffsets.Texture.Srv);
+        var depth = (nint)a->Depth->D3D11ShaderResourceView;
+        var position = (nint)a->Position->D3D11ShaderResourceView;
         if (ctx == 0 || depth == 0 || position == 0 || a->Cube->Cleared == 0)
             return;
         D3D11State saved;
@@ -1152,7 +1154,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
                     for (uint i = 0; i < GTargets; i++)
                     {
                         var tex = textures[k * GTargets + i];
-                        var srv = tex == null ? 0 : *(nint*)((byte*)tex + KernelOffsets.Texture.Srv);
+                        var srv = tex == null ? 0 : (nint)tex->D3D11ShaderResourceView;
                         ok &= srv != 0;
                         D3D11Views.CsSetShaderResource(ctx, i, srv);
                     }

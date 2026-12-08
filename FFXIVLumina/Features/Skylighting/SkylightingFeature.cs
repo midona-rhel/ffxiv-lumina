@@ -43,9 +43,6 @@ internal sealed unsafe class SkylightingFeature : Feature
     private const float MoveDistance = 6f;
     private const int BurstNew = 48, BurstMove = 8, MaxSamples = 64;
 
-    private const int RtmG0 = 0x20, RtmG3 = 0x38, RtmSceneColour = 0x68, RtmViewPosition = 0x110, RtmRenderSize = 0x428;
-    private const int TextureFormat = 0x58, TextureSrv = 0x70, TextureRtvs = 0x80;
-    private const uint FormatRgba16F = 0x2460;
     private const uint DxgiR32Uint = 42;
 
     private const int RetireFrames = 4;
@@ -313,26 +310,26 @@ internal sealed unsafe class SkylightingFeature : Feature
         if (pipeline == null || capture == null)
             return;
         capture.Record(context);
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var g0 = *(KernelTexture**)(rtm + RtmG0);
-        var g3 = *(KernelTexture**)(rtm + RtmG3);
-        var position = *(KernelTexture**)(rtm + RtmViewPosition);
-        var scene = *(KernelTexture**)(rtm + RtmSceneColour);
+        var g0 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
+        var g3 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G3);
+        var position = rtm->ViewPosition;
+        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
         if (!Ready(g0) || !Ready(g3) || !Ready(position) || Rtv(g3) == 0)
         {
             state = "waiting for the render targets";
             return;
         }
-        var g3Format = *(uint*)((byte*)g3 + TextureFormat);
-        var positionFormat = *(uint*)((byte*)position + TextureFormat);
-        if (g3Format != FormatRgba16F || positionFormat != FormatRgba16F)
+        var g3Format = g3->TextureFormat;
+        var positionFormat = position->TextureFormat;
+        if (g3Format != TextureFormat.R16G16B16A16_FLOAT || positionFormat != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"G3 format 0x{g3Format:X} / view position 0x{positionFormat:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"G3 format 0x{(uint)g3Format:X} / view position 0x{(uint)positionFormat:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
             return;
         }
         uint allocW = g3->AllocatedWidth, allocH = g3->AllocatedHeight;
@@ -341,7 +338,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(g3->ActualWidth, allocW), Math.Min(g3->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -456,13 +453,13 @@ internal sealed unsafe class SkylightingFeature : Feature
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + TextureSrv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + TextureSrv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     private static nint Rtv(KernelTexture* t)
     {
-        var rtvs = t == null ? null : *(nint**)((byte*)t + TextureRtvs);
+        var rtvs = t == null ? null : (nint*)t->MipRenderTargets;
         return rtvs == null ? 0 : rtvs[0];
     }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Dalamud.Hooking;
@@ -37,26 +38,9 @@ internal sealed unsafe class CaptureViews : IDisposable
     public const int MaxSlots = 3;
     public const int Targets = 5;   // G0..G4 as the main G-buffer
 
-    private const int ViewStride = 0x190, ViewBase = 0x08, SubViewBase = 0x10, SubViewStride = 0x18;
-    private const int MainCameraSlot = 0x3028;   // view 0x1E SubView[12].Camera (checked in Start)
-    // Render::Camera fields beyond ClientStructs (checked on the main camera before use)
-    private const int CamReferenceView = 0x1E0, CamReferenceSubView = 0x1E4, CamJitter = 0x206, CamOrigin = 0x90;
-    private const int CamOrthoHeight = 0x1FC;
-    private const uint FlagRenderTarget = 0x100008, FlagDepth = 0x200008;
-    private const uint FormatBgra8 = 0x1450, FormatRgba16F = 0x2460, FormatD24S8 = 0x8250;
-
-    // Signatures (each must match exactly once; see the class comment)
-    private const string SigSceneColour =
-        "48 89 5C 24 08 57 48 83 EC 20 65 48 8B 04 25 58 00 00 00 0F B6 DA 8B 0D ?? ?? ?? ?? 48 8B 3C C8 B8 C4 03 02 00 80 3C 38 00 75 05 E8 ?? ?? ?? ?? BA 38 02 00";
-    private const string SigCallbackDispatch =
-        "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D AC 24 90 40 FC FF";
-    private const string SigFogPlate = "41 F7 C0 00 00 00 03 0F 84 ?? ?? ?? ?? 41 54 48";
-    private const string SigCreateCamera = "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? BA 90 02";
-    private const string SigSetMatrices =
-        "48 89 5C 24 10 57 48 81 EC E0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 D0 00 00 00 0F";
-    // Manager::Render's view walk: `lea r8, [mask table]` at +6 (disp32 at +9, instruction ends at +13)
-    private const string SigMaskTable =
-        "41 BE 01 00 00 00 4C 8D 05 ?? ?? ?? ?? 66 66 0F 1F 84 00 00 00 00 00 8D 5D 18 B8 03 99 14 2F";
+    private const int MainCameraSubView = 12;   // the main view's camera slot (checked in Start)
+    private const TextureFlags FlagRenderTarget = TextureFlags.TextureRenderTarget | TextureFlags.UserManaged;
+    private const TextureFlags FlagDepth = TextureFlags.TextureDepthStencil | TextureFlags.UserManaged;
 
     private delegate nint SceneColourDelegate(nint a1, byte a2);
     private delegate nint DispatchDelegate(nint cm, nint slot, float* origin, nint a4);
@@ -138,12 +122,13 @@ internal sealed unsafe class CaptureViews : IDisposable
     {
         try
         {
-            var sceneColour = SigScan.FindUnique(SigSceneColour);
-            var dispatch = SigScan.FindUnique(SigCallbackDispatch);
-            var fog = SigScan.FindUnique(SigFogPlate);
-            var camera = SigScan.FindUnique(SigCreateCamera);
-            var matrices = SigScan.FindUnique(SigSetMatrices);
-            var maskSite = SigScan.FindUnique(SigMaskTable);
+            // each must match exactly once; see the class comment
+            var sceneColour = SigScan.FindUnique(KernelOffsets.Signatures.SceneColour);
+            var dispatch = SigScan.FindUnique(KernelOffsets.Signatures.CallbackDispatch);
+            var fog = SigScan.FindUnique(KernelOffsets.Signatures.FogPlate);
+            var camera = SigScan.FindUnique(KernelOffsets.Signatures.CreateCamera);
+            var matrices = SigScan.FindUnique(KernelOffsets.Signatures.SetMatrices);
+            var maskSite = SigScan.FindUnique(KernelOffsets.Signatures.MaskTable);
             var missing = (sceneColour == 0 ? " scene-colour getter" : "") + (dispatch == 0 ? " callback dispatcher" : "")
                           + (fog == 0 ? " fog-plate queue" : "") + (camera == 0 ? " CreateCamera" : "")
                           + (matrices == 0 ? " SetMatrices" : "") + (maskSite == 0 ? " mask table" : "");
@@ -152,7 +137,8 @@ internal sealed unsafe class CaptureViews : IDisposable
                 error = "game code not found (patched?):" + missing;
                 return null;
             }
-            var mask = (uint*)(maskSite + 13 + SigScan.ReadInt32(maskSite + 9));
+            var mask = (uint*)(maskSite + KernelOffsets.MaskTableInstructionEnd
+                               + SigScan.ReadInt32(maskSite + KernelOffsets.MaskTableDisplacement));
             // the table as the game has it: 3 for the omni views, 2 for 0x14-0x17, 7 from 0x18
             if (!ModuleInfo.IsWritable((nint)mask, 0x20 * 4) || mask[0] != 3 || mask[0x14] != 2 || mask[0x18] != 7)
             {
@@ -169,11 +155,10 @@ internal sealed unsafe class CaptureViews : IDisposable
         }
     }
 
-    private static byte* View(Manager* m, uint v) => (byte*)m + ViewBase + v * ViewStride;
-    private static uint* ViewFlags(Manager* m, uint v) => (uint*)(View(m, v) + 0x8);
-    private static uint* SubFlags(Manager* m, uint v, int s) => (uint*)(View(m, v) + SubViewBase + s * SubViewStride + 0x8);
-    private static RenderCamera** SubCamera(Manager* m, uint v, int s) =>
-        (RenderCamera**)(View(m, v) + SubViewBase + s * SubViewStride + 0x10);
+    private static uint* ViewFlags(Manager* m, uint v) => (uint*)Unsafe.AsPointer(ref m->Views[(int)v].Flags);
+    private static SubView* Sub(Manager* m, uint v, int s) => (SubView*)Unsafe.AsPointer(ref m->Views[(int)v].SubViews[s]);
+    private static uint* SubFlags(Manager* m, uint v, int s) => &Sub(m, v, s)->Flags;
+    private static RenderCamera** SubCamera(Manager* m, uint v, int s) => &Sub(m, v, s)->Camera;
 
     /// <summary>
     /// Creates <paramref name="count"/> cameras and G-buffers of <paramref name="resolution"/>² and enables their views.
@@ -190,8 +175,9 @@ internal sealed unsafe class CaptureViews : IDisposable
             return "no render manager";
         var main = (byte*)m->MainCamera;
         // layout checks on the main camera: the slot formula, the reference view fields and the projection fields
-        if (*(nint*)((byte*)m + MainCameraSlot) != (nint)main || *(int*)(main + CamReferenceView) != 0x1E
-            || *(int*)(main + CamReferenceSubView) != 12 || m->MainCamera->AspectRatio is < 0.3f or > 6f
+        if ((byte*)*SubCamera(m, KernelOffsets.MainView, MainCameraSubView) != main
+            || *(int*)(main + KernelOffsets.Camera.ReferenceView) != KernelOffsets.MainView
+            || *(int*)(main + KernelOffsets.Camera.ReferenceSubView) != MainCameraSubView || m->MainCamera->AspectRatio is < 0.3f or > 6f
             || m->MainCamera->FoV is < 0.2f or > 2.5f)
             return "render manager or camera layout not as expected";
         for (var i = 0; i < count; i++)
@@ -221,16 +207,16 @@ internal sealed unsafe class CaptureViews : IDisposable
             s->Camera->FiniteFarPlane = true;
             s->Camera->StandardZ = false;   // reverse Z, as the G-buffer clear (depth 0) expects
             s->Camera->IsOrtho = false;
-            *(c + CamJitter) = 0;           // no TAA/DLSS jitter (CharaView does the same)
-            *(int*)(c + CamReferenceView) = (int)ViewIds[firstView + i];   // its own reference: no main-camera history
-            *(int*)(c + CamReferenceSubView) = 12;
+            *(c + KernelOffsets.Camera.Jitter) = 0;   // no TAA/DLSS jitter (CharaView does the same)
+            *(int*)(c + KernelOffsets.Camera.ReferenceView) = (int)ViewIds[firstView + i];   // its own reference: no main-camera history
+            *(int*)(c + KernelOffsets.Camera.ReferenceSubView) = 12;
             dims[0] = dims[1] = (int)resolution;
             one[0] = one[1] = 1;
             for (var t = 0; t < Targets; t++)
                 s->Gbuffer[t] = (long)KernelTexture.CreateTexture2D(dims, 1,
-                    (TextureFormat)(t == 3 ? FormatRgba16F : FormatBgra8), (TextureFlags)FlagRenderTarget, 3);
-            s->Depth = KernelTexture.CreateTexture2D(dims, 1, (TextureFormat)FormatD24S8, (TextureFlags)FlagDepth, 3);
-            s->Dummy = KernelTexture.CreateTexture2D(one, 1, (TextureFormat)FormatBgra8, (TextureFlags)FlagRenderTarget, 3);
+                    t == 3 ? TextureFormat.R16G16B16A16_FLOAT : TextureFormat.B8G8R8A8_UNORM, FlagRenderTarget, 3);
+            s->Depth = KernelTexture.CreateTexture2D(dims, 1, TextureFormat.D24_UNORM_S8_UINT_3, FlagDepth, 3);
+            s->Dummy = KernelTexture.CreateTexture2D(one, 1, TextureFormat.B8G8R8A8_UNORM, FlagRenderTarget, 3);
             var ok = s->Depth != null && s->Dummy != null;
             for (var t = 0; t < Targets; t++)
                 ok &= s->Gbuffer[t] != 0;
@@ -315,9 +301,8 @@ internal sealed unsafe class CaptureViews : IDisposable
         if (slot < 0 || slot >= active)
             return;
         var s = &slots[slot];
-        var c = (byte*)s->Camera;
         s->Camera->IsOrtho = true;
-        *(float*)(c + CamOrthoHeight) = 2 * halfSize;   // Render::Camera +0x1FC: ortho height
+        s->Camera->OrthoHeight = 2 * halfSize;
         s->Camera->AspectRatio = 1;
         var right = Vector3.Normalize(Vector3.Cross(forward, up));
         up = Vector3.Cross(right, forward);
@@ -480,12 +465,12 @@ internal sealed unsafe class CaptureViews : IDisposable
             {
                 for (var i = 0; i < active; i++)
                 {
-                    if (origin != (float*)((byte*)slots[i].Camera + CamOrigin))
+                    if (origin != (float*)&slots[i].Camera->Origin)
                         continue;
                     var m = Manager.Instance();
-                    var main = m == null ? null : *(byte**)((byte*)m + MainCameraSlot);
+                    var main = m == null ? null : *SubCamera(m, KernelOffsets.MainView, MainCameraSubView);
                     if (main != null)
-                        origin = (float*)(main + CamOrigin);
+                        origin = (float*)&main->Origin;
                     break;
                 }
             }
@@ -570,7 +555,7 @@ internal sealed unsafe class CaptureViews : IDisposable
     {
         var tls = ThreadLocals.ThreadLocalInstance();
         var ctx = tls == null || !tls->IsInitialized ? null : tls->GraphicsKernelContext;
-        if (ctx != null && *((byte*)ctx + 0x2F70) == 0)   // CharaView's subview lock: never record under it
+        if (ctx != null && *((byte*)ctx + KernelOffsets.ContextSubViewLock) == 0)
         {
             var oldView = ctx->ViewIndex;
             var oldKey = ctx->SortKey;
@@ -591,14 +576,14 @@ internal sealed unsafe class CaptureViews : IDisposable
                 for (var t = 0; t < Targets; t++)
                     rts[t] = (KernelTexture*)s->Gbuffer[t];
                 ctx->SetRenderTargets(Targets, rts, s->Depth, 0, 0, 0, 0);
-                var clear = (byte*)ctx->AllocateCommand(0x38);
+                var clear = (RenderCommandClear*)ctx->AllocateCommand((ulong)sizeof(RenderCommandClear));
                 if (clear != null)
                 {
-                    NativeMemory.Clear(clear, 0x38);
-                    *(uint*)clear = 4;          // type 4: clear
-                    *(uint*)(clear + 4) = 7;    // colour, depth, stencil
-                    *(float*)(clear + 0x18) = 0;
-                    *(clear + 0x1D) = 0xFF;     // with +0x20 null: a native full clear
+                    NativeMemory.Clear(clear, (nuint)sizeof(RenderCommandClear));
+                    clear->Type = RenderCommandType.Clear;
+                    clear->ClearFlags = ClearFlags.Color | ClearFlags.Depth | ClearFlags.Stencil;
+                    clear->ClearDepth = 0;
+                    clear->StencilReference = 0xFF;   // with ClearRectanglePtr null: a native full clear
                     ctx->PushBackCommand(clear);
                 }
                 s->RecordedFrame = frame;

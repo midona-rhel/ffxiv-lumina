@@ -436,28 +436,29 @@ internal sealed unsafe class WetnessFeature : Feature
             hitTime1 = hitTime2 = -1;
             return;
         }
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var g0 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G0);
-        var g1 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G1);
-        var g2 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G2);
-        var g3 = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G3);
-        var position = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ViewPosition);
-        var scene = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
+        var g0 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
+        var g1 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G1);
+        var g2 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G2);
+        var g3 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G3);
+        var position = rtm->ViewPosition;
+        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
         if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g3) || !Ready(position) || Rtv(g0) == 0 || Rtv(g1) == 0
             || Rtv(g2) == 0 || D3D(g0) == 0 || D3D(g1) == 0 || D3D(g2) == 0)
         {
             state = "waiting for the render targets";
             return;
         }
-        uint f0 = Format(g0), f1 = Format(g1), f2 = Format(g2), f3 = Format(g3), fp = Format(position);
-        if (f0 != KernelOffsets.Texture.Bgra8 || f1 != KernelOffsets.Texture.Bgra8 || f2 != KernelOffsets.Texture.Bgra8 || f3 != KernelOffsets.Texture.Rgba16Float || fp != KernelOffsets.Texture.Rgba16Float)
+        TextureFormat f0 = g0->TextureFormat, f1 = g1->TextureFormat, f2 = g2->TextureFormat, f3 = g3->TextureFormat, fp = position->TextureFormat;
+        if (f0 != TextureFormat.B8G8R8A8_UNORM || f1 != TextureFormat.B8G8R8A8_UNORM || f2 != TextureFormat.B8G8R8A8_UNORM
+            || f3 != TextureFormat.R16G16B16A16_FLOAT || fp != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"G0 0x{f0:X} / G1 0x{f1:X} / G2 0x{f2:X} / G3 0x{f3:X} / view position 0x{fp:X} are not the " +
+            state = $"G0 0x{(uint)f0:X} / G1 0x{(uint)f1:X} / G2 0x{(uint)f2:X} / G3 0x{(uint)f3:X} / view position 0x{(uint)fp:X} are not the " +
                     "formats described: not drawing";
             return;
         }
@@ -469,7 +470,7 @@ internal sealed unsafe class WetnessFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), h = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(g0->ActualWidth, allocW), Math.Min(g0->ActualHeight, allocH));
         if (w == 0 || h == 0)
@@ -582,7 +583,7 @@ internal sealed unsafe class WetnessFeature : Feature
             Targets = targets,
             Map = map,
             Probe = probeArg,
-            G4 = probeArg != null ? *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G4) : null,
+            G4 = probeArg != null ? *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G4) : null,
             G0 = g0, G1 = g1, G2 = g2, G3 = g3, ViewPosition = position,
             Hits = splat != 0 ? shared.HitsSrv : 0,
             Bed = bedSrv,
@@ -652,17 +653,15 @@ internal sealed unsafe class WetnessFeature : Feature
 
     private static float Mod(float a, float m) => ((a % m) + m) % m;
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + KernelOffsets.Texture.Srv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
-    private static uint Format(KernelTexture* t) => *(uint*)((byte*)t + KernelOffsets.Texture.Format);
+    private static nint D3D(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11Texture2D;
 
-    private static nint D3D(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Resource);
-
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     private static nint Rtv(KernelTexture* t)
     {
-        var rtvs = t == null ? null : *(nint**)((byte*)t + KernelOffsets.Texture.Rtvs);
+        var rtvs = t == null ? null : (nint*)t->MipRenderTargets;
         return rtvs == null ? 0 : rtvs[0];
     }
 

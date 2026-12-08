@@ -331,28 +331,28 @@ internal sealed unsafe class BloomFeature : Feature
 
     private bool Prepare(ref Arg arg)
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var color = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.StageD);
+        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
         if (color == null)
-            color = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
-        if (color == null || *(nint*)((byte*)color + KernelOffsets.Texture.Srv) == 0 || *(nint*)((byte*)color + KernelOffsets.Texture.Resource) == 0)
+            color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var format = *(uint*)((byte*)color + KernelOffsets.Texture.Format);
-        if (format != KernelOffsets.Texture.Rgba16Float)
+        var format = color->TextureFormat;
+        if (format != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"scene colour format 0x{format:X}, expected 0x{KernelOffsets.Texture.Rgba16Float:X}: not drawing";
+            state = $"scene colour format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
             return false;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
-        uint w = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), h = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
         if (w < 64 || h < 64)
@@ -411,7 +411,7 @@ internal sealed unsafe class BloomFeature : Feature
         nint top = 0;
         if (a->Run != 0)
         {
-            var color = *(nint*)((byte*)a->Color + KernelOffsets.Texture.Srv);
+            var color = (nint)a->Color->D3D11ShaderResourceView;
             if (color != 0)
             {
                 Pyramid(ctx, a, color);
@@ -542,15 +542,15 @@ internal sealed unsafe class BloomFeature : Feature
 
     private static object? GameTargets()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
             return null;
         var result = new Dictionary<string, string>();
         foreach (var off in new[] { 0x68, 0x660, 0x658, 0x280, 0x288, 0x290, 0x298, 0x2A0, 0x2A8, 0x2B0, 0x260 })
         {
-            var t = *(KernelTexture**)(rtm + off);
+            var t = *(KernelTexture**)((byte*)rtm + off);
             result[$"RTM+0x{off:X}"] = t == null ? "-" :
-                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{*(uint*)((byte*)t + KernelOffsets.Texture.Format):X}";
+                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{(uint)t->TextureFormat:X}";
         }
         return result;
     }

@@ -11,6 +11,7 @@ using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.Hair;
 
@@ -172,7 +173,7 @@ internal sealed unsafe class HairFeature : Feature
         {
             try
             {
-                var site = Plugin.SigScanner.ScanText(KernelOffsets.Signatures.ShadowManager);
+                var site = Plugin.SigScanner.ScanText(KernelOffsets.Signatures.ShadowManager);   // Dalamud's scanner: the module is already mapped
                 shadowManagerSlot = site + 7 + *(int*)(site + 3);
             }
             catch (Exception e)
@@ -244,8 +245,8 @@ internal sealed unsafe class HairFeature : Feature
 
     private static (uint W, uint H) SpecialMapSize()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SpecialShadow);
+        var rtm = RenderTargetManager.Instance();
+        var map = rtm == null ? null : *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SpecialShadow);
         return map == null ? (0, 0) : (map->AllocatedWidth, map->AllocatedHeight);
     }
 
@@ -288,7 +289,7 @@ internal sealed unsafe class HairFeature : Feature
     {
         if (pipeline == null)
             return;
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         var m = Manager.Instance();
         var camera = m == null ? null : m->MainCamera;
         if (rtm == null || camera == null || camera->IsOrtho)
@@ -296,9 +297,9 @@ internal sealed unsafe class HairFeature : Feature
             state = "waiting for the render targets and a perspective camera";
             return;
         }
-        var atlas = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ShadowAtlas);
-        var map = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SpecialShadow);
-        if (!Ready(atlas) || atlas->AllocatedWidth == 0 || map == null || *(nint*)((byte*)map + KernelOffsets.Texture.Resource) == 0)
+        var atlas = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ShadowAtlas);
+        var map = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SpecialShadow);
+        if (!Ready(atlas) || atlas->AllocatedWidth == 0 || map == null || map->D3D11Texture2D == null)
         {
             state = "no sun shadow maps (shadows off?): nothing added";
             return;
@@ -332,12 +333,12 @@ internal sealed unsafe class HairFeature : Feature
             var lightDir = Vector3.Zero;   // the sun's travel, from cascade 0
             for (var i = 0; i < tiles; i++)
             {
-                var sc = *(byte**)((byte*)m + KernelOffsets.Views.MainSubViewCameras + i * KernelOffsets.Views.SubViewStride);
+                var sc = m->Views[KernelOffsets.MainView].SubViews[i].Camera;
                 if (sc == null || !Readable(sc))
                     break;
-                var cv = *(Matrix4x4*)(sc + KernelOffsets.Camera.View);
+                var cv = *(Matrix4x4*)&sc->ViewMatrix;
                 cv.M14 = 0; cv.M24 = 0; cv.M34 = 0; cv.M44 = 1;
-                var cp = *(Matrix4x4*)(sc + KernelOffsets.Camera.Projection);
+                var cp = *(Matrix4x4*)&sc->ProjectionMatrix2;
                 if (!(MathF.Abs(cp.M33) > 1e-6f) || !float.IsFinite(cp.M11 + cp.M22 + cp.M33 + cv.M41))
                     break;
                 shadow[i] = toCameraRelative * (cv * cp);
@@ -349,20 +350,20 @@ internal sealed unsafe class HairFeature : Feature
 
             // the sun's per-character camera: orthographic, looking along the cascades' light
             var sm = shadowManagerSlot == 0 ? null : *(byte**)shadowManagerSlot;
-            byte* found = null;
+            RenderCamera* found = null;
             var cameraList = stackalloc nint[SpecialCameras];
             if (sm != null && cascades > 0
                 && ModuleInfo.TryRead((nint)(sm + KernelOffsets.SpecialShadowCameras), SpecialCameras * 8, (byte*)cameraList))
             {
                 for (var i = 0; i < SpecialCameras; i++)
                 {
-                    var sc = (byte*)cameraList[i];
+                    var sc = (RenderCamera*)cameraList[i];
                     if (sc == null || !Readable(sc))
                         continue;
-                    var cp = *(Matrix4x4*)(sc + KernelOffsets.Camera.Projection);
+                    var cp = *(Matrix4x4*)&sc->ProjectionMatrix2;
                     if (MathF.Abs(cp.M44 - 1f) > 1e-4f || MathF.Abs(cp.M34) > 1e-6f || !(MathF.Abs(cp.M33) > 1e-6f))
                         continue;
-                    var cv = *(Matrix4x4*)(sc + KernelOffsets.Camera.View);
+                    var cv = *(Matrix4x4*)&sc->ViewMatrix;
                     var dir = -new Vector3(cv.M13, cv.M23, cv.M33);
                     if (Vector3.Dot(dir, lightDir) < 0.999f)
                         continue;
@@ -372,10 +373,10 @@ internal sealed unsafe class HairFeature : Feature
             }
             if (sunCharacterCameras == 1)
             {
-                var cv = *(Matrix4x4*)(found + KernelOffsets.Camera.View);
+                var cv = *(Matrix4x4*)&found->ViewMatrix;
                 cv.M14 = 0; cv.M24 = 0; cv.M34 = 0; cv.M44 = 1;
-                var cp = *(Matrix4x4*)(found + KernelOffsets.Camera.Projection);
-                var scale = *(float*)(found + KernelOffsets.SpecialShadowViewportScale);
+                var cp = *(Matrix4x4*)&found->ProjectionMatrix2;
+                var scale = *(float*)((byte*)found + KernelOffsets.SpecialShadowViewportScale);
                 var box = cv * cp;
                 if (scale is > 0.01f and <= 1f && float.IsFinite(box.M41 + box.M42 + box.M43))
                 {
@@ -427,10 +428,10 @@ internal sealed unsafe class HairFeature : Feature
             SpecialInfo = specialInfo,
         };
 
-        uint rw = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize), rh = *(uint*)(rtm + KernelOffsets.RenderTargets.RenderSize + 4);
+        uint rw = rtm->Resolution_Width, rh = rtm->Resolution_Height;
         var copy = pipeline->MapCopySrv;
-        var opaque = MakeLayer(rtm, KernelOffsets.RenderTargets.G0, KernelOffsets.RenderTargets.G1, KernelOffsets.RenderTargets.G2, KernelOffsets.RenderTargets.G4, KernelOffsets.RenderTargets.ViewPosition, KernelOffsets.RenderTargets.Diffuse, atlas, copy, rw, rh, 0, c);
-        var edge = MakeLayer(rtm, KernelOffsets.RenderTargets.EdgeG0, KernelOffsets.RenderTargets.EdgeG1, KernelOffsets.RenderTargets.EdgeG2, KernelOffsets.RenderTargets.EdgeG4, KernelOffsets.RenderTargets.EdgeViewPosition, KernelOffsets.RenderTargets.EdgeDiffuse, atlas,
+        var opaque = MakeLayer((byte*)rtm, KernelOffsets.RenderTargets.G0, KernelOffsets.RenderTargets.G1, KernelOffsets.RenderTargets.G2, KernelOffsets.RenderTargets.G4, rtm->ViewPosition, KernelOffsets.RenderTargets.Diffuse, atlas, copy, rw, rh, 0, c);
+        var edge = MakeLayer((byte*)rtm, KernelOffsets.RenderTargets.EdgeG0, KernelOffsets.RenderTargets.EdgeG1, KernelOffsets.RenderTargets.EdgeG2, KernelOffsets.RenderTargets.EdgeG4, *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.EdgeViewPosition), KernelOffsets.RenderTargets.EdgeDiffuse, atlas,
                              copy, rw, rh, 1, c);
         if (opaque == null)
         {
@@ -453,7 +454,7 @@ internal sealed unsafe class HairFeature : Feature
 
         if (debugMode != 0)
         {
-            var scene = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SceneColor);
+            var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
             var source = debugMode == 2 ? edge : opaque;
             if (source != null && Ready(scene) && Rtv(scene) != 0)
             {
@@ -501,14 +502,13 @@ internal sealed unsafe class HairFeature : Feature
     }
 
     /// <summary>One layer's inputs and viewport; null when its targets are not there or not of one size.</summary>
-    private static Layer? MakeLayer(byte* rtm, int g0o, int g1o, int g2o, int g4o, int vpo, int targeto,
+    private static Layer? MakeLayer(byte* rtm, int g0o, int g1o, int g2o, int g4o, KernelTexture* vp, int targeto,
                                     KernelTexture* atlas, nint map, uint renderW, uint renderH, int layer, Constants c)
     {
         var g0 = *(KernelTexture**)(rtm + g0o);
         var g1 = *(KernelTexture**)(rtm + g1o);
         var g2 = *(KernelTexture**)(rtm + g2o);
         var g4 = *(KernelTexture**)(rtm + g4o);
-        var vp = *(KernelTexture**)(rtm + vpo);
         var target = *(KernelTexture**)(rtm + targeto);
         if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g4) || !Ready(vp) || Rtv(target) == 0 || map == 0)
             return null;
@@ -517,7 +517,7 @@ internal sealed unsafe class HairFeature : Feature
             || g4->AllocatedWidth != allocW || g1->AllocatedWidth != allocW || g2->AllocatedWidth != allocW)
             return null;
         // the render size is the opaque set's; a smaller semitransparent set scales it
-        var opaque = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G0);
+        var opaque = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
         uint w = renderW, h = renderH;
         if (opaque != null && opaque->AllocatedWidth != 0 && opaque->AllocatedWidth != allocW)
         {
@@ -573,7 +573,7 @@ internal sealed unsafe class HairFeature : Feature
     }
 
     // camera objects found readable (cascade and special-shadow cameras live as long as the ShadowManager)
-    private bool Readable(byte* camera)
+    private bool Readable(RenderCamera* camera)
     {
         if (readable.Contains((nint)camera))
             return true;
@@ -586,13 +586,13 @@ internal sealed unsafe class HairFeature : Feature
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && *(nint*)((byte*)t + KernelOffsets.Texture.Srv) != 0;
+    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : *(nint*)((byte*)t + KernelOffsets.Texture.Srv);
+    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     private static nint Rtv(KernelTexture* t)
     {
-        var rtvs = t == null ? null : *(nint**)((byte*)t + KernelOffsets.Texture.Rtvs);
+        var rtvs = t == null ? null : (nint*)t->MipRenderTargets;
         return rtvs == null ? 0 : rtvs[0];
     }
 
@@ -619,7 +619,7 @@ internal sealed unsafe class HairFeature : Feature
         {
             var a = (CopyArg*)argument;
             var ctx = RenderHook.D3DContext();
-            var source = a->Source == null ? 0 : *(nint*)((byte*)a->Source + KernelOffsets.Texture.Resource);
+            var source = a->Source == null ? 0 : (nint)a->Source->D3D11Texture2D;
             if (ctx != 0 && source != 0 && a->Destination != 0)
                 ((delegate* unmanaged<nint, nint, nint, void>)(*(void***)ctx)[47])(ctx, a->Destination, source);
         }
