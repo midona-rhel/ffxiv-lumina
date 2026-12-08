@@ -37,8 +37,8 @@ internal sealed unsafe class SkyReflectFeature : Feature
 {
     private const string ShaderFile = "SkyReflect/sky_reflect.hlsl";
     private const uint Key = 0xC9040318;           // after the env cube (0x40310) and the sky map (0x40301), stage 9
-    private const int EnvScene = 0x8, SceneArray = 0x8D0, ScenePending = 0x8EC;
-    private const int TextureSrv = 0x70;
+    // Binds the tunables buffer around the pass, because CSLive writes the SKYREFLECT_DEBUG view into the cubes itself
+    private const uint ParamsBindKey = Key - 1, ParamsUnbindKey = Key + 1;
     private const uint Size = 256, Mips = 8;
     private const uint FormatBgra8 = 87;           // DXGI_FORMAT_B8G8R8A8_UNORM (engine 0x1450)
     private const uint Half4 = D3D11Views.FormatR16G16B16A16Float;
@@ -147,7 +147,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
         this.manager = manager;
         this.log = log;
         probe = EnvProbeService.Register(manager);
-        manager.Profiler.Add("skyreflect", "C/9 Lumina sky reflections", Key - 1, Key + 1);
+        manager.Profiler.Add("skyreflect", "C/9 Lumina sky reflections", ParamsBindKey - 1, ParamsUnbindKey + 1);
     }
 
     public override string Id => "skyreflect";
@@ -158,6 +158,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
         "reflections stay the game's (an interior's bake has no sky, so it stays as it was).";
 
     public override string Status => !Enabled ? "off (the game's baked reflections)" : $"{state}{liveState}";
+    public override IReadOnlyList<string> TunableFiles => [ShaderFile];
 
     public override object DebugState => new
     {
@@ -270,11 +271,11 @@ internal sealed unsafe class SkyReflectFeature : Feature
         if (!Enabled || pipeline == null)
             return;
         frame++;
-        var env = (byte*)EnvManager.Instance();
-        var scene = env == null ? null : *(byte**)(env + EnvScene);
-        var game = scene == null ? null : *(KernelTexture**)(scene + SceneArray);
+        var env = EnvManager.Instance();
+        var scene = env == null ? null : env->EnvScene;
+        var game = scene == null ? null : scene->CubemapArray;
         if (array != null && (array->Game != game || (nint)game->D3D11Texture2D != array->GameResource
-                              || swapped && *(nint*)((byte*)game + TextureSrv) != array->Srv))
+                              || swapped && (nint)game->D3D11ShaderResourceView != array->Srv))
         {
             // the game made a new array, or new D3D objects in it: the original back if ours is still in the slot, else
             // the game released ours with the old views and the original is ours to release (Unswap); ours and our
@@ -292,11 +293,11 @@ internal sealed unsafe class SkyReflectFeature : Feature
         }
         if (array == null && !Create(game))
             return;
-        if (*(scene + ScenePending) != 0)
+        if (*((byte*)scene + KernelOffsets.Environment.ReflectionPending) != 0)
             pending = PendingFrames;
         if (!swapped && Volatile.Read(ref array->Copied) != 0)
         {
-            var slot = (nint*)((byte*)game + TextureSrv);
+            var slot = (nint*)&game->D3D11ShaderResourceView;
             original = *slot;
             D3DCompiler.AddRef(array->Srv);   // the slot's reference
             Interlocked.Exchange(ref *slot, array->Srv);
@@ -489,7 +490,10 @@ internal sealed unsafe class SkyReflectFeature : Feature
         }
         if (sky != 0)
             retired.Add((sky, 2, Environment.TickCount64));   // the SkyMapFeature reference, released after the frame
-        if (!RenderHook.PushCallback(context, Key, &OnFrame, arg))
+        manager.Params.PushBindCompute(context, ParamsBindKey);   // if not bound, the shader reads 0, so no debug view
+        var pushed = RenderHook.PushCallback(context, Key, &OnFrame, arg);
+        manager.Params.PushUnbindCompute(context, ParamsUnbindKey);
+        if (!pushed)
             return;
         lastRecordTick = Environment.TickCount64;
     }
@@ -692,7 +696,7 @@ internal sealed unsafe class SkyReflectFeature : Feature
     private bool Create(KernelTexture* game)
     {
         var resource = (nint)game->D3D11Texture2D;
-        if (resource == 0 || *(nint*)((byte*)game + TextureSrv) == 0)
+        if (resource == 0 || game->D3D11ShaderResourceView == null)
         {
             state = "reflection array has no views yet";
             return false;
@@ -757,10 +761,10 @@ internal sealed unsafe class SkyReflectFeature : Feature
     {
         if (!swapped || array == null)
             return;
-        var env = (byte*)EnvManager.Instance();
-        var scene = env == null ? null : *(byte**)(env + EnvScene);
-        var game = scene == null ? null : *(KernelTexture**)(scene + SceneArray);
-        var slot = game == null ? null : (nint*)((byte*)game + TextureSrv);
+        var env = EnvManager.Instance();
+        var scene = env == null ? null : env->EnvScene;
+        var game = scene == null ? null : scene->CubemapArray;
+        var slot = game == null ? null : (nint*)&game->D3D11ShaderResourceView;
         if (game == array->Game && *slot == array->Srv)
         {
             Interlocked.Exchange(ref *slot, original);

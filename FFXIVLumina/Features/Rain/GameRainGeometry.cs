@@ -20,7 +20,6 @@ namespace FFXIVLumina.Features.Rain;
 /// </summary>
 internal sealed unsafe class GameRainGeometry
 {
-    private const int WeatherView = 0x56;
     // g_GeometryParam is vs0's b3 (4 float4). The draw's descriptors carry the kernel's constant-buffer ids (small
     // numbers such as 0x05, 0x49, 0x4C, 0x4A), not the package's name CRCs, so it is found by its slot.
     private const int GeometryParamSlot = 3;
@@ -116,7 +115,7 @@ internal sealed unsafe class GameRainGeometry
     {
         draws = 0;
         entries = null;
-        if (!CommandLists.Range(WeatherView, 0, uint.MaxValue, out var list, out var first, out var end))
+        if (!CommandLists.Range(KernelOffsets.WeatherView, 0, uint.MaxValue, out var list, out var first, out var end))
         {
             entries = "no weather view published";
             return false;
@@ -218,9 +217,8 @@ internal sealed unsafe class GameRainGeometry
             var handle = handles[i].Value;
             if (handle == null || handle->ShaderPackage == null || !handle->FileName.ToString().EndsWith("/" + PackageName))
                 continue;
-            var vector = (byte*)handle->ShaderPackage + KernelOffsets.PackageVs;
-            var begin = *(nint**)(vector + 8);
-            var end = *(nint**)(vector + 0x10);
+            var begin = (nint*)handle->ShaderPackage->VertexShaders.Vector.First;
+            var end = (nint*)handle->ShaderPackage->VertexShaders.Vector.Last;
             if (begin == null || end <= begin || end - begin > 256)
                 return 0;
             return begin[0];

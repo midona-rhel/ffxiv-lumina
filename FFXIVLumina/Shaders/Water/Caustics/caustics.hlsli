@@ -110,11 +110,14 @@ float3 LuminaCaustics(float2 ruv, float3 back, float depth, float3 L)
     float3 light = tCausticLight.Load(int3(px, 0)).rgb;
     float3 albedo = tCausticAlbedo.Load(int3(px, 0)).rgb;
     float3 added = albedo * albedo * light * ((I - 1.0) * (CAUSTICS * fade));
-#if WATER_VIEW == 5 || WATER_VIEW == 6
-    // debug views, left half of the view: 10 the added light × 10, 11 the bed's direct light × I (no albedo)
-    if (ruv.x < 0.5 * Water[18].x)
-        return WATER_VIEW == 6 ? light * I : added * 10.0;
-#endif
+    if (WATER_VIEW == 5 || WATER_VIEW == 6)
+    {
+        // Debug views on the left half of the screen.
+        // - View 5 shows the added light times 10.
+        // - View 6 shows the bed's direct light times I, without albedo.
+        if (ruv.x < 0.5 * Water[18].x)
+            return WATER_VIEW == 6 ? light * I : added * 10.0;
+    }
     return added;
 }
 

@@ -97,9 +97,7 @@
 //  14 the sun glint alone, banded by its luminance (scene units, before the tonemap): grey ×0.5 below 1, green 1–10,
 //     yellow 10–100, red 100–1000, white above
 //  15 the foam's sources, left half: green whitecaps, blue the wavelet strips (amounts, before the sliders)
-#ifndef WATER_VIEW
-#define WATER_VIEW 0
-#endif
+#define WATER_VIEW 0 // [0, 15] 0 Off; 1 Wave normals; 2 Fresnel; 3 Reflections; 4 Foam coverage; 5 Caustics contribution; 6 Caustics lighting; 7 Flat geometry; 8 No shore guard; 9 Deep-water geometry; 10 Legacy tessellation; 11 Highlights; 12 Roughness; 13 Game specular; 14 Sun glint; 15 Foam sources
 
 // ---------------------------------------------------------------------------------------------------------------
 // Resources (registers from the original variant)
@@ -250,18 +248,16 @@ float4 main(PSInput i) : SV_Target0
     float2 waveX = viaDs ? i.t6.xz : ToWorldPos(P).xz;
     float4 waveFade = LuminaWaveFade(viaDs, i.normal, i.tangent, i.t7, waveX, ToWorldPos(P).y);
     float4 waves = LuminaWaves(waveX, waveFade, waveAmp, P);
-#if WATER_VIEW == 2
-    return float4(Encode(LuminaWavesFresnel(i.t6, P)), 0);
-#endif
+    if (WATER_VIEW == 2)
+        return float4(Encode(LuminaWavesFresnel(i.t6, P)), 0);
     float2 slope = waves.xy;
     float mipVariance = waves.w;
     float3 N = LuminaWaveNormal(Ng, slope);
-#if WATER_VIEW == 1
+    if (WATER_VIEW == 1)
     {
         float3 nw = ToWorldDir(N);
         return float4(Encode(float3(0.5 + 0.5 * nw.x, saturate(nw.y), 0.5 + 0.5 * nw.z)), 0);
     }
-#endif
     float NdotV = clamp(dot(N, V), 1e-5, 1.0);
 
     // --- roughness: the base plus (½ variance)^¼, the variance what the field's mips averaged away ---
@@ -352,9 +348,8 @@ float4 main(PSInput i) : SV_Target0
     // the fog between the water and what it reflects: the game's fog pass (stage A) fogs the water surface by
     // its own distance only, so a reflected cliff would stay clear while the cliff itself is fogged
     reflection = ApplyAtmosphere(reflection, ToWorldPos(P), normalize(ToWorldDir(R)), reflectDist);
-#if WATER_VIEW == 3
-    return float4(Encode(reflection), 0);   // debug view: what the surface reflects, before Fresnel
-#endif
+    if (WATER_VIEW == 3)
+        return float4(Encode(reflection), 0);   // debug view: what the surface reflects, before Fresnel
     float F = saturate(EnvironmentFresnel(WATER_F0, roughness, NdotV) * REFLECTION) * LIQUID_ENV;
 
     // --- the highlights, as the game's water/ps10 makes them: the game's own lighting of the
@@ -363,10 +358,8 @@ float4 main(PSInput i) : SV_Target0
     // and cloud shadow, every point and spot light) × the game's Fresnel table at (N·V, 0.25). Read at the pixel's uv
     // (the translucent targets may be half size: TranslucentQuality). Added × alpha before the shore fade, as ps10 ---
     float4 foam = LuminaFoam(i, uv, P, waveX, waveAmp, sunVisibility.x);
-#if WATER_VIEW == 4 || WATER_VIEW == 15
-    if (uv.x < 0.5 * Water[18].x)
+    if ((WATER_VIEW == 4 || WATER_VIEW == 15) && uv.x < 0.5 * Water[18].x)
         return float4(Encode(foam.rgb), 0);   // debug views: the foam's coverage (4) / its sources (15), left half
-#endif
     float3 lightSpecular = 0;
 #ifdef HAS_g_SamplerLightSpecular
     lightSpecular = tLightSpecular.Sample(sLight, uv).rgb;
@@ -450,20 +443,19 @@ float4 main(PSInput i) : SV_Target0
         glint = glintLight * (share / (size * size) * fresnel * mask * mask * SUN_GLINT);
     }
 #endif
-#if WATER_VIEW == 11
-    return float4(Encode(specular + glint), 0);
-#elif WATER_VIEW == 12
-    return float4(Encode(roughness.xxx), 0);
-#elif WATER_VIEW == 13
-    return float4(Encode(lightSpecular), 0);
-#elif WATER_VIEW == 14
+    if (WATER_VIEW == 11)
+        return float4(Encode(specular + glint), 0);
+    if (WATER_VIEW == 12)
+        return float4(Encode(roughness.xxx), 0);
+    if (WATER_VIEW == 13)
+        return float4(Encode(lightSpecular), 0);
+    if (WATER_VIEW == 14)
     {
         float l = Luma(glint);
         float3 band = l > 1000.0 ? 1.0 : l > 100.0 ? float3(1, 0, 0) : l > 10.0 ? float3(1, 1, 0) : l > 1.0 ? float3(0, 1, 0)
                     : (0.5 * l).xxx;
         return float4(Encode(band), 0);
     }
-#endif
 
     // what comes through the surface: the bed absorbed, less what the surface reflects of the sun's
     // direction (Schlick at H·V), as the sun is up

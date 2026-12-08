@@ -17,29 +17,17 @@ using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 namespace FFXIVLumina.Features.Skylighting;
 
 /// <summary>
-/// One orthographic depth capture of the static scenery (BG and terrain: CaptureViews mask 1, no water, characters,
-/// VFX), shared by every feature that needs it. It owns the third capture view (0x1D; EnvProbe uses the first two) and
-/// takes at most one shot every <see cref="MinInterval"/>..<see cref="MaxInterval"/> frames (adapted to
-/// <see cref="CpuBudgetMs"/>), only while a user has asked for work in the last second:
-/// (1) sky shots for Skylighting: along sky directions around the camera (<see cref="SkyPending"/>,
-///     <see cref="TakeSkyShot"/>);
-/// (2) the bed map (requested by Rain while it rains and by Skylighting's debug view 4; Wetness and Water read it
-///     through <see cref="Shared"/> whenever it is there): straight-down tiles of the whole territory at
-///     <see cref="BedCell"/> yalms per texel, the highest opaque surface per texel (lowest of its 4×4 sub-samples),
-///     cached on disk per territory (topdown/bed-&lt;territory&gt;.bin in the plugin's config directory), so a later
-///     visit costs nothing. Users read <see cref="Bed"/>: SRV, world-to-UV transform, ready flag.
-/// The instance is created by the first <see cref="Acquire"/> and lives until <see cref="DisposeShared"/> (plugin
-/// unload, from SkylightingFeature.Dispose).
-/// Tiles are baked once the camera comes within <see cref="BakeRadius"/> of them (the zone grows as it is explored),
-/// nearest first, from <see cref="SettleMilliseconds"/> after the territory loaded.
-/// Main thread: <see cref="Update"/> (from a feature's Update; once per frame however many call it) and
-/// <see cref="Record"/> (from a feature's Record). Render thread: the callbacks.
+/// Shares a scenery depth camera between skylight and ground-height captures.
+/// Skylight samples several directions. The ground map looks straight down and caches tiles per territory.
+/// The main thread schedules captures within a recording budget. GPU callbacks resolve the ground tiles.
 /// </summary>
 internal sealed unsafe class TopDownCapture : IDisposable
 {
-    public const uint Resolution = 512;
+    // Sky capture size in pixels. About 0.6 yalms per pixel.
+    // - Smaller pixels keep the slope allowance in the depth test small, so less light leaks under overhangs.
+    public const uint Resolution = 1024;
     public const float Near = 1, Far = 4000, EyeDistance = 2000;
-    public const int MinInterval = 2, MaxInterval = 30;   // frames between shots (adapted to the CPU budget)
+    public const int MinInterval = 1, MaxInterval = 30;   // frames between shots (adapted to the CPU budget)
     public const double CpuBudgetMs = 0.5;                // main-thread ms per frame the shots may average
 
     // the bed map: one texture over the whole coordinate range a territory uses
@@ -55,7 +43,6 @@ internal sealed unsafe class TopDownCapture : IDisposable
     private const uint BedKey = 0xC30005E4;       // after the capture views, before Skylighting (C/3/0x5E8)
     private const int StagingSlots = 4;
 
-    private const int TextureSrv = 0x70;
     private const uint DxgiR32Float = 41;
 
     public enum Job { None, Sky, Bed }
@@ -107,6 +94,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
 
     private readonly CaptureViews capture;
     private string? startError;
+    private string? bedError;
     private long lastFrameId = -1, recordedFrameId = -1;
     private int frameIndex, interval = MinInterval, sinceShot;
     private Job job;
@@ -115,10 +103,13 @@ internal sealed unsafe class TopDownCapture : IDisposable
     private int lastBedTile = -1;
 
     // sky
-    public int SkyPending;              // shots wanted by Skylighting (it adds; each sky shot takes one)
-    public Vector3 SkyCentre;           // what the sky shots are centred on
-    public float SkyHalfSize = 136;
-    private uint skyIndex;
+    public int SkyPending;
+    public const int SkySamples = 24;
+    private bool initialSkyBatch;
+    public bool RenderMainRoof { set => capture.RenderMainRoof = value; }
+    public Vector3 SkyCentre;
+    private const float SkyHalfSize = 320; // Covers the taller probe grid and the distance between capture bursts.
+    private bool skyTaken;
     private Vector3 skyDirection;
     public const float SkyMaxZenith = 70f * MathF.PI / 180f;
 
@@ -194,8 +185,25 @@ internal sealed unsafe class TopDownCapture : IDisposable
     /// <summary>The probe-direction sequence's current direction (towards the sky).</summary>
     public Vector3 SkyDirection => skyDirection;
 
-    public void RequestSky() => skyRequestTick = Environment.TickCount64;
+    public void RequestSky(bool initialBatch)
+    {
+        skyRequestTick = Environment.TickCount64;
+        initialSkyBatch = initialBatch;
+    }
     public void RequestBed() => bedRequestTick = Environment.TickCount64;
+
+    public void CancelSky()
+    {
+        RenderMainRoof = false;
+        SkyPending = 0;
+        skyRequestTick = 0;
+        // Stop an active sky shot immediately. Ground captures share this camera.
+        if (job != Job.Sky)
+            return;
+        job = Job.None;
+        capture.SetViewsEnabled(false);
+        state = "sky capture stopped";
+    }
 
     public BedInfo Bed => new()
     {
@@ -251,40 +259,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
             Vector3.Dot(t, new Vector3(view.M31, view.M32, view.M33)));
 
         if (wantBed)
-            TrackTerritory(now);
-        if (pipeline == null)
-        {
-            // built once, on a worker (PipelineBuild); no shots until it is ready
-            if (build.TryTake(out var built, out var buildError))
-            {
-                if (buildError != null)
-                {
-                    startError = $"bed resolve: {buildError.Split('\n')[0]}";
-                    Plugin.Log.Error($"topdown: {buildError}");
-                    return;
-                }
-                pipeline = (Pipeline*)built;
-            }
-            else
-            {
-                if (!build.Pending)
-                {
-                    try
-                    {
-                        var device = Device3D();
-                        build.Start(device, () => (nint)Build(device), b => ReleaseBlock(b, PipelineObjects));
-                    }
-                    catch (Exception e)
-                    {
-                        startError = $"bed resolve: {e.Message.Split('\n')[0]}";
-                        Plugin.Log.Error($"topdown: {e.Message}");
-                        return;
-                    }
-                }
-                state = "compiling the bed resolve";
-                return;
-            }
-        }
+            PrepareBed(now);
         if (capture.Active == 0)
         {
             var error = capture.Start(1, Resolution, Near, Far);
@@ -296,7 +271,8 @@ internal sealed unsafe class TopDownCapture : IDisposable
             }
         }
 
-        var bedTile = wantBed && bedTexture != 0 && now - territoryTick >= SettleMilliseconds && FreeStaging() >= 0
+        var bedTile = wantBed && bedError == null && pipeline != null && bedTexture != 0
+            && now - territoryTick >= SettleMilliseconds && FreeStaging() >= 0
             ? NextTile(cameraPos) : -1;
         var skyWanted = wantSky && SkyPending > 0;
         // the game records a shot's view on the main thread: keep the per-frame average within the budget
@@ -306,30 +282,32 @@ internal sealed unsafe class TopDownCapture : IDisposable
         else if (spent < CpuBudgetMs * 0.6 && interval > MinInterval)
             interval--;
         sinceShot++;
-        if (sinceShot < interval || (!skyWanted && bedTile < 0))
+        bool prioritySky = skyWanted && initialSkyBatch;
+        int shotInterval = prioritySky ? 1 : interval;
+        if (sinceShot < shotInterval || (!skyWanted && bedTile < 0))
         {
             capture.SetViewsEnabled(false);
             state = $"waiting; sky {SkyPending} pending, bed {bakedCount} tiles";
             return;
         }
         // both have work: alternate
-        job = skyWanted && (bedTile < 0 || lastJob != Job.Sky) ? Job.Sky : Job.Bed;
+        job = skyWanted && (prioritySky || bedTile < 0 || lastJob != Job.Sky) ? Job.Sky : Job.Bed;
         lastJob = job;
         sinceShot = 0;
         capture.SetViewsEnabled(true);
         if (job == Job.Sky)
         {
-            SkyPending--;
-            skyIndex++;
-            // R2 sequence over the cone (uniform in solid angle)
-            var u = new Vector2(Frac(0.5f + skyIndex * 0.7548776662f), Frac(0.5f + skyIndex * 0.5698402910f));
-            var cosT = 1 - u.X * (1 - MathF.Cos(SkyMaxZenith));
+            skyTaken = false;
+            // Repeat the same equal-area angles in every batch.
+            int sample = SkySamples - SkyPending;
+            float height = (sample + 0.5f) / SkySamples;
+            var cosT = 1 - height * (1 - MathF.Cos(SkyMaxZenith));
             var sinT = MathF.Sqrt(MathF.Max(0, 1 - cosT * cosT));
-            var phi = 2 * MathF.PI * u.Y;
+            var phi = sample * 2.39996323f; // golden angle in radians
             skyDirection = new Vector3(sinT * MathF.Cos(phi), cosT, sinT * MathF.Sin(phi));
             var up = MathF.Abs(skyDirection.Z) < 0.9f ? Vector3.UnitZ : Vector3.UnitX;
-            capture.SetOrtho(0, SkyCentre + skyDirection * EyeDistance, -skyDirection, up, SkyHalfSize);
-            state = $"sky shot {skyIndex}, every {interval} frames";
+            capture.SetOrtho(0, SkyCentre + skyDirection * EyeDistance, -skyDirection, up, SkyHalfSize, snapToTexels: true);
+            state = $"sky shot {sample + 1} of {SkySamples}, every {shotInterval} frames";
         }
         else
         {
@@ -342,21 +320,48 @@ internal sealed unsafe class TopDownCapture : IDisposable
         }
     }
 
-    private static float Frac(float x) => x - MathF.Floor(x);
+    private void PrepareBed(long now)
+    {
+        TrackTerritory(now);
+        if (pipeline != null || bedError != null)
+            return;
+        if (build.TryTake(out var built, out var error))
+        {
+            pipeline = (Pipeline*)built;
+            if (error != null)
+            {
+                bedError = $"bed resolve: {error.Split('\n')[0]}";
+                Plugin.Log.Error($"topdown: {error}");
+            }
+        }
+        else if (!build.Pending)
+        {
+            try
+            {
+                var device = Device3D();
+                build.Start(device, () => (nint)Build(device), b => ReleaseBlock(b, PipelineObjects));
+            }
+            catch (Exception e)
+            {
+                bedError = $"bed resolve: {e.Message}";
+                Plugin.Log.Error($"topdown: {bedError}");
+            }
+        }
+    }
 
     // ---- main thread, after the main view is recorded ----
 
-    /// <summary>
-    /// The sky shot taken this frame, if this frame took one and the game drew it (call from Record).
-    /// </summary>
+    /// <summary>Returns the sky shot recorded for the current frame.</summary>
     public bool TakeSkyShot(out SkyShot shot)
     {
         shot = default;
-        if (job != Job.Sky || capture.Active == 0)
+        if (job != Job.Sky || skyTaken || capture.Active == 0)
             return false;
         var s = &capture.Slots[0];
         if (s->RecordedFrame != capture.Frame || s->Depth == null)
             return false;
+        skyTaken = true;
+        SkyPending--;
         var p = (float*)&s->Camera->ProjectionMatrix2;
         shot = new SkyShot
         {
@@ -446,7 +451,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
         }
         catch (Exception e)
         {
-            startError = $"bed map: {e.Message}";
+            bedError = $"bed map: {e.Message}";
         }
     }
 
@@ -625,7 +630,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
         }
         if (a->Tile < 0 || a->Depth == null || a->BedTexture == 0)
             return;
-        var depth = *(nint*)((byte*)a->Depth + TextureSrv);
+        var depth = (nint)a->Depth->D3D11ShaderResourceView;
         if (depth == 0)
             return;
         D3D11State saved;

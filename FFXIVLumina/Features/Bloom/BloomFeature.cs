@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -38,14 +37,9 @@ internal sealed unsafe class BloomFeature : Feature
     private const uint PsParamsBindKey = 0xCDFFFFFA, SlotUnbindKey = 0xCE000001;
 
     // RenderTargetManager: scene colour, stage-D entry, render size
-    private const int RtmSceneColor = 0x68, RtmStageD = 0x4D8, RtmRenderSize = 0x428;
-    private const int TextureFormat = 0x58, TextureD3D = 0x68, TextureSrv = 0x70;
-    private const uint FormatRgba16F = 0x2460;
 
     private const int RetireFrames = 4;
     private const long RetireMilliseconds = 500;
-
-    public enum BloomMode { Lumina, Game, None }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
@@ -87,7 +81,7 @@ internal sealed unsafe class BloomFeature : Feature
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
-    private readonly GameBloomSwitch gameSwitch = new();
+    private readonly GameBloomSwitch gameSwitch;
     private readonly List<Retired> retired = new();
     private readonly PipelineBuild build = new();
     private Pipeline* pipeline;
@@ -105,10 +99,10 @@ internal sealed unsafe class BloomFeature : Feature
     {
         this.manager = manager;
         this.log = log;
+        gameSwitch = new GameBloomSwitch(this);
         manager.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
     }
 
-    public BloomMode Mode { get; private set; } = BloomMode.Lumina;
     public bool Isolate { get; private set; }
     public bool Split { get; private set; }
     public GameBloomSwitch.Probe Probe { get; private set; } = GameBloomSwitch.Probe.Off;
@@ -131,7 +125,7 @@ internal sealed unsafe class BloomFeature : Feature
             if (pipeline == null)
                 return compileError == null ? "on; compiling the shaders (the game's bloom until then)"
                                             : $"on; shaders failed (the game's bloom): {compileError}";
-            var text = $"{Mode}{(Isolate ? ", isolated" : "")}; {state}";
+            var text = $"on{(Isolate ? ", isolated" : "")}; {state}";
             text += $"; {gameSwitch.State}";
             if (Isolate || Split || Probe != GameBloomSwitch.Probe.Off)
                 text += "; DIAGNOSTIC VIEW ON";
@@ -142,8 +136,6 @@ internal sealed unsafe class BloomFeature : Feature
     public override object? DebugState => new
     {
         state,
-        mode = Mode.ToString(),
-        effective = Mode.ToString(),
         isolate = Isolate,
         split = Split,
         probe = Probe.ToString(),
@@ -160,7 +152,6 @@ internal sealed unsafe class BloomFeature : Feature
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
     {
-        ["mode"] = Mode.ToString(),
         ["isolate"] = Isolate ? "1" : "0",
         ["split"] = Split ? "1" : "0",
         ["probe"] = Probe.ToString(),
@@ -172,11 +163,6 @@ internal sealed unsafe class BloomFeature : Feature
     {
         switch (name)
         {
-            case "mode":
-                if (!Enum.TryParse<BloomMode>(value, true, out var mode) || !Enum.IsDefined(mode))
-                    return $"mode: {string.Join(", ", Enum.GetNames<BloomMode>())}";
-                Mode = mode;
-                return null;
             // diagnostics: never restored from the saved config (applied before the first frame), off after a minute
             case "isolate":
                 Isolate = frame > 0 && value is "1" or "on" or "true";
@@ -194,20 +180,6 @@ internal sealed unsafe class BloomFeature : Feature
                 return null;
         }
         return $"{Id} has no setting {name}";
-    }
-
-    public override void DrawSettings(Action<string, string> set)
-    {
-        ImGui.SetNextItemWidth(220);
-        if (ImGui.BeginCombo("Bloom", Mode.ToString()))
-        {
-            foreach (var v in Enum.GetValues<BloomMode>())
-                if (ImGui.Selectable(v.ToString(), v == Mode))
-                    set("mode", v.ToString());
-            ImGui.EndCombo();
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Picks which glow is drawn around bright lights.");   // Lumina: the lens glow; Game: the game's bloom; None: none (for comparing)
     }
 
     // ---- lifecycle ----
@@ -298,7 +270,7 @@ internal sealed unsafe class BloomFeature : Feature
             Probe = GameBloomSwitch.Probe.Off;
         }
         if (Enabled)
-            gameSwitch.Update(Mode != BloomMode.Game && pipeline != null, Probe);
+            gameSwitch.Update(pipeline != null, Probe);
         var now = Environment.TickCount64;
         for (var i = retired.Count - 1; i >= 0; i--)
         {
@@ -316,9 +288,8 @@ internal sealed unsafe class BloomFeature : Feature
     {
         if (pipeline == null)
             return;
-        var run = Mode == BloomMode.Lumina;
         var arg = new Arg { Pipeline = pipeline, Isolate = Isolate ? 1 : 0, Split = Split ? 1 : 0 };
-        if (run && Prepare(ref arg))
+        if (Prepare(ref arg))
             arg.Run = 1;
         // always recorded: binds the pyramid (or null) at SLOT_BLOOM, so the tone map never reads a stale one
         var ok = manager.Params.PushBindCompute(context, ParamsBindKey)
@@ -334,28 +305,28 @@ internal sealed unsafe class BloomFeature : Feature
 
     private bool Prepare(ref Arg arg)
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var color = *(KernelTexture**)(rtm + RtmStageD);
+        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
         if (color == null)
-            color = *(KernelTexture**)(rtm + RtmSceneColor);
-        if (color == null || *(nint*)((byte*)color + TextureSrv) == 0 || *(nint*)((byte*)color + TextureD3D) == 0)
+            color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var format = *(uint*)((byte*)color + TextureFormat);
-        if (format != FormatRgba16F)
+        var format = color->TextureFormat;
+        if (format != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"scene colour format 0x{format:X}, expected 0x{FormatRgba16F:X}: not drawing";
+            state = $"scene colour format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
             return false;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
-        uint w = *(uint*)(rtm + RtmRenderSize), h = *(uint*)(rtm + RtmRenderSize + 4);
+        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
         if (w == 0 || h == 0 || w > allocW || h > allocH)
             (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
         if (w < 64 || h < 64)
@@ -414,7 +385,7 @@ internal sealed unsafe class BloomFeature : Feature
         nint top = 0;
         if (a->Run != 0)
         {
-            var color = *(nint*)((byte*)a->Color + TextureSrv);
+            var color = (nint)a->Color->D3D11ShaderResourceView;
             if (color != 0)
             {
                 Pyramid(ctx, a, color);
@@ -545,15 +516,15 @@ internal sealed unsafe class BloomFeature : Feature
 
     private static object? GameTargets()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rtm = RenderTargetManager.Instance();
         if (rtm == null)
             return null;
         var result = new Dictionary<string, string>();
         foreach (var off in new[] { 0x68, 0x660, 0x658, 0x280, 0x288, 0x290, 0x298, 0x2A0, 0x2A8, 0x2B0, 0x260 })
         {
-            var t = *(KernelTexture**)(rtm + off);
+            var t = *(KernelTexture**)((byte*)rtm + off);
             result[$"RTM+0x{off:X}"] = t == null ? "-" :
-                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{*(uint*)((byte*)t + TextureFormat):X}";
+                $"{t->ActualWidth}×{t->ActualHeight} (alloc {t->AllocatedWidth}×{t->AllocatedHeight}) fmt 0x{(uint)t->TextureFormat:X}";
         }
         return result;
     }

@@ -269,16 +269,21 @@ float4 PSComposite(float4 position : SV_Position) : SV_Target0
     float dDof = tDepth.Load(int3(px, 0));
     float dMain = tDepthMain.Load(int3(px, 0));
     float coc = Coc(uv, SceneDepth(dDof, dMain));
-#if DOF_DEBUG == 1
-    float m = saturate(abs(coc) / max(g_Lens.z, 1));
-    return float4(coc < 0 ? m : 0, abs(coc) < 1 ? 0.5 : 0, coc > 0 ? m : 0, 1);
-#elif DOF_DEBUG == 2
-    float zD = LinearDepth(uv, dDof), zM = LinearDepth(uv, dMain);
-    float nearer = dDof > dMain ? saturate((zM - zD) / max(zM, 0.01) * 4) : 0;
-    return float4(nearer, (dDof > dMain ? 0 : 0.25) * saturate(log2(1 + zM) / 10), 0, 1);
-#elif DOF_DEBUG == 3
-    return float4(tStencil.Load(int3(px, 0)).g / 255.0, tStencilMain.Load(int3(px, 0)).g / 255.0, dDof > dMain ? 1 : 0, 1);
-#endif
+    if (DOF_DEBUG == 1)
+    {
+        float m = saturate(abs(coc) / max(g_Lens.z, 1));
+        return float4(coc < 0 ? m : 0, abs(coc) < 1 ? 0.5 : 0, coc > 0 ? m : 0, 1);
+    }
+    else if (DOF_DEBUG == 2)
+    {
+        float zD = LinearDepth(uv, dDof), zM = LinearDepth(uv, dMain);
+        float nearer = dDof > dMain ? saturate((zM - zD) / max(zM, 0.01) * 4) : 0;
+        return float4(nearer, (dDof > dMain ? 0 : 0.25) * saturate(log2(1 + zM) / 10), 0, 1);
+    }
+    else if (DOF_DEBUG == 3)
+    {
+        return float4(tStencil.Load(int3(px, 0)).g / 255.0, tStencilMain.Load(int3(px, 0)).g / 255.0, dDof > dMain ? 1 : 0, 1);
+    }
     float2 texSize;
     tFar.GetDimensions(texSize.x, texSize.y);
     float2 hi = float2(g_Size.zw) - 0.5;
