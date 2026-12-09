@@ -54,8 +54,15 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     /// <summary>The mode held while on (setting "mode").</summary>
     public QualityMode Mode { get; set; } = QualityMode.Quality;
 
-    /// <summary>The render scale of <see cref="QualityMode.Custom"/> (setting "customScale"), 0.01 to 1.</summary>
-    public float CustomScale { get; set; } = 1;
+    /// <summary>The render scale of <see cref="QualityMode.Custom"/> (setting "customScale"), kept within 0.5 to 1:
+    /// the game crashes rendering at 0.</summary>
+    public float CustomScale
+    {
+        get => customScale;
+        set => customScale = float.IsFinite(value) ? Math.Clamp(value, MinCustomScale, 1) : 1;
+    }
+
+    private float customScale = 1;
 
     /// <summary>The DLSS model preset requested from NGX; takes effect when the game recreates its DLSS feature.</summary>
     public DlssPreset Preset { get; set; } = DlssPreset.Game;
@@ -73,7 +80,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     private static readonly int[] NgxMode = [2, 1, 0, 3, NgxDlaa];
     // FSR: the render scale of each fixed mode (AMD's ratios 1.5, 1.7, 2.0, 3.0).
     private static readonly float[] FsrScale = [1 / 1.5f, 1 / 1.7f, 0.5f, 1 / 3f];
-    private const float MinCustomScale = 0.01f;
+    private const float MinCustomScale = 0.5f;
 
     private float RenderScale => Mode == QualityMode.Custom ? CustomScale : FsrScale[(int)Mode];
 
@@ -202,7 +209,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         heightTarget.Hold(&rtm->RenderHeight, height);
 
         WritePreset(Preset == DlssPreset.Game ? presetOriginal : (uint)Preset);
-        reason = $"DLSS {DlssLabel(mode)}, render height {height}";
+        reason = $"DLSS {DlssLabel(mode)}, {Resolutions(rtm, device)}";
     }
 
     private void ApplyFsr(GraphicsConfig* gc)
@@ -372,10 +379,10 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             case ModeSetting:
                 return $"mode: {string.Join(", ", Enum.GetNames<QualityMode>())}";
             case ScaleSetting when float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var scale):
-                CustomScale = Math.Clamp(scale, MinCustomScale, 1);
+                CustomScale = scale;
                 return null;
             case ScaleSetting:
-                return "customScale: 0.01 to 1";
+                return "customScale: 0.5 to 1";
             case PresetSetting when Enum.TryParse<DlssPreset>(value, true, out var preset) && Enum.IsDefined(preset):
                 Preset = preset;
                 return null;
@@ -384,7 +391,8 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             case SharpnessSetting when value.Equals("game", StringComparison.OrdinalIgnoreCase):
                 FsrSharpness = null;
                 return null;
-            case SharpnessSetting when float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var v):
+            case SharpnessSetting when float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var v)
+                                       && float.IsFinite(v):
                 FsrSharpness = Math.Clamp(v, 0, 2);
                 return null;
             case SharpnessSetting:
@@ -401,8 +409,8 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         {
             var scale = CustomScale;
             ImGui.SetNextItemWidth(220);
-            if (ImGui.SliderFloat("Render scale", ref scale, MinCustomScale, 1, "%.2fx"))
-                CustomScale = scale;   // live while dragging; saved once on release
+            if (ImGui.SliderFloat("Render scale", ref scale, MinCustomScale, 1, "%.2fx", ImGuiSliderFlags.AlwaysClamp))
+                CustomScale = scale;   // live while dragging or typing; saved once on release
             if (ImGui.IsItemDeactivatedAfterEdit())
                 set(ScaleSetting, scale.ToString("0.##", CultureInfo.InvariantCulture));
             if (ImGui.IsItemHovered())
@@ -419,7 +427,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         ImGui.SameLine();
         var sharpness = FsrSharpness ?? 0.25f;
         ImGui.SetNextItemWidth(220);
-        if (ImGui.SliderFloat("FSR sharpening", ref sharpness, 0, 2, game ? "game (%.2f)" : "%.2f stops"))
+        if (ImGui.SliderFloat("FSR sharpening", ref sharpness, 0, 2, game ? "game (%.2f)" : "%.2f stops", ImGuiSliderFlags.AlwaysClamp))
             FsrSharpness = sharpness;   // live while dragging; saved once on release
         if (ImGui.IsItemDeactivatedAfterEdit())
             set(SharpnessSetting, sharpness.ToString("0.##", CultureInfo.InvariantCulture));
@@ -444,8 +452,15 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     public override string Status => !Enabled ? "off" : reason ?? FsrStatus();
 
     private string FsrStatus() =>
-        FormattableString.Invariant($"{(fsr.Running ? $"FSR {Native.FidelityFx.Version}" : "FSR 1")} {Label(Mode)}, scale {RenderScale:0.###}")
+        FormattableString.Invariant($"{(fsr.Running ? $"FSR {Native.FidelityFx.Version}" : "FSR 1")} {Label(Mode)}, ")
+        + Resolutions(RenderTargetManager.Instance(), Device.Instance())
         + (fsr.Running ? "" : $" (Lumina FSR: {fsr.Status})");
+
+    /// <summary>"688x288 to 3440x1440": what the game renders now and the output it is upscaled to.</summary>
+    private static string Resolutions(RenderTargetManager* rtm, Device* device) =>
+        rtm == null || device == null
+            ? "no renderer"
+            : $"{rtm->Resolution_Width}x{rtm->Resolution_Height} to {device->Width}x{device->Height}";
 
     /// <summary>The name the window shows for a mode: plain words, not the enum's code name.</summary>
     private static string Label(QualityMode mode) => mode switch
