@@ -19,16 +19,19 @@ namespace FFXIVLumina.Features.Upscaling;
 /// Below 100% 3D resolution it upscales; at 100% it is anti-aliasing only.
 /// - Jitter: the game doesn't jitter with FSR 1, so FSR's offset goes into the projection before the main view is
 ///   recorded. The game's velocity already has the jitter removed.
-/// - Input: FSR 1 overwrites the render-size image, so its dispatches are turned into no-ops
-///   (<see cref="DisableGameUpscale"/>). Our callback runs after them, packs colour/depth/velocity and runs FSR.
-/// - Output: copied over the display image just before the UI draws.
+/// - Input: FSR 1 overwrites the render-size image, so our callback is moved in front of it (<see cref="PlaceCapture"/>).
+///   The callback packs colour/depth/velocity, runs FSR, and only then turns FSR 1 into no-ops; a frame FSR could not
+///   do keeps the game's FSR 1.
+/// - Output: copied over the display image just before the UI draws, for frames FSR did.
 /// Turn edge smoothing off: with FXAA, FSR gets an already blurred image.
 /// </summary>
 internal sealed unsafe class FsrUpscaler : IDisposable
 {
     public const string ShaderFile = "Upscaling/fsrpack.hlsl";
     private const string SdkDll = "amd_fidelityfx_dx12.dll";   // AMD's signed FidelityFX dll, in the plugin folder
+    // our capture (the post chain's key, next to the game's FSR 1), our copy (before the UI)
     private const uint CaptureKey = 0xCDFFFFFF, Key = 0xCE000001;
+    private const int MaxGameUpscale = 16;
 
     /// <summary>cbuffer FsrPack.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -57,6 +60,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         public nint ColorUav, DepthUav, MotionUav;
         public FsrPass.Pass* Pass;
         public uint OutputFormat, Flags;
+        public int Ran;   // render thread: FSR ran this frame, so the copy shows it (the game's FSR 1 ran otherwise)
     }
 
     private const int BlockObjects = 3;
@@ -69,10 +73,14 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         public KernelTexture* Color, Depth, Velocity, Display;   // D3D views read in the callback (resizes re-create them)
         public PackConstants Pack;
         public Native.FidelityFx.DispatchUpscale Dispatch;
+        public fixed long GameUpscale[MaxGameUpscale];   // the game's upscale commands, turned off once FSR has run
+        public int GameUpscaleCount;
     }
 
     private static long lastCpuTicks;   // render thread → main
-    private static readonly List<nint> UpscaleCommands = new();   // DisableGameUpscale, main thread
+    private static readonly List<nint> MovedEntries = new();   // PlaceCapture, main thread
+    // Run's address, taken once: PlaceCapture finds our callback by it, and two takes need not be equal
+    private static readonly nint RunFunction = (nint)(delegate* unmanaged<void*, void>)&Run;
 
     private readonly FeatureManager host;
     private readonly IPluginLog log;
@@ -309,14 +317,15 @@ internal sealed unsafe class FsrUpscaler : IDisposable
                 ViewSpaceToMetersFactor = 1,
             },
         };
-        if (DisableGameUpscale((Context*)context) == 0 && (renderW < displayW || renderH < displayH))
-        {
-            state = State.NoUpscalePass;
-            return;
-        }
-        if (!RenderHook.PushCallback(context, CaptureKey, &Run, arg) || !RenderHook.PushCallback(context, Key, &Copy, arg))
+        if (!RenderHook.PushCallback(context, CaptureKey, (delegate* unmanaged<void*, void>)RunFunction, arg)
+            || !RenderHook.PushCallback(context, Key, &Copy, arg))
         {
             state = State.NoCommandMemory;
+            return;
+        }
+        if (!PlaceCapture((Context*)context, renderW < displayW || renderH < displayH))
+        {
+            state = State.NoUpscalePass;
             return;
         }
         jitterOn = true;
@@ -326,26 +335,33 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     }
 
     /// <summary>
-    /// Turns the game's dispatches and copies at <see cref="CaptureKey"/> after its last draw there into no-ops (the
-    /// executor skips <see cref="RenderCommandType.None"/>), in the main view's recorded commands
-    /// (<see cref="KernelOffsets.ViewCommands"/>). Returns how many it changed.
+    /// Moves our capture callback, just recorded at the end of the main view's commands
+    /// (<see cref="KernelOffsets.ViewCommands"/>), in front of the game's upscale: its dispatches and copies at
+    /// <see cref="CaptureKey"/> after its last draw there (FSR 1 and the copy of its result), which overwrite the image
+    /// we capture. They stay where they are and are noted in the callback's <see cref="Arg"/>, for it to turn off once FSR
+    /// has run. False if that cannot be done (no upscale found while <paramref name="upscaling"/>, too many commands, or
+    /// our callback not found); our callback is turned off then and the game's FSR 1 runs as usual.
     /// </summary>
-    private static int DisableGameUpscale(Context* ctx)
+    private static bool PlaceCapture(Context* ctx, bool upscaling)
     {
         // the header is read through TryRead: if a game patch moves it, this finds nothing instead of faulting
         const int first = KernelOffsets.ViewCommands.First, size = KernelOffsets.ViewCommands.ChunkCount + 4 - first;
         var header = stackalloc byte[size];
         if (!ModuleInfo.TryRead((nint)ctx + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride + first, size, header))
-            return 0;
+            return false;
         byte* head = *(byte**)header, write = *(byte**)(header + KernelOffsets.ViewCommands.Write - first);
         var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount - first);
         if (head == null || write == null || chunks <= 0 || chunks > 4096)
-            return 0;
-        var commands = UpscaleCommands;   // dispatches and copies since the last draw at the key
-        commands.Clear();
-        var drawn = false;
+            return false;
+
+        // entries from the game's first upscale command to our callback, whatever their key: they shift one slot along
+        var moved = MovedEntries;
+        moved.Clear();
+        var upscale = stackalloc long[MaxGameUpscale];
+        var count = 0;
+        RenderCommandCallback* capture = null;
         var chunk = head;
-        for (var c = 0; c < chunks && chunk != null; c++)
+        for (var c = 0; c < chunks && chunk != null && capture == null; c++)
         {
             var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
             var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
@@ -353,25 +369,56 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             {
                 var e = chunk + i * KernelOffsets.ViewCommands.EntrySize;
                 var cmd = *(RenderCommandType**)(e + 8);
-                if (*(uint*)e != CaptureKey || cmd == null)
-                    continue;
-                if (*cmd == RenderCommandType.Draw)
+                if (*(uint*)e == CaptureKey && cmd != null)
                 {
-                    commands.Clear();
-                    drawn = true;
+                    if (*cmd == RenderCommandType.Draw)   // the upscale comes after the last draw: start over
+                    {
+                        moved.Clear();
+                        count = 0;
+                        continue;
+                    }
+                    if (*cmd == RenderCommandType.Callback
+                        && (nint)((RenderCommandCallback*)cmd)->Function == RunFunction)
+                    {
+                        capture = (RenderCommandCallback*)cmd;
+                        moved.Add((nint)e);
+                        break;
+                    }
+                    if (*cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect or RenderCommandType.CopySubresourceRegion)
+                    {
+                        if (count == MaxGameUpscale)
+                            count = -1;
+                        if (count >= 0)
+                            upscale[count++] = (long)cmd;
+                    }
                 }
-                else if (*cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect or RenderCommandType.CopySubresourceRegion)
-                    commands.Add((nint)cmd);
+                if (moved.Count > 0 || count != 0)
+                    moved.Add((nint)e);
             }
             if (last)
                 break;
             chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
         }
-        if (!drawn)
-            return 0;
-        foreach (var cmd in commands)
-            *(RenderCommandType*)cmd = RenderCommandType.None;
-        return commands.Count;
+        if (capture == null)
+            return false;
+        if (count < 0 || count == 0 && upscaling)
+        {
+            capture->Type = RenderCommandType.None;
+            return false;
+        }
+
+        // our entry into the first upscale command's slot, the rest one slot later: the engine sorts the list by key,
+        // keeping this order within a key
+        var ours = *(Int128*)moved[^1];
+        for (var i = moved.Count - 1; i > 0; i--)
+            *(Int128*)moved[i] = *(Int128*)moved[i - 1];
+        *(Int128*)moved[0] = ours;
+
+        var arg = (Arg*)capture->Argument;
+        arg->GameUpscaleCount = count;
+        for (var i = 0; i < count; i++)
+            arg->GameUpscale[i] = upscale[i];
+        return true;
     }
 
     private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
@@ -474,6 +521,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     {
         var ctx = RenderHook.D3DContext();
         var b = a->Block;
+        b->Ran = 0;
         var sh = a->Shader;
         var p = b->Pass;
         nint color = Srv(a->Color), depth = Srv(a->Depth), velocity = Srv(a->Velocity), display = D3D(a->Display);
@@ -506,11 +554,16 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             D3D11State.Restore(&saved, ctx);   // also unbinds the UAVs before D3D12 reads the textures
         }
 
-        FsrPass.Run(p, ctx, &a->Dispatch);
+        if (FsrPass.Run(p, ctx, &a->Dispatch))
+        {
+            for (var i = 0; i < a->GameUpscaleCount; i++)   // they come right after this callback: not run yet
+                *(RenderCommandType*)a->GameUpscale[i] = RenderCommandType.None;
+            b->Ran = 1;
+        }
         Volatile.Write(ref lastCpuTicks, Stopwatch.GetTimestamp() - start);
     }
 
-    /// <summary>Copies FSR's output over the display image, just before the UI draws.</summary>
+    /// <summary>Copies FSR's output over the display image, just before the UI draws, if FSR ran this frame.</summary>
     [UnmanagedCallersOnly]
     private static void Copy(void* argument)
     {
@@ -520,8 +573,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             var p = a->Block->Pass;
             var ctx = RenderHook.D3DContext();
             var display = D3D(a->Display);
-            if (ctx == 0 || display == 0 || p->Failed != 0 || p->Frames == 0)
+            if (ctx == 0 || display == 0 || a->Block->Ran == 0)
                 return;
+            a->Block->Ran = 0;
             var d = D3D11.GetDesc(display);
             if (d.Width >= p->DisplayWidth && d.Height >= p->DisplayHeight)
                 D3D11.CopyTopLeft(ctx, display, p->Output11, p->DisplayWidth, p->DisplayHeight);
@@ -537,6 +591,5 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     {
         build.Dispose();
         Retire();
-        Native.FidelityFx.Unload();   // the driver dll's patched import points into this assembly
     }
 }

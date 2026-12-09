@@ -1,9 +1,8 @@
 // Runs FSR without the game: a flat 0.25 image through FsrPass at 2x for 30 frames, read back; the output must stay
-// 0.25. Prints the FSR version the driver gave. D3D_DEBUG=1 turns on the D3D11 debug layer.
-// dotnet run -c Release
-// dotnet run -c Release -- fsr3    the same check with the dll's own FSR 3.1, the fallback for GPUs without FSR 4
+// 0.25 and AMD's dll must be unloaded after. Prints the FSR version it got. How to run it: README.md.
 using System;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using FFXIVLumina.Native;
 
@@ -25,8 +24,7 @@ unsafe
         D3D12.Check(((delegate* unmanaged<nint, uint*, nint*, nint*, int>)D3D12.Vtbl(dev)[5])(dev, desc, init, &tex), "CreateTexture2D");
     }
 
-    if (args.Length > 0 && args[0] == "fsr3")   // the fallback other GPUs get: 3.1.4's id in SDK v1.1.4
-        FidelityFx.ForceVersion = 0xF5A5CA1E00C01004;
+    FidelityFx.Fsr3Only = args.Length > 0 && args[0] == "fsr3";   // the fallback other GPUs get
     var sdkDll = Path.Combine(AppContext.BaseDirectory, "amd_fidelityfx_dx12.dll");
     var pass = FsrPass.Create(dev, W, H, W * 2, H * 2, Rgba16F, FidelityFx.CreateDepthInverted, sdkDll);
     Console.WriteLine($"FSR context created: {FidelityFx.Version}");
@@ -47,7 +45,10 @@ unsafe
     Console.WriteLine($"FSR output pixel(0,0) {px}, {bad} pixels off 0.25 by > 0.02; fence {pass->Value}");
     DumpMessages(dev);
     FsrPass.Release(pass);
-    Console.WriteLine(bad == 0 ? "released; PASS" : "FAIL");
+    var dllLoaded = System.Diagnostics.Process.GetCurrentProcess().Modules.Cast<System.Diagnostics.ProcessModule>()
+        .Any(m => m.ModuleName.Equals("amd_fidelityfx_dx12.dll", StringComparison.OrdinalIgnoreCase));
+    Console.WriteLine($"FidelityFX dll after release: {(dllLoaded ? "still loaded" : "unloaded")}");
+    Console.WriteLine(bad == 0 && !dllLoaded ? "released; PASS" : "FAIL");
 }
 
 static unsafe void Read(nint dev, nint ctx, nint tex, uint w, uint h, out string first, out int bad)

@@ -36,6 +36,7 @@ internal static unsafe class FsrPass
         public fixed ulong AllocatorDone[Allocators];      // fence value that ends each allocator's last list
         public long Frames;
         public int Failed;                                 // HRESULT or 0x7F000000 | ffxReturnCode that stopped it
+        public int FromDriver;                             // the context is the driver's FSR 4, not the dll's
     }
 
     private const int Objects = 22;   // COM pointers at the start of Pass
@@ -110,7 +111,9 @@ internal static unsafe class FsrPass
             ((delegate* unmanaged<nint, ulong*, int>)D3D12.Vtbl(p->Queue)[16])(p->Queue, &frequency);   // GetTimestampFrequency
             p->TimestampFrequency = frequency;
 
-            p->Context = FidelityFx.CreateContext(d, flags, renderWidth, renderHeight, displayWidth, displayHeight, out var code);
+            p->Context = FidelityFx.CreateContext(d, flags, renderWidth, renderHeight, displayWidth, displayHeight,
+                out var code, out var fromDriver);
+            p->FromDriver = fromDriver ? 1 : 0;
             if (p->Context == 0)
                 throw new InvalidOperationException($"FSR context: {FidelityFx.ReturnCode(code)}");
             return p;
@@ -175,7 +178,7 @@ internal static unsafe class FsrPass
         desc->Depth = FidelityFx.Resource.Texture(p->Depth, FidelityFx.FormatR32F, p->RenderWidth, p->RenderHeight, false);
         desc->MotionVectors = FidelityFx.Resource.Texture(p->Motion, FidelityFx.FormatRg16F, p->RenderWidth, p->RenderHeight, false);
         desc->Output = FidelityFx.Resource.Texture(p->Output, p->FfxOutputFormat, p->DisplayWidth, p->DisplayHeight, true);
-        var code = FidelityFx.Dispatch(p->Context, desc);
+        var code = FidelityFx.Dispatch(p->Context, p->FromDriver != 0, desc);
 
         endQuery(l, p->QueryHeap, QueryTimestamp, (uint)slot * 2 + 1);
         ((delegate* unmanaged<nint, nint, uint, uint, uint, nint, ulong, void>)lv[54])(   // ResolveQueryData
@@ -214,8 +217,11 @@ internal static unsafe class FsrPass
         return false;
     }
 
-    /// <summary>Once nothing records it any more: waits (up to 1 s) for the GPU to reach the last value signalled,
-    /// destroys the FSR context and releases everything.</summary>
+    /// <summary>
+    /// Once nothing records it any more: waits for the GPU to finish with it, then destroys the FSR context and releases
+    /// everything. If the GPU still isn't done after 3 s it is left allocated, since freeing what the GPU still uses can
+    /// crash the driver. 3 s is longer than Windows takes to reset a hung GPU, after which the fence reads as done.
+    /// </summary>
     public static void Release(Pass* p)
     {
         if (p == null)
@@ -223,11 +229,15 @@ internal static unsafe class FsrPass
         if (p->Fence != 0)
         {
             var completed = (delegate* unmanaged<nint, ulong>)D3D12.Vtbl(p->Fence)[8];
-            var until = Environment.TickCount64 + 1000;
-            while (completed(p->Fence) < p->Value && Environment.TickCount64 < until)
+            var until = Environment.TickCount64 + 3000;
+            while (completed(p->Fence) < p->Value)
+            {
+                if (Environment.TickCount64 > until)
+                    return;
                 Thread.Sleep(1);
+            }
         }
-        FidelityFx.DestroyContext(p->Context);
+        FidelityFx.DestroyContext(p->Context, p->FromDriver != 0);
         var objects = (nint*)p;
         for (var i = Objects - 1; i >= 0; i--)
             D3DCompiler.Release(objects[i]);

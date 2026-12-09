@@ -6,9 +6,10 @@ namespace FFXIVLumina.Native;
 
 /// <summary>
 /// FSR from AMD. First choice is FSR 4 straight from the driver's amdxcffx64.dll: it only hands it out once it sees AMD's
-/// signed FidelityFX dll, so its GetModuleHandleW import is patched to answer that lookup with the driver dll itself.
-/// This works whatever the Adrenalin FSR 4 setting was at game start. Otherwise AMD's signed dll (shipped with the
-/// plugin) runs its own FSR 3.1. Knows nothing of the game: a D3D12 device and command list in, the upscaled image out.
+/// signed FidelityFX dll, so while we ask, its GetModuleHandleW import is patched to answer that lookup with the driver
+/// dll itself. This works whatever the Adrenalin FSR 4 setting was at game start. Otherwise, or if the driver's FSR 4
+/// fails to start, AMD's signed dll (shipped with the plugin) runs its own FSR 3.1. Knows nothing of the game: a D3D12
+/// device and command list in, the upscaled image out.
 /// </summary>
 internal static unsafe partial class FidelityFx
 {
@@ -101,10 +102,25 @@ internal static unsafe partial class FidelityFx
         public ulong VersionId;
     }
 
-    private const ulong DescOverrideVersion = 5, DescQueryProviderVersion = 6;
+    /// <summary>ffxQueryDescGetVersions: the upscaler versions the dll can give on a device, newest first.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct QueryVersions
+    {
+        public Header Header;
+        public ulong CreateDescType;
+        public nint Device;
+        public ulong* Count;
+        public ulong* Ids;
+        public byte** Names;
+    }
 
-    /// <summary>For testing: a version id from the dll's version list to use instead of the newest; 0 = newest.</summary>
-    public static ulong ForceVersion { get; set; }
+    private const ulong DescQueryVersions = 4, DescOverrideVersion = 5, DescQueryProviderVersion = 6;
+
+    /// <summary>For testing: skip the driver's FSR 4 and use the dll's FSR 3.1.</summary>
+    public static bool Fsr3Only { get; set; }
+
+    private static readonly object gate = new();   // Load, CreateContext and DestroyContext come from different threads
+    private static int contexts;                   // live contexts; the dll is unloaded when the last one goes
 
     private static nint sdk;
     private static delegate* unmanaged<nint*, Header*, void*, int> ffxCreateContext;
@@ -169,14 +185,20 @@ internal static unsafe partial class FidelityFx
     /// <summary>
     /// Gets the driver's FSR 4 if it has one, then loads AMD's signed <paramref name="sdkDll"/> (amd_fidelityfx_dx12.dll)
     /// as the fallback, which is only required without the driver's. Returns null on success, otherwise why it failed.
-    /// Any thread. Call <see cref="Unload"/> before this assembly goes away: the patched import points into it.
+    /// Any thread.
     /// </summary>
     public static string? Load(string sdkDll)
     {
+        lock (gate)
+            return LoadLocked(sdkDll);
+    }
+
+    private static string? LoadLocked(string sdkDll)
+    {
         if (sdk != 0)
             return null;
-        if (ForceVersion == 0 && driver.CreateContext == null)
-            DriverError = LoadDriver();
+        if (driver.CreateContext == null)
+            DriverError = Fsr3Only ? "skipped for testing" : LoadDriver();
         var haveDriver = driver.CreateContext != null;
         if (!NativeLibrary.TryLoad(sdkDll, out var module))
             return haveDriver ? null : $"could not load {sdkDll}";
@@ -215,31 +237,35 @@ internal static unsafe partial class FidelityFx
         var update = (delegate* unmanaged<void*, uint, int>)GetProcAddress(driverModule, "UpdateFfxApiProvider");
         if (update == null)
             return $"{DriverDll} has no UpdateFfxApiProvider";
-        if (patchedImport == null && !PatchGetModuleHandle())
+        if (!PatchGetModuleHandle())
             return $"could not patch the GetModuleHandleW import of {DriverDll}";
-
-        var data = new ProviderData { StructVersion = 2, DescType = DescCreateUpscale };
-        priming = true;
-        update(&data, 0x50);   // sets the driver's SDK version to its own; the result does not matter
-        priming = false;
-
-        var hr = 0;
-        foreach (var version in (ReadOnlySpan<uint>)[2u, 1u])   // version 1 is what every FSR 4 driver answers
+        try
         {
-            data = new ProviderData { StructVersion = version, DescType = DescCreateUpscale };
-            hr = update(&data, 0x50);
-            if (hr >= 0 && data.Provider.CreateContext != null)
+            var data = new ProviderData { StructVersion = 2, DescType = DescCreateUpscale };
+            priming = true;
+            update(&data, 0x50);   // sets the driver's SDK version to its own; the result does not matter
+            priming = false;
+
+            var hr = 0;
+            foreach (var version in (ReadOnlySpan<uint>)[2u, 1u])   // version 1 is what every FSR 4 driver answers
             {
-                driver = data.Provider;
-                return null;
+                data = new ProviderData { StructVersion = version, DescType = DescCreateUpscale };
+                hr = update(&data, 0x50);
+                if (hr >= 0 && data.Provider.CreateContext != null)
+                {
+                    driver = data.Provider;
+                    return null;
+                }
             }
+            return $"the driver gave no upscale provider (hr 0x{hr:X8})";
         }
-        return $"the driver gave no upscale provider (hr 0x{hr:X8})";
+        finally
+        {
+            Unpatch();   // the provider works without it: nothing of ours stays hooked into the driver
+        }
     }
 
-    /// <summary>Puts the driver dll's GetModuleHandleW import back. The provider stays usable, so contexts released
-    /// after this (the feature manager drains its retirement queue last) are still destroyed.</summary>
-    public static void Unload()
+    private static void Unpatch()
     {
         if (patchedImport == null)
             return;
@@ -301,60 +327,109 @@ internal static unsafe partial class FidelityFx
 
     // ---- contexts ----
 
-    /// <summary>An upscale context on <paramref name="device"/> (ID3D12Device*); 0 and the code on failure.</summary>
+    /// <summary>
+    /// An upscale context on <paramref name="device"/> (ID3D12Device*): the driver's FSR 4 if it starts, else the dll's
+    /// FSR 3.1. 0 and the code on failure. Pass <paramref name="fromDriver"/> to <see cref="Dispatch"/> and
+    /// <see cref="DestroyContext"/>.
+    /// </summary>
     public static nint CreateContext(nint device, uint flags, uint maxRenderWidth, uint maxRenderHeight, uint upscaleWidth,
-        uint upscaleHeight, out int code)
+        uint upscaleHeight, out int code, out bool fromDriver)
     {
-        if (sdk == 0 && driver.CreateContext == null)
+        lock (gate)
         {
-            code = 4;
-            return 0;
-        }
-        var force = new OverrideVersion { Header = { Type = DescOverrideVersion }, VersionId = ForceVersion };
-        var backend = new CreateBackendDx12
-        {
-            Header = { Type = DescCreateBackendDx12, Next = ForceVersion != 0 ? &force.Header : null }, Device = device,
-        };
-        var desc = new CreateUpscale
-        {
-            Header = { Type = DescCreateUpscale, Next = &backend.Header }, Flags = flags,
-            MaxRenderWidth = maxRenderWidth, MaxRenderHeight = maxRenderHeight,
-            MaxUpscaleWidth = upscaleWidth, MaxUpscaleHeight = upscaleHeight,
-        };
-        nint context = 0;
-        if (driver.CreateContext != null)
-        {
-            code = driver.CreateContext(&context, &desc.Header, null);
+            fromDriver = false;
+            var backend = new CreateBackendDx12 { Header = { Type = DescCreateBackendDx12 }, Device = device };
+            var desc = new CreateUpscale
+            {
+                Header = { Type = DescCreateUpscale, Next = &backend.Header }, Flags = flags,
+                MaxRenderWidth = maxRenderWidth, MaxRenderHeight = maxRenderHeight,
+                MaxUpscaleWidth = upscaleWidth, MaxUpscaleHeight = upscaleHeight,
+            };
+            nint context = 0;
+            var driverFailed = false;
+            if (driver.CreateContext != null)
+            {
+                code = driver.CreateContext(&context, &desc.Header, null);
+                if (code == 0)
+                {
+                    fromDriver = true;
+                    contexts++;
+                    Version = Name(driver.VersionName);
+                    return context;
+                }
+                driverFailed = true;
+                DriverError = $"the driver's FSR 4 did not start ({ReturnCode(code)}), using FSR 3.1";
+            }
+            if (sdk == 0)
+            {
+                code = 4;   // no provider
+                return 0;
+            }
+            // ask for FSR 3.1 by name: left to itself the dll could pick the driver's FSR 4 again
+            var force = new OverrideVersion { Header = { Type = DescOverrideVersion } };
+            if ((driverFailed || Fsr3Only) && Fsr3Version(device) is var id and not 0)
+            {
+                force.VersionId = id;
+                backend.Header.Next = &force.Header;
+            }
+            code = ffxCreateContext(&context, &desc.Header, null);
             if (code != 0)
                 return 0;
-            Version = driver.VersionName == null ? "?" : Marshal.PtrToStringUTF8((nint)driver.VersionName)!.TrimEnd(' ', '*');
+            contexts++;
+            var version = new QueryProviderVersion { Header = { Type = DescQueryProviderVersion } };
+            ffxQuery(&context, &version.Header);
+            Version = Name(version.VersionName);
             return context;
         }
-        code = ffxCreateContext(&context, &desc.Header, null);
-        if (code != 0)
-            return 0;
-        var version = new QueryProviderVersion { Header = { Type = DescQueryProviderVersion } };
-        ffxQuery(&context, &version.Header);
-        Version = version.VersionName == null ? "?" : Marshal.PtrToStringUTF8((nint)version.VersionName)!.TrimEnd(' ', '*');
-        return context;
     }
+
+    /// <summary>The id of the newest FSR 3 the dll offers on <paramref name="device"/>; 0 if none.</summary>
+    private static ulong Fsr3Version(nint device)
+    {
+        const int max = 16;
+        ulong count = max;
+        var ids = stackalloc ulong[max];
+        var names = stackalloc byte*[max];
+        var query = new QueryVersions
+        {
+            Header = { Type = DescQueryVersions }, CreateDescType = DescCreateUpscale, Device = device,
+            Count = &count, Ids = ids, Names = names,
+        };
+        if (ffxQuery(null, &query.Header) != 0)
+            return 0;
+        for (var i = 0; i < (int)Math.Min(count, max); i++)
+            if (names[i] != null && names[i][0] == (byte)'3')
+                return ids[i];
+        return 0;
+    }
+
+    private static string Name(byte* name) => name == null ? "?" : Marshal.PtrToStringUTF8((nint)name)!.TrimEnd(' ', '*');
 
     /// <summary>Records the upscale into <see cref="DispatchUpscale.CommandList"/>; the ffxReturnCode_t.</summary>
-    public static int Dispatch(nint context, DispatchUpscale* desc)
+    public static int Dispatch(nint context, bool fromDriver, DispatchUpscale* desc)
     {
         desc->Header = new Header { Type = DescDispatchUpscale };
-        return driver.Dispatch != null ? driver.Dispatch(&context, &desc->Header) : ffxDispatch(&context, &desc->Header);
+        return fromDriver ? driver.Dispatch(&context, &desc->Header) : ffxDispatch(&context, &desc->Header);
     }
 
-    /// <summary>Once the GPU is done with every dispatch of it.</summary>
-    public static void DestroyContext(nint context)
+    /// <summary>Once the GPU is done with every dispatch of it. The last one gone unloads the dll; the driver dll stays,
+    /// it belongs to the graphics driver.</summary>
+    public static void DestroyContext(nint context, bool fromDriver)
     {
-        if (context == 0)
-            return;
-        if (driver.DestroyContext != null)
-            driver.DestroyContext(&context, null);
-        else if (sdk != 0)
-            ffxDestroyContext(&context, null);
+        lock (gate)
+        {
+            if (context == 0)
+                return;
+            if (fromDriver)
+                driver.DestroyContext(&context, null);
+            else if (sdk != 0)
+                ffxDestroyContext(&context, null);
+            if (--contexts == 0 && sdk != 0)
+            {
+                NativeLibrary.Free(sdk);
+                sdk = 0;
+            }
+        }
     }
 
     /// <summary>FSR's jitter sequence: Halton(2, 3) in render pixels, −0.5..0.5, with 8 × (display / render)² phases.</summary>
