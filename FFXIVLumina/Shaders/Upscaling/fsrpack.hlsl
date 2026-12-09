@@ -1,4 +1,4 @@
-// Lumina FSR 4: copies the game's inputs, render size, into the textures shared with the D3D12 device.
+// Lumina FSR: copies the game's inputs, render size, into the textures shared with the D3D12 device.
 // Velocity: the game's RTM+0x650 is previous UV - current UV of the render size, already without the jitter
 // (the game takes the jitter delta from the matrices, Lumina's included); FSR gets it scaled by the render size.
 
@@ -10,7 +10,7 @@ RWTexture2D<float4> uColor : register(u0);
 RWTexture2D<float> uDepth : register(u1);
 RWTexture2D<float2> uMotion : register(u2);
 
-cbuffer Fsr4Pack : register(b0)
+cbuffer FsrPack : register(b0)
 {
     uint2 Size;
 };

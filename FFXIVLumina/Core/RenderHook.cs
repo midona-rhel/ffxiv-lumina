@@ -33,7 +33,7 @@ internal sealed unsafe class RenderHook : IDisposable
     }
 
     /// <summary>Main thread, every frame before the main view is recorded. Camera changes made here apply to this frame
-    /// (used for FSR 4's jitter).</summary>
+    /// (used for FSR's jitter).</summary>
     public event Action? BeforeMainView;
 
     /// <summary>Called every frame with the kernel Context* (as nint). A recorder that throws is removed and logged.</summary>

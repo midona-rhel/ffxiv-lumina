@@ -1,7 +1,9 @@
-// Checks Native/Fsr4Pass.cs (and the D3D11/D3D12 sharing in Native/D3D12.cs) without the game: a flat 0.25 image
-// through FSR 4 at 2x for 30 frames, read back; the output must stay 0.25. D3D_DEBUG=1 turns on the D3D11 debug layer.
+// Runs FSR without the game: a flat 0.25 image through FsrPass at 2x for 30 frames, read back; the output must stay
+// 0.25. Prints the FSR version the driver gave. D3D_DEBUG=1 turns on the D3D11 debug layer.
 // dotnet run -c Release
+// dotnet run -c Release -- fsr3    the same check with the dll's own FSR 3.1, the fallback for GPUs without FSR 4
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using FFXIVLumina.Native;
 
@@ -23,26 +25,28 @@ unsafe
         D3D12.Check(((delegate* unmanaged<nint, uint*, nint*, nint*, int>)D3D12.Vtbl(dev)[5])(dev, desc, init, &tex), "CreateTexture2D");
     }
 
-    var pass = Fsr4Pass.Create(dev, W, H, W * 2, H * 2, Rgba16F, Fsr4.CreateDepthInverted);
-    Console.WriteLine($"FSR 4 context created: {Fsr4.Version}");
+    if (args.Length > 0 && args[0] == "fsr3")   // the fallback other GPUs get: 3.1.4's id in SDK v1.1.4
+        FidelityFx.ForceVersion = 0xF5A5CA1E00C01004;
+    var sdkDll = Path.Combine(AppContext.BaseDirectory, "amd_fidelityfx_dx12.dll");
+    var pass = FsrPass.Create(dev, W, H, W * 2, H * 2, Rgba16F, FidelityFx.CreateDepthInverted, sdkDll);
+    Console.WriteLine($"FSR context created: {FidelityFx.Version}");
     for (var f = 0; f < 30; f++)
     {
         D3D11.CopyTopLeft(ctx, pass->Color11, tex, W, H);
-        var (jx, jy) = Fsr4.Jitter(f, W, W * 2);
-        var d = new Fsr4.DispatchUpscale
+        var (jx, jy) = FidelityFx.Jitter(f, W, W * 2);
+        var d = new FidelityFx.DispatchUpscale
         {
             JitterX = jx, JitterY = jy, MotionVectorScaleX = W, MotionVectorScaleY = H, RenderWidth = W, RenderHeight = H,
             UpscaleWidth = W * 2, UpscaleHeight = H * 2, FrameTimeDelta = 16.7f, PreExposure = 1, Reset = (byte)(f == 0 ? 1 : 0),
             CameraNear = 0.1f, CameraFar = 1000, CameraFovAngleVertical = 1, ViewSpaceToMetersFactor = 1,
         };
-        if (!Fsr4Pass.Run(pass, ctx, &d))
+        if (!FsrPass.Run(pass, ctx, &d))
             throw new Exception($"frame {f}: Run failed 0x{pass->Failed:X8}");
     }
     Read(dev, ctx, pass->Output11, W * 2, H * 2, out var px, out var bad);
-    Console.WriteLine($"FSR 4 output pixel(0,0) {px}, {bad} pixels off 0.25 by > 0.02; fence {pass->Value}");
+    Console.WriteLine($"FSR output pixel(0,0) {px}, {bad} pixels off 0.25 by > 0.02; fence {pass->Value}");
     DumpMessages(dev);
-    Fsr4Pass.Release(pass);
-    Fsr4.Unload();
+    FsrPass.Release(pass);
     Console.WriteLine(bad == 0 ? "released; PASS" : "FAIL");
 }
 

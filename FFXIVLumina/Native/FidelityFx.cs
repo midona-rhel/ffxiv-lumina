@@ -5,11 +5,12 @@ using System.Runtime.InteropServices;
 namespace FFXIVLumina.Native;
 
 /// <summary>
-/// FSR 4 from the AMD driver. The driver's amdxcffx64.dll only hands out FSR 4 once it sees AMD's signed FidelityFX
-/// SDK dll loaded, so its GetModuleHandleW import is patched to return the driver dll itself for that lookup (same
-/// signature). Knows nothing of the game: a D3D12 device and command list in, FSR 4 out.
+/// FSR from AMD. First choice is FSR 4 straight from the driver's amdxcffx64.dll: it only hands it out once it sees AMD's
+/// signed FidelityFX dll, so its GetModuleHandleW import is patched to answer that lookup with the driver dll itself.
+/// This works whatever the Adrenalin FSR 4 setting was at game start. Otherwise AMD's signed dll (shipped with the
+/// plugin) runs its own FSR 3.1. Knows nothing of the game: a D3D12 device and command list in, the upscaled image out.
 /// </summary>
-internal static unsafe partial class Fsr4
+internal static unsafe partial class FidelityFx
 {
     // ---- FFX API structs ----
 
@@ -85,7 +86,33 @@ internal static unsafe partial class Fsr4
         public uint Flags;
     }
 
-    // ---- driver provider ----
+    [StructLayout(LayoutKind.Sequential)]
+    private struct QueryProviderVersion
+    {
+        public Header Header;
+        public ulong VersionId;
+        public byte* VersionName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OverrideVersion
+    {
+        public Header Header;
+        public ulong VersionId;
+    }
+
+    private const ulong DescOverrideVersion = 5, DescQueryProviderVersion = 6;
+
+    /// <summary>For testing: a version id from the dll's version list to use instead of the newest; 0 = newest.</summary>
+    public static ulong ForceVersion { get; set; }
+
+    private static nint sdk;
+    private static delegate* unmanaged<nint*, Header*, void*, int> ffxCreateContext;
+    private static delegate* unmanaged<nint*, void*, int> ffxDestroyContext;
+    private static delegate* unmanaged<nint*, Header*, int> ffxDispatch;
+    private static delegate* unmanaged<nint*, Header*, int> ffxQuery;
+
+    // ---- the driver's FSR 4 provider ----
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ProviderInterface
@@ -112,13 +139,13 @@ internal static unsafe partial class Fsr4
     private const string DriverDll = "amdxcffx64.dll";
     private const string SdkDll = "amd_fidelityfx_dx12.dll";
 
-    private static nint module, originalGetModuleHandle;
+    private static nint driverModule, originalGetModuleHandle;
     private static nint* patchedImport;
     private static volatile bool priming;
-    private static ProviderInterface provider;
+    private static ProviderInterface driver;   // CreateContext set: contexts come from the driver, not the dll
 
-    /// <summary>"FSR 4.0.x" or similar, once <see cref="Load"/> succeeded.</summary>
-    public static string? Version { get; private set; }
+    /// <summary>Why the driver's FSR 4 is not used (null when it is).</summary>
+    public static string? DriverError { get; private set; }
 
     [LibraryImport("kernel32.dll", EntryPoint = "GetModuleHandleW", StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint GetModuleHandle(string name);
@@ -136,31 +163,55 @@ internal static unsafe partial class Fsr4
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool VirtualProtect(void* address, nuint size, uint protect, uint* old);
 
+    /// <summary>The upscaler version of the last context created ("4.1.2" from the driver, "3.1.4" from the dll).</summary>
+    public static string? Version { get; private set; }
+
     /// <summary>
-    /// Loads the driver dll (from the folder of AMD's D3D11 or D3D12 user-mode driver, which the process has loaded),
-    /// patches it and gets the upscale provider. Returns null on success, otherwise why it failed. Any thread; call
-    /// <see cref="Unload"/> before this assembly goes away, the patched import points into it.
+    /// Gets the driver's FSR 4 if it has one, then loads AMD's signed <paramref name="sdkDll"/> (amd_fidelityfx_dx12.dll)
+    /// as the fallback. Returns null on success, otherwise why it failed. Any thread. Call <see cref="Unload"/> before
+    /// this assembly goes away: the patched import points into it. The dlls stay loaded for the life of the process.
     /// </summary>
-    public static string? Load()
+    public static string? Load(string sdkDll)
     {
-        if (provider.CreateContext != null)
+        if (sdk != 0)
             return null;
-        if (module == 0)
+        if (ForceVersion == 0 && driver.CreateContext == null)
+            DriverError = LoadDriver();
+        if (!NativeLibrary.TryLoad(sdkDll, out var module))
+            return $"could not load {sdkDll}";
+        if (!NativeLibrary.TryGetExport(module, "ffxCreateContext", out var create)
+            || !NativeLibrary.TryGetExport(module, "ffxDestroyContext", out var destroy)
+            || !NativeLibrary.TryGetExport(module, "ffxDispatch", out var dispatch)
+            || !NativeLibrary.TryGetExport(module, "ffxQuery", out var query))
+            return $"{Path.GetFileName(sdkDll)} is missing an FFX API export";
+        ffxCreateContext = (delegate* unmanaged<nint*, Header*, void*, int>)create;
+        ffxDestroyContext = (delegate* unmanaged<nint*, void*, int>)destroy;
+        ffxDispatch = (delegate* unmanaged<nint*, Header*, int>)dispatch;
+        ffxQuery = (delegate* unmanaged<nint*, Header*, int>)query;
+        sdk = module;
+        return null;
+    }
+
+    /// <summary>Loads the driver dll from the folder of AMD's D3D11 or D3D12 driver, patches it and gets its upscale
+    /// provider. Null when done, else why not.</summary>
+    private static string? LoadDriver()
+    {
+        if (driverModule == 0)
         {
-            module = GetModuleHandle(DriverDll);
-            if (module == 0)
+            driverModule = GetModuleHandle(DriverDll);
+            if (driverModule == 0)
             {
                 var umd = GetModuleHandle("amdxc64.dll") is var x and not 0 ? x : GetModuleHandle("amdxx64.dll");
                 if (umd == 0)
-                    return "no AMD driver in this process (FSR 4 needs a Radeon RX 9000 or later)";
+                    return "not an AMD GPU";
                 var name = stackalloc char[1024];
                 var length = GetModuleFileName(umd, name, 1024);
-                module = LoadLibrary(Path.Combine(Path.GetDirectoryName(new string(name, 0, (int)length))!, DriverDll));
-                if (module == 0)
+                driverModule = LoadLibrary(Path.Combine(Path.GetDirectoryName(new string(name, 0, (int)length))!, DriverDll));
+                if (driverModule == 0)
                     return $"{DriverDll} not found next to the AMD driver (driver too old for FSR 4?)";
             }
         }
-        var update = (delegate* unmanaged<void*, uint, int>)GetProcAddress(module, "UpdateFfxApiProvider");
+        var update = (delegate* unmanaged<void*, uint, int>)GetProcAddress(driverModule, "UpdateFfxApiProvider");
         if (update == null)
             return $"{DriverDll} has no UpdateFfxApiProvider";
         if (patchedImport == null && !PatchGetModuleHandle())
@@ -178,16 +229,15 @@ internal static unsafe partial class Fsr4
             hr = update(&data, 0x50);
             if (hr >= 0 && data.Provider.CreateContext != null)
             {
-                provider = data.Provider;
-                Version = data.Provider.VersionName == null ? "?" : Marshal.PtrToStringUTF8((nint)data.Provider.VersionName);
+                driver = data.Provider;
                 return null;
             }
         }
         return $"the driver gave no upscale provider (hr 0x{hr:X8})";
     }
 
-    /// <summary>Puts the driver dll's GetModuleHandleW import back (the dll stays loaded, the provider stays usable
-    /// for contexts that exist; nothing needs the patch after <see cref="Load"/>).</summary>
+    /// <summary>Puts the driver dll's GetModuleHandleW import back. The provider stays usable, so contexts released
+    /// after this (the feature manager drains its retirement queue last) are still destroyed.</summary>
     public static void Unload()
     {
         if (patchedImport == null)
@@ -199,15 +249,13 @@ internal static unsafe partial class Fsr4
             VirtualProtect(patchedImport, 8, old, &old);
         }
         patchedImport = null;
-        provider = default;
-        Version = null;
     }
 
-    /// <summary>Walks the import directory of the loaded driver dll for GetModuleHandleW (from any module) and points
-    /// its IAT slot at <see cref="GetModuleHandleHook"/>.</summary>
+    /// <summary>Walks the driver dll's import directory for GetModuleHandleW and points its IAT slot at
+    /// <see cref="GetModuleHandleHook"/>.</summary>
     private static bool PatchGetModuleHandle()
     {
-        var b = (byte*)module;
+        var b = (byte*)driverModule;
         var nt = b + *(int*)(b + 0x3C);
         var imports = *(uint*)(nt + 24 + 112 + 8);   // IMAGE_NT_HEADERS64: OptionalHeader.DataDirectory[IMPORT]
         if (imports == 0)
@@ -245,9 +293,9 @@ internal static unsafe partial class Fsr4
             return original(name);
         var s = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(name);
         if (priming && s.StartsWith("amd_fidelityfx_", StringComparison.OrdinalIgnoreCase))
-            return module;
+            return driverModule;
         var found = original(name);
-        return found == 0 && s.Equals(SdkDll, StringComparison.OrdinalIgnoreCase) ? module : found;
+        return found == 0 && s.Equals(SdkDll, StringComparison.OrdinalIgnoreCase) ? driverModule : found;
     }
 
     // ---- contexts ----
@@ -256,12 +304,16 @@ internal static unsafe partial class Fsr4
     public static nint CreateContext(nint device, uint flags, uint maxRenderWidth, uint maxRenderHeight, uint upscaleWidth,
         uint upscaleHeight, out int code)
     {
-        if (provider.CreateContext == null)
+        if (sdk == 0)
         {
             code = 4;
             return 0;
         }
-        var backend = new CreateBackendDx12 { Header = { Type = DescCreateBackendDx12 }, Device = device };
+        var force = new OverrideVersion { Header = { Type = DescOverrideVersion }, VersionId = ForceVersion };
+        var backend = new CreateBackendDx12
+        {
+            Header = { Type = DescCreateBackendDx12, Next = ForceVersion != 0 ? &force.Header : null }, Device = device,
+        };
         var desc = new CreateUpscale
         {
             Header = { Type = DescCreateUpscale, Next = &backend.Header }, Flags = flags,
@@ -269,22 +321,39 @@ internal static unsafe partial class Fsr4
             MaxUpscaleWidth = upscaleWidth, MaxUpscaleHeight = upscaleHeight,
         };
         nint context = 0;
-        code = provider.CreateContext(&context, &desc.Header, null);
-        return code == 0 ? context : 0;
+        if (driver.CreateContext != null)
+        {
+            code = driver.CreateContext(&context, &desc.Header, null);
+            if (code != 0)
+                return 0;
+            Version = driver.VersionName == null ? "?" : Marshal.PtrToStringUTF8((nint)driver.VersionName)!.TrimEnd(' ', '*');
+            return context;
+        }
+        code = ffxCreateContext(&context, &desc.Header, null);
+        if (code != 0)
+            return 0;
+        var version = new QueryProviderVersion { Header = { Type = DescQueryProviderVersion } };
+        ffxQuery(&context, &version.Header);
+        Version = version.VersionName == null ? "?" : Marshal.PtrToStringUTF8((nint)version.VersionName)!.TrimEnd(' ', '*');
+        return context;
     }
 
     /// <summary>Records the upscale into <see cref="DispatchUpscale.CommandList"/>; the ffxReturnCode_t.</summary>
     public static int Dispatch(nint context, DispatchUpscale* desc)
     {
         desc->Header = new Header { Type = DescDispatchUpscale };
-        return provider.Dispatch(&context, &desc->Header);
+        return driver.Dispatch != null ? driver.Dispatch(&context, &desc->Header) : ffxDispatch(&context, &desc->Header);
     }
 
     /// <summary>Once the GPU is done with every dispatch of it.</summary>
     public static void DestroyContext(nint context)
     {
-        if (context != 0 && provider.DestroyContext != null)
-            provider.DestroyContext(&context, null);
+        if (context == 0)
+            return;
+        if (driver.DestroyContext != null)
+            driver.DestroyContext(&context, null);
+        else if (sdk != 0)
+            ffxDestroyContext(&context, null);
     }
 
     /// <summary>FSR's jitter sequence: Halton(2, 3) in render pixels, −0.5..0.5, with 8 × (display / render)² phases.</summary>

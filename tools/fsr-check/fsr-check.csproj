@@ -13,7 +13,9 @@
     <Compile Include="../../FFXIVLumina/Native/D3D11.cs" />
     <Compile Include="../../FFXIVLumina/Native/D3D11Views.cs" />
     <Compile Include="../../FFXIVLumina/Native/D3DCompiler.cs" />
-    <Compile Include="../../FFXIVLumina/Native/Fsr4.cs" />
-    <Compile Include="../../FFXIVLumina/Native/Fsr4Pass.cs" />
+    <Compile Include="../../FFXIVLumina/Shaders/DxbcResources.cs" />
+    <Compile Include="../../FFXIVLumina/Native/FidelityFx.cs" />
+    <Compile Include="../../FFXIVLumina/Native/FsrPass.cs" />
+    <None Include="../../FFXIVLumina/Redist/amd_fidelityfx_dx12.dll" Link="amd_fidelityfx_dx12.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

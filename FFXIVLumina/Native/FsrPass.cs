@@ -5,13 +5,13 @@ using System.Threading;
 namespace FFXIVLumina.Native;
 
 /// <summary>
-/// Runs FSR 4 for a D3D11 game. A D3D12 device on the same adapter shares four textures with the game's device:
+/// Runs FSR (<see cref="FidelityFx"/>) for a D3D11 game. A D3D12 device on the same adapter shares four textures with the game's device:
 /// colour, depth and motion in (render size), output out (display size). <see cref="Run"/> syncs the two queues with a
 /// shared fence around the upscale. The command list is re-recorded every frame over six allocators, since the CPU can
 /// be several frames ahead of the GPU. Each slot also keeps a timestamp pair for the GPU time, read back when the slot
 /// comes round again.
 /// </summary>
-internal static unsafe class Fsr4Pass
+internal static unsafe class FsrPass
 {
     public const uint FormatColor = D3D11.FormatR16G16B16A16Float, FormatDepth = D3D11.FormatR32Float, FormatMotion = D3D11.FormatR16G16Float;
     private const int Allocators = 6;
@@ -40,31 +40,31 @@ internal static unsafe class Fsr4Pass
 
     private const int Objects = 22;   // COM pointers at the start of Pass
 
-    /// <summary>The FfxApiSurfaceFormat FSR 4 writes for a DXGI output format; 0 if it cannot write that one.</summary>
+    /// <summary>The FfxApiSurfaceFormat FSR writes for a DXGI output format; 0 if it cannot write that one.</summary>
     public static uint FfxFormat(uint dxgiFormat) => dxgiFormat switch
     {
-        FormatColor => Fsr4.FormatRgba16F,
-        D3D11.FormatR8G8B8A8Unorm => Fsr4.FormatRgba8Unorm,
-        D3D11.FormatR10G10B10A2Unorm => Fsr4.FormatRgb10A2Unorm,
-        D3D11.FormatB8G8R8A8Unorm => Fsr4.FormatBgra8Unorm,
+        FormatColor => FidelityFx.FormatRgba16F,
+        D3D11.FormatR8G8B8A8Unorm => FidelityFx.FormatRgba8Unorm,
+        D3D11.FormatR10G10B10A2Unorm => FidelityFx.FormatRgb10A2Unorm,
+        D3D11.FormatB8G8R8A8Unorm => FidelityFx.FormatBgra8Unorm,
         _ => 0,
     };
 
     /// <summary>Worker or main thread: everything for upscaling <paramref name="renderWidth"/> × <paramref name="renderHeight"/>
     /// (the most a frame renders) to the display size, the output in <paramref name="outputFormat"/> (DXGI, one
-    /// <see cref="FfxFormat"/> knows). <paramref name="flags"/>: Fsr4.Create*. Throws with what failed; nothing is left
+    /// <see cref="FfxFormat"/> knows). <paramref name="flags"/>: FidelityFx.Create*. Throws with what failed; nothing is left
     /// behind then.</summary>
     public static Pass* Create(nint device11, uint renderWidth, uint renderHeight, uint displayWidth, uint displayHeight,
-        uint outputFormat, uint flags)
+        uint outputFormat, uint flags, string sdkDll)
     {
-        if (Fsr4.Load() is { } error)
-            throw new InvalidOperationException(error);
         var p = (Pass*)NativeMemory.AllocZeroed((nuint)sizeof(Pass));
         p->FfxOutputFormat = FfxFormat(outputFormat);
         (p->RenderWidth, p->RenderHeight, p->DisplayWidth, p->DisplayHeight) = (renderWidth, renderHeight, displayWidth, displayHeight);
         try
         {
             var d = p->Device = D3D12.CreateDevice(device11);
+            if (FidelityFx.Load(sdkDll) is { } error)
+                throw new InvalidOperationException(error);
             var dv = D3D12.Vtbl(d);
             var queueDesc = stackalloc uint[4] { D3D12.ListDirect, 0, 0, 0 };   // a compute queue measured no faster
             var iid = D3D12.IidQueue;
@@ -110,9 +110,9 @@ internal static unsafe class Fsr4Pass
             ((delegate* unmanaged<nint, ulong*, int>)D3D12.Vtbl(p->Queue)[16])(p->Queue, &frequency);   // GetTimestampFrequency
             p->TimestampFrequency = frequency;
 
-            p->Context = Fsr4.CreateContext(d, flags, renderWidth, renderHeight, displayWidth, displayHeight, out var code);
+            p->Context = FidelityFx.CreateContext(d, flags, renderWidth, renderHeight, displayWidth, displayHeight, out var code);
             if (p->Context == 0)
-                throw new InvalidOperationException($"FSR 4 context: {Fsr4.ReturnCode(code)}");
+                throw new InvalidOperationException($"FSR context: {FidelityFx.ReturnCode(code)}");
             return p;
         }
         catch
@@ -124,11 +124,11 @@ internal static unsafe class Fsr4Pass
 
     /// <summary>
     /// Render thread, inside a callback, after the D3D11 side wrote the inputs (top-left renderWidth × renderHeight of
-    /// <paramref name="desc"/>): records FSR 4 into the command list and queues D3D11 signal → D3D12 wait, upscale,
+    /// <paramref name="desc"/>): records FSR into the command list and queues D3D11 signal → D3D12 wait, upscale,
     /// signal → D3D11 wait, so later D3D11 commands see the output. Fills in the command list and the resources of
     /// <paramref name="desc"/>; the caller sets the rest. Changes no D3D11 bindings. False after a failure (<see cref="Pass.Failed"/>); nothing is submitted then.
     /// </summary>
-    public static bool Run(Pass* p, nint context11, Fsr4.DispatchUpscale* desc)
+    public static bool Run(Pass* p, nint context11, FidelityFx.DispatchUpscale* desc)
     {
         if (p->Failed != 0)
             return false;
@@ -170,11 +170,11 @@ internal static unsafe class Fsr4Pass
         // to whatever FSR reads or writes and decays back to COMMON when the list ends (the four COMMON ↔ read / UAV
         // transitions each way measured ~0.01 ms of GPU time).
         desc->CommandList = l;
-        desc->Color = Fsr4.Resource.Texture(p->Color, Fsr4.FormatRgba16F, p->RenderWidth, p->RenderHeight, false);
-        desc->Depth = Fsr4.Resource.Texture(p->Depth, Fsr4.FormatR32F, p->RenderWidth, p->RenderHeight, false);
-        desc->MotionVectors = Fsr4.Resource.Texture(p->Motion, Fsr4.FormatRg16F, p->RenderWidth, p->RenderHeight, false);
-        desc->Output = Fsr4.Resource.Texture(p->Output, p->FfxOutputFormat, p->DisplayWidth, p->DisplayHeight, true);
-        var code = Fsr4.Dispatch(p->Context, desc);
+        desc->Color = FidelityFx.Resource.Texture(p->Color, FidelityFx.FormatRgba16F, p->RenderWidth, p->RenderHeight, false);
+        desc->Depth = FidelityFx.Resource.Texture(p->Depth, FidelityFx.FormatR32F, p->RenderWidth, p->RenderHeight, false);
+        desc->MotionVectors = FidelityFx.Resource.Texture(p->Motion, FidelityFx.FormatRg16F, p->RenderWidth, p->RenderHeight, false);
+        desc->Output = FidelityFx.Resource.Texture(p->Output, p->FfxOutputFormat, p->DisplayWidth, p->DisplayHeight, true);
+        var code = FidelityFx.Dispatch(p->Context, desc);
 
         endQuery(l, p->QueryHeap, QueryTimestamp, (uint)slot * 2 + 1);
         ((delegate* unmanaged<nint, nint, uint, uint, uint, nint, ulong, void>)lv[54])(   // ResolveQueryData
@@ -226,7 +226,7 @@ internal static unsafe class Fsr4Pass
             while (completed(p->Fence) < p->Value && Environment.TickCount64 < until)
                 Thread.Sleep(1);
         }
-        Fsr4.DestroyContext(p->Context);
+        FidelityFx.DestroyContext(p->Context);
         var objects = (nint*)p;
         for (var i = Objects - 1; i >= 0; i--)
             D3DCompiler.Release(objects[i]);

@@ -19,7 +19,7 @@ internal sealed unsafe class GpuRetirement
 {
     private const int GraceFrames = 4;
     private const long GraceMilliseconds = 500;
-    private readonly record struct Block(nint Address, int Count, int Offset, long Frame, long Tick);
+    private readonly record struct Block(nint Address, int Count, int Offset, long Frame, long Tick, Action<nint>? Free = null);
     private readonly List<Block> blocks = new();
 
     public int Count => blocks.Count;
@@ -28,6 +28,14 @@ internal sealed unsafe class GpuRetirement
     {
         if (address != 0)
             blocks.Add(new(address, count, offset, frame, Environment.TickCount64));
+    }
+
+    /// <summary>Adds native memory that <paramref name="free"/> releases once its wait is over, for objects that need more
+    /// than COM releases (a fence to wait on, a non-COM context to destroy).</summary>
+    public void Add(nint address, Action<nint> free, long frame)
+    {
+        if (address != 0)
+            blocks.Add(new(address, 0, 0, frame, Environment.TickCount64, free));
     }
 
     /// <summary>Adds a single object. It is released once its wait is over.</summary>
@@ -71,7 +79,9 @@ internal sealed unsafe class GpuRetirement
 
     private static void Release(Block block)
     {
-        if (block.Count < 0)
+        if (block.Free != null)
+            block.Free(block.Address);
+        else if (block.Count < 0)
             D3DCompiler.Release(block.Address);
         else
             ReleaseBlock(block.Address, block.Count, block.Offset);

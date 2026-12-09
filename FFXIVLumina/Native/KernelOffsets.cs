@@ -70,6 +70,8 @@ internal static class KernelOffsets
         public const int EdgeG0 = 0x98, EdgeG1 = 0xA0, EdgeG2 = 0xA8, EdgeG4 = 0xB8, EdgeDiffuse = 0xD0;
         public const int EdgeViewPosition = 0x118, ShadowAtlas = 0x128, SpecialShadow = 0x138;
         public const int CloudShadow = 0x250;   // the cloud-shadow map, 256² B8G8R8A8
+        // stage D's tone-mapped image at render size (after FXAA if on); the game's FSR 1 writes its result back over it
+        public const int ToneMapped = 0x258;
         public const int TransparentDepth = 0xE8, StageB = 0x4C8, StageC = 0x4D0, StageD = 0x4D8;
         public const int CurrentHeight = 0x700; // 16-bit, kept equal to RenderHeight (+0x702) by the resize callbacks
         public const int RoofMask = 0x140;       // the roof pass's 256² mask (ClientStructs: Unk140)
@@ -101,6 +103,16 @@ internal static class KernelOffsets
     // Kernel::Context subview lock, set while CharaView (a UI character preview) renders.
     // - Never record a view while it is set.
     public const int ContextSubViewLock = 0x2F70;
+
+    // Kernel::Context's recorded commands, per view (Context::PushBackCommand 0x140240CD0, GatherCommands 0x14023BEB0).
+    // - At Context + view × ViewStride: First (first chunk), Write (write position), ChunkCount.
+    // - A chunk is ChunkBytes long: EntriesPerChunk entries of EntrySize bytes ({u32 sort key, command*}), and at
+    //   NextChunk the address of the next chunk.
+    public static class ViewCommands
+    {
+        public const int ViewStride = 24, First = 0x18, Write = 0x20, ChunkCount = 0x2C;
+        public const int ChunkBytes = 0x4000, EntriesPerChunk = 0x3FF, EntrySize = 16, NextChunk = 0x3FF0;
+    }
 
     public static class Culling
     {

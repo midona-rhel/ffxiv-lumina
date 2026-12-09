@@ -15,8 +15,9 @@ using FFXIVLumina.Native;
 namespace FFXIVLumina.Features.Upscaling;
 
 /// <summary>
-/// Fixed upscaler quality modes for the upscaler chosen in the game's settings (FSR 1 or DLSS), instead of the game's
-/// frame-time driven dynamic resolution. Nothing here is saved to the game's configuration: the fields below are held
+/// Fixed upscaler quality modes for the upscaler chosen in the game's settings (FSR or DLSS), instead of the game's
+/// frame-time driven dynamic resolution. With FSR, FSR 4 replaces the game's FSR 1 (FSR 3.1 on GPUs
+/// without FSR 4; <see cref="FsrUpscaler"/>), at the same render scale and sharpening. Nothing here is saved to the game's configuration: the fields below are held
 /// in memory every frame while on, and given back when switched off (unless the game changed them in the meantime).
 ///
 /// How the game drives them (game build 2026.11.25; the code finds every address by signature, the addresses below
@@ -36,20 +37,25 @@ namespace FFXIVLumina.Features.Upscaling;
 /// </summary>
 internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 {
-    public enum QualityMode { Quality, Balanced, Performance, UltraPerformance }
+    /// <summary>Custom renders at <see cref="CustomScale"/> × the output size with FSR; at 1 that is Lumina's FSR as
+    /// anti-aliasing (FSR 1 then does nothing). DLSS only has fixed modes, so Custom picks the nearest one (DLAA at 1).</summary>
+    public enum QualityMode { Quality, Balanced, Performance, UltraPerformance, Custom }
 
     /// <summary>NVSDK_NGX_DLSS_Hint_Render_Preset values; Game = leave the game's constant (C).</summary>
     public enum DlssPreset : uint { Game = uint.MaxValue, Default = 0, J = 10, K = 11, L = 12, M = 13 }
 
     public override string Id => "upscaling";
     public override string Title => "Upscaling";
-    // Fixed quality mode for the upscaler picked in the game's settings (DLSS or FSR): Quality, Balanced, Performance
-    // or Ultra Performance at their fixed render scale, instead of the game's dynamic resolution. Nothing is saved to
+    // Fixed quality mode for the upscaler picked in the game's settings (DLSS or FSR): Quality, Balanced, Performance,
+    // Ultra Performance or a custom render scale, instead of the game's dynamic resolution. Nothing is saved to
     // the game's settings; off gives the game's values back.
     public override string Summary => "Locks the upscaler to a fixed quality mode.";
 
     /// <summary>The mode held while on (setting "mode").</summary>
     public QualityMode Mode { get; set; } = QualityMode.Quality;
+
+    /// <summary>The render scale of <see cref="QualityMode.Custom"/> (setting "customScale"), 0.01 to 1.</summary>
+    public float CustomScale { get; set; } = 1;
 
     /// <summary>The DLSS model preset requested from NGX; takes effect when the game recreates its DLSS feature.</summary>
     public DlssPreset Preset { get; set; } = DlssPreset.Game;
@@ -61,11 +67,15 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     /// </summary>
     public float? FsrSharpness { get; set; }
 
-    // DLSS: GraphicsConfig+0x55 value and NGX PerfQualityValue per mode (the switch at 0x140375904).
-    private static readonly byte[] DlssSelector = [3, 4, 5, 6];
-    private static readonly int[] NgxMode = [2, 1, 0, 3];
-    // FSR: the render scale of each mode (AMD's ratios 1.5, 1.7, 2.0, 3.0).
+    // DLSS: GraphicsConfig+0x55 value and NGX PerfQualityValue per mode (the switch at 0x140375904; 1 / 5 = DLAA).
+    // The last entry is DLAA, which Custom uses at scale 1.
+    private static readonly byte[] DlssSelector = [3, 4, 5, 6, 1];
+    private static readonly int[] NgxMode = [2, 1, 0, 3, NgxDlaa];
+    // FSR: the render scale of each fixed mode (AMD's ratios 1.5, 1.7, 2.0, 3.0).
     private static readonly float[] FsrScale = [1 / 1.5f, 1 / 1.7f, 0.5f, 1 / 3f];
+    private const float MinCustomScale = 0.01f;
+
+    private float RenderScale => Mode == QualityMode.Custom ? CustomScale : FsrScale[(int)Mode];
 
     private const byte UpscalerFsr = 1;
     private const byte UpscalerDlss = 2;
@@ -80,9 +90,10 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     private readonly Held<byte> dynamicEnable = new();
     private readonly Held<float> fsrSharpness = new();
 
+    private FsrUpscaler fsr = null!;
     private nint presetPatch;
     private uint presetOriginal;
-    private string reason = "off";
+    private string? reason = "off";   // null: FSR, described by FsrStatus when asked (no string per frame)
 
     protected override string? OnEnable()
     {
@@ -95,6 +106,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
     protected override void OnDisable()
     {
+        fsr.Stop();
         ReleaseDlss();
         ReleaseFsr();
         WritePreset(presetOriginal);
@@ -105,10 +117,31 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     {
         if (Enabled)
             OnDisable();
+        fsr.Dispose();
+    }
+
+    protected override void Setup() =>
+        fsr = new FsrUpscaler(Host, Log, AddShaders<FsrUpscaler.PackShader>(FsrUpscaler.ShaderFile, FsrUpscaler.BuildPack));
+
+    public override void BeforeMainView() => fsr.BeforeMainView();
+
+    public override void Record(nint context)
+    {
+        var gc = GraphicsConfig.Instance();
+        if (gc == null || gc->GraphicsRezoUpscaleType != UpscalerFsr)
+        {
+            fsr.Stop();
+            return;
+        }
+        // the game's FSR 1 RCAS settings (held by ApplyFsr when set here): stops, 0 = sharpest; FFX sharpness = 1 − stops / 2
+        var g = (byte*)gc;
+        fsr.Record(context, g[KernelOffsets.GameConfigFsrSharpen] != 0,
+            Math.Clamp(1 - *(float*)(g + KernelOffsets.GameConfigFsrSharpness) / 2, 0, 1));
     }
 
     public override void Update()
     {
+        fsr.Update();
         if (!Enabled)
             return;
         var gc = GraphicsConfig.Instance();
@@ -146,20 +179,21 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             reason = "DLSS selected but not available";
             return;
         }
-        var ngx = NgxMode[(int)Mode];
+        var mode = Mode == QualityMode.Custom ? NearestDlssMode(CustomScale) : Mode;
+        var ngx = NgxMode[(int)mode];
         // An unsupported mode makes UpdateSettings fail, and the game then switches the upscaler to FSR
         // (0x14035F6E4 writes +0x54 = 1, +0x55 = 4).
         if ((dlss->QualityModes[ngx].Flags & Dlss.QualityModeFlags.Supported) == 0)
         {
             ReleaseDlss();
-            reason = $"DLSS {Mode} not supported by NGX";
+            reason = $"DLSS {DlssLabel(mode)} not supported by NGX";
             return;
         }
-        dlssSelector.Hold((byte*)&gc->DlssQuality, DlssSelector[(int)Mode]);
+        dlssSelector.Hold((byte*)&gc->DlssQuality, DlssSelector[(int)mode]);
         dynamicActive.Hold(&gc->DynamicRezoActive, true);
 
         // NGX's own optimal height for the mode (cached per mode for the queried output size), else the mode's ratio
-        var height = (ushort)MathF.Round(device->Height * DlssRatio(Mode));
+        var height = (ushort)MathF.Round(device->Height * DlssRatio(mode));
         if (dlss->QueriedOutputHeight == device->Height && NgxSettings(dlss, ngx) is { } s && s.OptimalHeight > 0)
             height = (ushort)s.OptimalHeight;
         // min = max = target: the frame-time stepping (0x1402DA6D0) is clamped into an empty range
@@ -168,19 +202,19 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         heightTarget.Hold(&rtm->RenderHeight, height);
 
         WritePreset(Preset == DlssPreset.Game ? presetOriginal : (uint)Preset);
-        reason = $"DLSS {Mode}, render height {height}";
+        reason = $"DLSS {DlssLabel(mode)}, render height {height}";
     }
 
     private void ApplyFsr(GraphicsConfig* gc)
     {
         // The game's own 3D-resolution-scale path: RTM+0x71C follows +0x4C and the range is recomputed natively.
-        rezoScale.Hold(&gc->GraphicsRezoScale, FsrScale[(int)Mode]);
+        rezoScale.Hold(&gc->GraphicsRezoScale, RenderScale);
         dynamicEnable.Hold(&gc->DynamicRezoEnable, 0);
         if (FsrSharpness is { } sharpness)
             fsrSharpness.Hold((float*)((byte*)gc + KernelOffsets.GameConfigFsrSharpness), Math.Clamp(sharpness, 0, 2));
         else
             fsrSharpness.Release();
-        reason = FormattableString.Invariant($"FSR 1 {Mode}, scale {FsrScale[(int)Mode]:0.###}");
+        reason = null;
     }
 
     private void ReleaseDlss()
@@ -241,13 +275,20 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         };
     }
 
+    /// <summary>NGX's render ratio of a mode; Custom stands for DLAA here.</summary>
     private static float DlssRatio(QualityMode mode) => mode switch
     {
         QualityMode.Quality => 2 / 3f,
         QualityMode.Balanced => 0.58f,
         QualityMode.Performance => 0.5f,
+        QualityMode.Custom => 1,
         _ => 1 / 3f,
     };
+
+    private static QualityMode NearestDlssMode(float scale) =>
+        Enum.GetValues<QualityMode>().MinBy(m => MathF.Abs(DlssRatio(m) - scale));
+
+    private static string DlssLabel(QualityMode mode) => mode == QualityMode.Custom ? "DLAA" : Label(mode);
 
     private static Dlss.RenderSettings? NgxSettings(Dlss* dlss, int ngx)
     {
@@ -307,11 +348,12 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
     // ---- settings (saved by the manager, set from the window and the bridge) ----
 
-    private const string ModeSetting = "mode", PresetSetting = "preset", SharpnessSetting = "fsrSharpness";
+    private const string ModeSetting = "mode", ScaleSetting = "customScale", PresetSetting = "preset", SharpnessSetting = "fsrSharpness";
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
     {
         [ModeSetting] = Mode.ToString(),
+        [ScaleSetting] = CustomScale.ToString("0.##", CultureInfo.InvariantCulture),
         [PresetSetting] = Preset.ToString(),
         [SharpnessSetting] = FsrSharpness is { } v ? v.ToString("0.##", CultureInfo.InvariantCulture) : "game",
     };
@@ -323,8 +365,17 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             case ModeSetting when Enum.TryParse<QualityMode>(value, true, out var mode):
                 Mode = mode;
                 return null;
+            case ModeSetting when value.Equals("NativeAA", StringComparison.OrdinalIgnoreCase):   // the old name
+                Mode = QualityMode.Custom;
+                CustomScale = 1;
+                return null;
             case ModeSetting:
                 return $"mode: {string.Join(", ", Enum.GetNames<QualityMode>())}";
+            case ScaleSetting when float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var scale):
+                CustomScale = Math.Clamp(scale, MinCustomScale, 1);
+                return null;
+            case ScaleSetting:
+                return "customScale: 0.01 to 1";
             case PresetSetting when Enum.TryParse<DlssPreset>(value, true, out var preset) && Enum.IsDefined(preset):
                 Preset = preset;
                 return null;
@@ -345,7 +396,18 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
     public override void DrawSettings(Action<string, string> set)
     {
-        Combo("Mode", Mode, v => set(ModeSetting, v));
+        Combo("Mode", Mode, v => set(ModeSetting, v), Label);
+        if (Mode == QualityMode.Custom)
+        {
+            var scale = CustomScale;
+            ImGui.SetNextItemWidth(220);
+            if (ImGui.SliderFloat("Render scale", ref scale, MinCustomScale, 1, "%.2fx"))
+                CustomScale = scale;   // live while dragging; saved once on release
+            if (ImGui.IsItemDeactivatedAfterEdit())
+                set(ScaleSetting, scale.ToString("0.##", CultureInfo.InvariantCulture));
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("How much of the output resolution the game renders. 1x is anti-aliasing only; DLSS uses its nearest mode.");
+        }
         Combo("DLSS preset", Preset, v => set(PresetSetting, v));
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Picks the DLSS model.");   // requested from NGX; Game = the game's preset C; takes effect when the game recreates DLSS
@@ -357,27 +419,41 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         ImGui.SameLine();
         var sharpness = FsrSharpness ?? 0.25f;
         ImGui.SetNextItemWidth(220);
-        ImGui.SliderFloat("FSR sharpening", ref sharpness, 0, 2, game ? "game (%.2f)" : "%.2f stops");
+        if (ImGui.SliderFloat("FSR sharpening", ref sharpness, 0, 2, game ? "game (%.2f)" : "%.2f stops"))
+            FsrSharpness = sharpness;   // live while dragging; saved once on release
         if (ImGui.IsItemDeactivatedAfterEdit())
             set(SharpnessSetting, sharpness.ToString("0.##", CultureInfo.InvariantCulture));
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Changes how sharp FSR makes the image.");   // FSR 1 RCAS stops: 0 = sharpest, higher = softer
     }
 
-    private static void Combo<T>(string label, T current, Action<string> set) where T : struct, Enum
+    private static void Combo<T>(string label, T current, Action<string> set, Func<T, string>? name = null) where T : struct, Enum
     {
+        name ??= v => v.ToString();
         ImGui.SetNextItemWidth(220);
-        if (!ImGui.BeginCombo(label, current.ToString()))
+        if (!ImGui.BeginCombo(label, name(current)))
             return;
         foreach (var v in Enum.GetValues<T>())
-            if (ImGui.Selectable(v.ToString(), v.Equals(current)))
+            if (ImGui.Selectable(name(v), v.Equals(current)))
                 set(v.ToString());
         ImGui.EndCombo();
     }
 
     // ---- state ----
 
-    public override string Status => !Enabled ? "off" : reason;
+    public override string Status => !Enabled ? "off" : reason ?? FsrStatus();
+
+    private string FsrStatus() =>
+        FormattableString.Invariant($"{(fsr.Running ? $"FSR {Native.FidelityFx.Version}" : "FSR 1")} {Label(Mode)}, scale {RenderScale:0.###}")
+        + (fsr.Running ? "" : $" (Lumina FSR: {fsr.Status})");
+
+    /// <summary>The name the window shows for a mode: plain words, not the enum's code name.</summary>
+    private static string Label(QualityMode mode) => mode switch
+    {
+        QualityMode.UltraPerformance => "Ultra performance",
+        QualityMode.Custom => "Custom",
+        _ => mode.ToString(),
+    };
 
     public override object? DebugState
     {
@@ -395,6 +471,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             {
                 state = Status,
                 mode = Mode.ToString(),
+                customScale = CustomScale,
                 preset = Preset.ToString(),
                 upscaler = gc->GraphicsRezoUpscaleType switch { UpscalerFsr => "FSR 1", UpscalerDlss => "DLSS", var v => v.ToString() },
                 output = $"{device->Width}x{device->Height}",
@@ -418,6 +495,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                     rezoScale = rezoScale.Describe(), dynamicEnable = dynamicEnable.Describe(),
                     fsrSharpness = fsrSharpness.Describe(),
                 },
+                fsr = fsr.DebugState,
                 dlss = dlss == null ? null : DescribeDlss(dlss, device),
                 presetPatch = presetPatch == 0 ? "not found" : $"{Native.ModuleInfo.Rva(presetPatch)} = {*(uint*)presetPatch} (game {presetOriginal})",
                 modules = NgxModules(),

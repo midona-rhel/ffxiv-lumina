@@ -5,7 +5,7 @@ namespace FFXIVLumina.Native;
 
 /// <summary>
 /// A D3D12 device next to the game's D3D11 one, on the same adapter, and textures and fences shared between them: the
-/// way to run D3D12-only work (FSR 4) in a D3D11 game. Textures are created on the game's device and opened in D3D12
+/// way to run D3D12-only work (FSR) in a D3D11 game. Textures are created on the game's device and opened in D3D12
 /// (D3D11 refuses D3D12-created textures with E_INVALIDARG); fences are created in D3D12 and opened on the game's device.
 /// </summary>
 internal static unsafe partial class D3D12
