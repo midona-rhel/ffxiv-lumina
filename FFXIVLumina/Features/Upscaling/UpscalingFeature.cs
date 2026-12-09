@@ -16,9 +16,9 @@ namespace FFXIVLumina.Features.Upscaling;
 
 /// <summary>
 /// Fixed upscaler quality modes for the upscaler chosen in the game's settings (FSR or DLSS), instead of the game's
-/// frame-time driven dynamic resolution. With FSR, FSR 4 replaces the game's FSR 1 (FSR 3.1 on GPUs
-/// without FSR 4; <see cref="FsrUpscaler"/>), at the same render scale and sharpening. Nothing here is saved to the game's configuration: the fields below are held
-/// in memory every frame while on, and given back when switched off (unless the game changed them in the meantime).
+/// frame-time driven dynamic resolution. With FSR, FSR 4 replaces the game's FSR 1 (FSR 3.1 on GPUs without FSR 4;
+/// <see cref="FsrUpscaler"/>), at the same render scale and sharpening. Nothing here is saved to the game's
+/// configuration: the fields below are held in memory every frame while on, and given back when switched off (unless the game changed them in the meantime).
 ///
 /// How the game drives them (game build 2026.11.25; the code finds every address by signature, the addresses below
 /// are that build's):
@@ -54,8 +54,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     /// <summary>The mode held while on (setting "mode").</summary>
     public QualityMode Mode { get; set; } = QualityMode.Quality;
 
-    /// <summary>The render scale of <see cref="QualityMode.Custom"/> (setting "customScale"), kept within 0.5 to 1:
-    /// the game crashes rendering at 0.</summary>
+    /// <summary>The render scale of <see cref="QualityMode.Custom"/> (setting "customScale"), kept within 0.5 to 1 </summary>
     public float CustomScale
     {
         get => customScale;
@@ -75,7 +74,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     public float? FsrSharpness { get; set; }
 
     // DLSS: GraphicsConfig+0x55 value and NGX PerfQualityValue per mode (the switch at 0x140375904; 1 / 5 = DLAA).
-    // The last entry is DLAA, which Custom uses at scale 1.
+    // The last entry is DLAA, Custom's pick near scale 1.
     private static readonly byte[] DlssSelector = [3, 4, 5, 6, 1];
     private static readonly int[] NgxMode = [2, 1, 0, 3, NgxDlaa];
     // FSR: the render scale of each fixed mode (AMD's ratios 1.5, 1.7, 2.0, 3.0).

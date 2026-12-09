@@ -14,8 +14,8 @@ using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 namespace FFXIVLumina.Features.Upscaling;
 
 /// <summary>
-/// Replaces the game's FSR 1 with FSR 4 (FSR 3.1 on GPUs without it; see <see cref="Native.FidelityFx"/>), for <see cref="UpscalingFeature"/> while the game's
-/// upscaler is set to FSR.
+/// Replaces the game's FSR 1 with FSR 4 (FSR 3.1 on GPUs without it; see <see cref="Native.FidelityFx"/>), for
+/// <see cref="UpscalingFeature"/> while the game's upscaler is set to FSR.
 /// Below 100% 3D resolution it upscales; at 100% it is anti-aliasing only.
 /// - Jitter: the game doesn't jitter with FSR 1, so FSR's offset goes into the projection before the main view is
 ///   recorded. The game's velocity already has the jitter removed.
@@ -80,7 +80,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     private readonly PipelineBuild build = new();
     private Block* block;
     private (uint W, uint H, uint Format, uint Flags)? pending, failed;
-    
+
     /// <summary>What FSR is doing; <see cref="StateText"/> formats it only when asked, so recording a frame allocates
     /// nothing.</summary>
     private enum State

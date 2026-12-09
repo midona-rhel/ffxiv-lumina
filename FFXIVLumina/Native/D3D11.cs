@@ -92,6 +92,7 @@ internal static unsafe class D3D11
 
     private static void** Vtbl(nint com) => *(void***)com;
 
+    /// <summary>ID3D11Texture2D::GetDesc (10).</summary>
     public static Texture2DDesc GetDesc(nint texture)
     {
         Texture2DDesc d;

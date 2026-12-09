@@ -104,7 +104,7 @@ internal static class KernelOffsets
     // - Never record a view while it is set.
     public const int ContextSubViewLock = 0x2F70;
 
-    // Kernel::Context's recorded commands, per view (Context::PushBackCommand 0x140240CD0, GatherCommands 0x14023BEB0).
+    // Kernel::Context's recorded commands, per view.
     // - At Context + view × ViewStride: First (first chunk), Write (write position), ChunkCount.
     // - A chunk is ChunkBytes long: EntriesPerChunk entries of EntrySize bytes ({u32 sort key, command*}), and at
     //   NextChunk the address of the next chunk.

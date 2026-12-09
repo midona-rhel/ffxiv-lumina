@@ -5,9 +5,9 @@ using System.Threading;
 namespace FFXIVLumina.Native;
 
 /// <summary>
-/// Runs FSR (<see cref="FidelityFx"/>) for a D3D11 game. A D3D12 device on the same adapter shares four textures with the game's device:
-/// colour, depth and motion in (render size), output out (display size). <see cref="Run"/> syncs the two queues with a
-/// shared fence around the upscale. The command list is re-recorded every frame over six allocators, since the CPU can
+/// Runs FSR (<see cref="FidelityFx"/>) for a D3D11 game. A D3D12 device on the same adapter shares four textures with
+/// the game's device: colour, depth and motion in (render size), output out (display size). <see cref="Run"/> syncs the
+/// two queues with a shared fence around the upscale. The command list is re-recorded every frame over six allocators, since the CPU can
 /// be several frames ahead of the GPU. Each slot also keeps a timestamp pair for the GPU time, read back when the slot
 /// comes round again.
 /// </summary>
@@ -126,7 +126,8 @@ internal static unsafe class FsrPass
     /// Render thread, inside a callback, after the D3D11 side wrote the inputs (top-left renderWidth × renderHeight of
     /// <paramref name="desc"/>): records FSR into the command list and queues D3D11 signal → D3D12 wait, upscale,
     /// signal → D3D11 wait, so later D3D11 commands see the output. Fills in the command list and the resources of
-    /// <paramref name="desc"/>; the caller sets the rest. Changes no D3D11 bindings. False after a failure (<see cref="Pass.Failed"/>); nothing is submitted then.
+    /// <paramref name="desc"/>; the caller sets the rest. Changes no D3D11 bindings. False after a failure
+    /// (<see cref="Pass.Failed"/>); nothing is submitted then.
     /// </summary>
     public static bool Run(Pass* p, nint context11, FidelityFx.DispatchUpscale* desc)
     {

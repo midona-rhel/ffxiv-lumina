@@ -168,8 +168,8 @@ internal static unsafe partial class FidelityFx
 
     /// <summary>
     /// Gets the driver's FSR 4 if it has one, then loads AMD's signed <paramref name="sdkDll"/> (amd_fidelityfx_dx12.dll)
-    /// as the fallback. Returns null on success, otherwise why it failed. Any thread. Call <see cref="Unload"/> before
-    /// this assembly goes away: the patched import points into it. The dlls stay loaded for the life of the process.
+    /// as the fallback, which is only required without the driver's. Returns null on success, otherwise why it failed.
+    /// Any thread. Call <see cref="Unload"/> before this assembly goes away: the patched import points into it.
     /// </summary>
     public static string? Load(string sdkDll)
     {
@@ -177,13 +177,14 @@ internal static unsafe partial class FidelityFx
             return null;
         if (ForceVersion == 0 && driver.CreateContext == null)
             DriverError = LoadDriver();
+        var haveDriver = driver.CreateContext != null;
         if (!NativeLibrary.TryLoad(sdkDll, out var module))
-            return $"could not load {sdkDll}";
+            return haveDriver ? null : $"could not load {sdkDll}";
         if (!NativeLibrary.TryGetExport(module, "ffxCreateContext", out var create)
             || !NativeLibrary.TryGetExport(module, "ffxDestroyContext", out var destroy)
             || !NativeLibrary.TryGetExport(module, "ffxDispatch", out var dispatch)
             || !NativeLibrary.TryGetExport(module, "ffxQuery", out var query))
-            return $"{Path.GetFileName(sdkDll)} is missing an FFX API export";
+            return haveDriver ? null : $"{Path.GetFileName(sdkDll)} is missing an FFX API export";
         ffxCreateContext = (delegate* unmanaged<nint*, Header*, void*, int>)create;
         ffxDestroyContext = (delegate* unmanaged<nint*, void*, int>)destroy;
         ffxDispatch = (delegate* unmanaged<nint*, Header*, int>)dispatch;
@@ -304,7 +305,7 @@ internal static unsafe partial class FidelityFx
     public static nint CreateContext(nint device, uint flags, uint maxRenderWidth, uint maxRenderHeight, uint upscaleWidth,
         uint upscaleHeight, out int code)
     {
-        if (sdk == 0)
+        if (sdk == 0 && driver.CreateContext == null)
         {
             code = 4;
             return 0;
