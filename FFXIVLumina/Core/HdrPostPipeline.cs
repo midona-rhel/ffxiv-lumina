@@ -96,14 +96,12 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         public FinalParams Params;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DlssEvalFrame
+    private sealed class DlssEvalState
     {
         public Pipeline* Pipeline;
         public KernelTexture* Scene;
         public nint LinearTexture, LinearUav, HdrTexture;
         public DecodeParams Params;
-        public int Active;
     }
 
     private delegate byte DlssCreateDelegate(nint arg);
@@ -122,8 +120,10 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private volatile bool dlssFeatureIsHdr;
     private bool dlssHooked;
 
-    // Shared with the render-thread DLSS evaluate hook; written on main thread before commands execute
-    private static DlssEvalFrame dlssEval;
+    // Shared with the render-thread DLSS evaluate hook; ping-ponged across 2 pre-allocated slots (zero per-frame alloc)
+    private readonly DlssEvalState[] dlssEvalSlots = [new(), new()];
+    private int dlssEvalSlot;
+    private static volatile DlssEvalState? dlssEval;
 
     // Per-frame state populated in Prepare() and consumed by Upscaling, MotionBlur, Bloom, Tonemap, Finish()
     public bool Active { get; private set; }
@@ -204,10 +204,10 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         frameBloomIsolate = false;
         nopCount = 0;
         postToneMapNopCount = 0;
-        dlssEval.Active = 0;
 
         if (!manager.LuminaOn || pipeline == null)
         {
+            dlssEval = null;
             Status = !manager.LuminaOn ? "off (master switch)" : "compiling shaders";
             return;
         }
@@ -257,6 +257,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
 
         if (foundDlss && dlssHooked && !dlssFeatureIsHdr)
         {
+            dlssEval = null;
             Status = "recreating DLSS for HDR";
             return;
         }
@@ -284,17 +285,20 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
 
         if (DlssInFrame)
         {
-            dlssEval = new DlssEvalFrame
-            {
-                Pipeline = pipeline,
-                Scene = scene,
-                LinearTexture = linearInput->Texture,
-                LinearUav = linearInput->Uav,
-                HdrTexture = hdr->Texture,
-                Params = MakeDecodeParams(renderW, renderH, renderW, renderH, scene, invScale),
-                Active = 1,
-            };
+            dlssEvalSlot ^= 1;
+            var slot = dlssEvalSlots[dlssEvalSlot];
+            slot.Pipeline = pipeline;
+            slot.Scene = scene;
+            slot.LinearTexture = linearInput->Texture;
+            slot.LinearUav = linearInput->Uav;
+            slot.HdrTexture = hdr->Texture;
+            slot.Params = MakeDecodeParams(renderW, renderH, renderW, renderH, scene, invScale);
+            dlssEval = slot;
             UpscalerWroteHdr = true;
+        }
+        else
+        {
+            dlssEval = null;
         }
 
         Active = true;
@@ -660,11 +664,12 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private int OnNgxEvalDlss(nint ctx, nint handle, nint parameters, nint evalParams)
     {
         var f = dlssEval;
-        if (f.Active != 0 && f.Pipeline != null && f.Scene != null && f.LinearTexture != 0 && f.HdrTexture != 0 && evalParams != 0)
+        if (f != null && f.Pipeline != null && f.Scene != null && f.LinearTexture != 0 && f.HdrTexture != 0 && evalParams != 0)
         {
             try
             {
-                RunDecodeOnContext(ctx, f.Pipeline, f.Scene, f.LinearUav, &f.Params);
+                var p = f.Params;
+                RunDecodeOnContext(ctx, f.Pipeline, f.Scene, f.LinearUav, &p);
                 *(nint*)evalParams = f.LinearTexture;
                 *(nint*)(evalParams + 8) = f.HdrTexture;
             }
@@ -802,7 +807,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
 
     public void Dispose()
     {
-        dlssEval.Active = 0;
+        dlssEval = null;
         var wasHdr = dlssHdrEnabled;
         dlssHdrEnabled = false;
         dlssCreateHook?.Dispose();
