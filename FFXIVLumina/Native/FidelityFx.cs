@@ -116,7 +116,10 @@ internal static unsafe partial class FidelityFx
 
     private const ulong DescQueryVersions = 4, DescOverrideVersion = 5, DescQueryProviderVersion = 6;
 
-    /// <summary>For testing: skip the driver's FSR 4 and use the dll's FSR 3.1.</summary>
+    /// <summary>True when the installed AMD graphics driver provides an FSR 4 upscale context.</summary>
+    public static bool DriverSupported => driver.CreateContext != null;
+
+    /// <summary>When true, skips the driver's FSR 4 provider and uses the bundled FSR 3.1 dll.</summary>
     public static bool Fsr3Only { get; set; }
 
     private static readonly object gate = new();   // Load, CreateContext and DestroyContext come from different threads
@@ -198,7 +201,7 @@ internal static unsafe partial class FidelityFx
         if (sdk != 0)
             return null;
         if (driver.CreateContext == null)
-            DriverError = Fsr3Only ? "skipped for testing" : LoadDriver();
+            DriverError = LoadDriver();
         var haveDriver = driver.CreateContext != null;
         if (!NativeLibrary.TryLoad(sdkDll, out var module))
             return haveDriver ? null : $"could not load {sdkDll}";
@@ -347,7 +350,7 @@ internal static unsafe partial class FidelityFx
             };
             nint context = 0;
             var driverFailed = false;
-            if (driver.CreateContext != null)
+            if (!Fsr3Only && driver.CreateContext != null)
             {
                 code = driver.CreateContext(&context, &desc.Header, null);
                 if (code == 0)

@@ -32,6 +32,9 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     /// <summary>DLSS model family. Each resolves to the NVIDIA preset matched to the active mode and DLL version.</summary>
     public enum DlssModel { Game, Cnn, Transformer }
 
+    /// <summary>FSR provider choice when the AMD driver offers FSR 4.</summary>
+    public enum FsrVersionChoice { Fsr4, Fsr3 }
+
     public override string Id => "upscaling";
     public override string Title => "Upscaling";
     public override string Summary => "Controls the upscaler, fixed quality modes, DLSS model, and FSR 3.1/4 replacement.";
@@ -77,6 +80,8 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             dlssRejected = false;
         }
     }
+
+    public FsrVersionChoice FsrVersion { get; set; } = FsrVersionChoice.Fsr4;
 
     /// <summary>FSR sharpening in stops (0 = sharpest, 2 = softest); null keeps the game's default (0.25).</summary>
     public float? FsrSharpness { get; set; }
@@ -216,6 +221,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         var g = (byte*)gc;
         var sharpen = g[KernelOffsets.GameConfigFsrSharpen] != 0;
         var sharpness = Math.Clamp(1 - *(float*)(g + KernelOffsets.GameConfigFsrSharpness) / 2, 0, 1);
+        fsr.PreferFsr3 = FsrVersion == FsrVersionChoice.Fsr3;
         fsr.Record(context, sharpen, sharpness);
     }
 
@@ -618,7 +624,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     // ---- settings and UI ----
 
     private const string UpscalerSetting = "upscaler", ModeSetting = "mode", ScaleSetting = "customScale",
-        ModelSetting = "dlssModel", LegacyPresetSetting = "preset", SharpnessSetting = "fsrSharpness";
+        ModelSetting = "dlssModel", LegacyPresetSetting = "preset", FsrVersionSetting = "fsrVersion", SharpnessSetting = "fsrSharpness";
     private const float ControlWidth = 220;
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
@@ -627,6 +633,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         [ModeSetting] = Mode.ToString(),
         [ScaleSetting] = CustomScale.ToString("0.##", CultureInfo.InvariantCulture),
         [ModelSetting] = Model.ToString(),
+        [FsrVersionSetting] = FsrVersion.ToString(),
         [SharpnessSetting] = FsrSharpness is { } v ? v.ToString("0.##", CultureInfo.InvariantCulture) : "game",
     };
 
@@ -666,6 +673,11 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                     _ => DlssModel.Game,
                 };
                 return null;
+            case FsrVersionSetting when Enum.TryParse<FsrVersionChoice>(value, true, out var fv):
+                FsrVersion = fv;
+                return null;
+            case FsrVersionSetting:
+                return $"fsrVersion: {string.Join(", ", Enum.GetNames<FsrVersionChoice>())}";
             case SharpnessSetting when value.Equals("game", StringComparison.OrdinalIgnoreCase):
                 FsrSharpness = null;
                 return null;
@@ -712,6 +724,12 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         }
         else
         {
+            if (Native.FidelityFx.DriverSupported)
+            {
+                Combo("FSR version", FsrVersion, v => set(FsrVersionSetting, v), v => v == FsrVersionChoice.Fsr4 ? "FSR 4" : "FSR 3.1");
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Switch between the AMD driver's FSR 4 and bundled FSR 3.1.");
+            }
             Combo("Mode", Mode, v => set(ModeSetting, v), m => Label(m, dlss: false));
             if (Mode == QualityMode.Custom)
             {

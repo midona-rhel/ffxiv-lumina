@@ -54,6 +54,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         public nint ColorUav, DepthUav, MotionUav;
         public FsrPass.Pass* Pass;
         public uint OutputFormat, Flags;
+        public byte Fsr3Only;
     }
 
     private const int BlockObjects = 3;
@@ -81,7 +82,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     private readonly ShaderProgram<PackShader> pack;
     private readonly PipelineBuild build = new();
     private Block* block;
-    private (uint W, uint H, uint Format, uint Flags)? pending, failed;
+    private (uint W, uint H, uint Format, uint Flags, bool Fsr3Only)? pending, failed;
 
     private enum State
     {
@@ -98,7 +99,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     private long lastRecordTimestamp;
     private bool jitterApplied, reset = true;
     private (uint W, uint H) render;
-    private (float X, float Y) jitter;
+    private (float X, float Y) jitter, mvScale, velocityScalePrev;
+    private (uint W, uint H) velocityTex;
 
     public FsrUpscaler(FeatureManager host, IPluginLog log, ShaderProgram<PackShader> pack)
     {
@@ -109,6 +111,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     }
 
     public bool Running { get; private set; }
+    public bool PreferFsr3 { get; set; }
 
     public string Status => $"{StateText()}; render thread {cpuMicroseconds:0} µs";
 
@@ -142,6 +145,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         flags = block == null ? null : $"0x{block->Flags:X}",
         jitter = $"{jitter.X:0.###}, {jitter.Y:0.###}",
         appliedM31M32 = AppliedJitter(),
+        velocityTex = $"{velocityTex.W}x{velocityTex.H}",
+        rtm728 = $"{velocityScalePrev.X:0.####}, {velocityScalePrev.Y:0.####}",
+        mvScale = $"{mvScale.X:0.#}, {mvScale.Y:0.#}",
         fenceValue = block == null ? 0 : block->Pass->Value,
         d3d12GpuMs = block == null ? 0 : Math.Round(block->Pass->GpuMilliseconds, 3),
         failed = block == null || block->Pass->Failed == 0 ? null : $"0x{block->Pass->Failed:X8}",
@@ -274,6 +280,11 @@ internal sealed unsafe class FsrUpscaler : IDisposable
 
         var displayDesc = D3D11.GetDesc(D3D(display));
         var velocityDesc = D3D11.GetDesc(D3D(velocity));
+        velocityTex = (velocityDesc.Width, velocityDesc.Height);
+        var vsx = *(float*)((byte*)rtm + KernelOffsets.RenderTargets.VelocityScalePrev);
+        var vsy = *(float*)((byte*)rtm + KernelOffsets.RenderTargets.VelocityScalePrev + 4);
+        velocityScalePrev = (vsx, vsy);
+        mvScale = (vsx > 0 ? renderW / vsx : velocityDesc.Width, vsy > 0 ? renderH / vsy : velocityDesc.Height);
         uint outputFormat = displayDesc.Format, outputW = displayDesc.Width, outputH = displayDesc.Height;
         seen.Format = outputFormat;
         if (FsrPass.FfxFormat(outputFormat) == 0)
@@ -288,12 +299,13 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             return;
         }
 
-        // Build or rebuild the D3D12 FSR context whenever display size, format, or depth flags change
+        // Build or rebuild the D3D12 FSR context whenever display size, format, depth flags, or FSR version changes
         var proj = (float*)&camera->ProjectionMatrix2;
         var flags = Native.FidelityFx.CreateDepthInverted | Native.FidelityFx.CreateDynamicResolution
             | (proj[10] == 0 ? Native.FidelityFx.CreateDepthInfinite : 0);
-        var want = (W: displayW, H: displayH, Format: outputFormat, Flags: flags);
-        if (block != null && (block->Pass->DisplayWidth, block->Pass->DisplayHeight, block->OutputFormat, block->Flags) != want)
+        var fsr3 = PreferFsr3;
+        var want = (W: displayW, H: displayH, Format: outputFormat, Flags: flags, Fsr3Only: fsr3);
+        if (block != null && (block->Pass->DisplayWidth, block->Pass->DisplayHeight, block->OutputFormat, block->Flags, block->Fsr3Only != 0) != want)
             Retire();
         if (block == null)
         {
@@ -346,12 +358,12 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             Pack = new PackConstants { Width = renderW, Height = renderH },
             Dispatch = new Native.FidelityFx.DispatchUpscale
             {
-                // ScreenSpaceVelocity.shcd scales render-UV velocity by (render / allocated), so scaling by the
-                // velocity texture's allocated dimensions always recovers render-pixel motion
+                // ScreenSpaceVelocity.shcd multiplies render-UV velocity by RTM+0x728, so dividing render size by
+                // RTM+0x728 always recovers exact render-pixel motion regardless of texture allocation size
                 JitterX = jitter.X,
                 JitterY = jitter.Y,
-                MotionVectorScaleX = velocityDesc.Width,
-                MotionVectorScaleY = velocityDesc.Height,
+                MotionVectorScaleX = mvScale.X,
+                MotionVectorScaleY = mvScale.Y,
                 RenderWidth = renderW,
                 RenderHeight = renderH,
                 UpscaleWidth = displayW,
@@ -480,21 +492,27 @@ internal sealed unsafe class FsrUpscaler : IDisposable
                     {
                         // At 1.0x (Native AA) with AA off or FXAA, the game draws directly to display instead of copying
                         output = cmd;
-                        if (aaCopy == null && inputCopy == null)
+                        if (aaCopy == null && inputCopy == null && count == 0)
                             input = lastColor != null ? lastColor : toneMapped;
                     }
-                    else if ((aaCopy != null || inputCopy != null) && output == null
-                        && (*cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect
-                            || (*cmd == RenderCommandType.Draw && !writingDisplay)))
+                    else if (output == null && (*cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect))
+                    {
+                        // When AA is Off, FSR 1 starts directly with its 3 compute dispatches (no preceding copy)
+                        if (aaCopy == null && inputCopy == null && count == 0)
+                            input = lastColor != null ? lastColor : toneMapped;
+                        if (count < MaxNativeDispatches)
+                            dispatches[count] = (nint)cmd;
+                        count++;
+                        nativeUpscaleDispatches++;
+                    }
+                    else if ((aaCopy != null || inputCopy != null) && output == null && *cmd == RenderCommandType.Draw && !writingDisplay)
                     {
                         if (count < MaxNativeDispatches)
                             dispatches[count] = (nint)cmd;
                         count++;
-                        if (inputCopy != null && *cmd != RenderCommandType.Draw)
-                            nativeUpscaleDispatches++;
                     }
                 }
-                if (aaCopy != null || inputCopy != null || output != null)
+                if (aaCopy != null || inputCopy != null || count > 0 || output != null)
                     moved.Add((nint)e);
             }
             if (last)
@@ -505,7 +523,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         if (capture == null)
             return false;
         if (output == null || !Ready(input) || count > MaxNativeDispatches
-            || (upscaling && (inputCopy == null || nativeUpscaleDispatches == 0)))
+            || (upscaling && nativeUpscaleDispatches == 0))
         {
             capture->Type = RenderCommandType.None;
             return false;
@@ -534,24 +552,26 @@ internal sealed unsafe class FsrUpscaler : IDisposable
 
     // ---- asynchronous D3D12 resource creation and retirement ----
 
-    private void StartBuild((uint W, uint H, uint Format, uint Flags) want)
+    private void StartBuild((uint W, uint H, uint Format, uint Flags, bool Fsr3Only) want)
     {
         var device = Gpu.Device();
         var sdkDll = Path.Combine(Path.GetDirectoryName(host.ShaderDirectory)!, SdkDll);
         pending = want;
         state = State.Loading;
-        build.Start(device, () => (nint)Create(device, want.W, want.H, want.Format, want.Flags, sdkDll), Release);
+        build.Start(device, () => (nint)Create(device, want.W, want.H, want.Format, want.Flags, want.Fsr3Only, sdkDll), Release);
     }
 
     /// <summary>Creates the shared D3D12 FSR pass and D3D11 UAVs on a background worker thread.</summary>
-    private static Block* Create(nint device, uint width, uint height, uint format, uint flags, string sdkDll)
+    private static Block* Create(nint device, uint width, uint height, uint format, uint flags, bool fsr3Only, string sdkDll)
     {
         var b = (Block*)NativeMemory.AllocZeroed((nuint)sizeof(Block));
         b->OutputFormat = format;
         b->Flags = flags;
+        b->Fsr3Only = (byte)(fsr3Only ? 1 : 0);
         try
         {
             // Shared inputs are sized to the full display so dynamic resolution can grow up to 100%
+            Native.FidelityFx.Fsr3Only = fsr3Only;
             b->Pass = FsrPass.Create(device, width, height, width, height, format, flags, sdkDll);
             b->ColorUav = Gpu.Check(D3D11.CreateUnorderedAccessView(device, b->Pass->Color11, out var hr), hr, "UAV (colour)");
             b->DepthUav = Gpu.Check(D3D11.CreateUnorderedAccessView(device, b->Pass->Depth11, out hr), hr, "UAV (depth)");

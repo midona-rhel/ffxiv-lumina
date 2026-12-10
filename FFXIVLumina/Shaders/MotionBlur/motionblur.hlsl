@@ -2,12 +2,11 @@
 // Rendering course), with the camera / object split done with the game's own matrices.
 //
 // Velocity. The game's velocity target (RTM+0x650, R16G16F, written by ScreenSpaceVelocity at C/3/0) holds the whole
-// screen motion, previous UV − current UV, without jitter: characters write prevUV − curUV + jitterDeltaUV from the
-// previous and current clip position into G3.rg; static BG writes a sentinel there and the compute fills in the
-// reprojection of its depth. DLSS takes this target as its only motion input, with no
-// camera matrices, so it must include the camera's motion.
+// screen motion, (previous UV - current UV) * RTM+0x728, without jitter: characters write prevUV - curUV + jitterDeltaUV
+// into G3.rg; static BG writes a sentinel there and the compute fills in the reprojection of its depth. Multiplying by
+// g_VelocityUnscale (1 / RTM+0x728) recovers exact prevUV - curUV at any render scale.
 // Camera motion = this pixel's depth reprojected from this frame's clip space into the previous frame's
-// (ClipToPrevClip = inverse(ViewProj) × PrevViewProj, built by MotionBlurFeature from the camera), un-jittered by the
+// (ClipToPrevClip = inverse(ViewProj) * PrevViewProj, built by MotionBlurFeature from the camera), un-jittered by the
 // jitter delta exactly as the game's own velocity is.
 // Moving objects: G3.r (RTM+0x38) is the 65504 sentinel on static BG (GetVelocityStatic) and real motion on characters,
 // mounts, movable props and wind-animated plants; sky (depth 0) is static too. Of those pixels, the ones whose screen
@@ -22,9 +21,10 @@
 //             idle NPC blurs with the world when the camera turns, the character the camera follows stays sharp.
 //
 // Where: at C/3/4, right after the velocity pass, with the depth copy RTM+0x88 (opaque depth, the same surface the
-// velocity describes): tile max, neighbour max and the tile lists, then the packed per-pixel data of the listed tiles;
-// at C/C/0x101, on the image after the game's DoF and camera motion blur and before the VFX screen blur, bloom, tone
-// mapping, AA and the upscaler, at render resolution: the blur of the listed tiles and their copy back.
+// velocity describes): tile max, neighbour max and the tile lists, then the packed per-pixel data of the listed tiles
+// in display-resolution tile coordinates; at 0xCE000001, on RTM+0x4E0 (UiComposite) after tone mapping and upscaling
+// (FSR / DLSS) and before UI draws: the blur of the listed tiles and their copy back. Running after temporal upscaling
+// keeps the upscaler's inputs sharp and prevents directional motion blur from poisoning temporal history.
 // Work scales with the moving area: tiles whose neighbour max is under half a pixel are neither packed, blurred nor
 // copied (indirect dispatches and an indirect draw with counts from the GPU), so a still view costs the tile max only.
 //
@@ -57,7 +57,7 @@
 // MB_DEBUG: 1 blur vector of the chosen mode (black = no motion); 2 neighbour-max tiles; 3 moving objects (white); 4 own blur across the neighbour max (red, 8 px = full)
 #define MB_DEBUG 0 // [0, 4] 0 Off; 1 Blur direction: Shows how each pixel is smeared.; 2 Blur tiles: Shows the largest blur in each tile.; 3 Moving objects: Moving objects show white.; 4 Own blur: Red where a pixel's own blur is large.
 
-// Tile size in render pixels = the longest blur radius (neighbour max reaches one tile). MotionBlurFeature.Tile matches.
+// Tile size in display pixels = the longest blur radius (neighbour max reaches one tile). MotionBlurFeature.Tile matches.
 static const int TILE = 40;
 static const float MAX_DEPTH = 60000.0;     // RGBA16F; sky depth is infinite
 static const float SOFT_Z_RELATIVE = 0.02;  // depth comparison softness, share of the centre's depth (+ 5 cm)
@@ -82,8 +82,10 @@ cbuffer MotionBlurFrame : register(b0)
     float4 g_InvProjZ;     // columns 2 and 3 of inverse(Projection): view z and w of float4(ndc, depth, 1)
     float4 g_InvProjW;
     float4 g_Jitter;       // xy: (jitter − previous jitter) in UV, as g_CameraParameter[58].zw
-    uint4 g_Size;          // xy: render size (RTM+0x428); z: mode (0 both, 1 camera, 2 objects)
-    uint4 g_Tiles;         // xy: tile count; z: capacity of each tile list (the allocated size's tile count)
+    uint4 g_Size;             // xy: display size; z: mode (0 both, 1 camera, 2 objects)
+    uint4 g_Tiles;            // xy: tile count; z: capacity of each tile list
+    uint4 g_RenderSize;       // xy: active render size (RTM+0x428)
+    float4 g_VelocityUnscale; // xy: 1 / RTM+0x728 (undoes ScreenSpaceVelocity's prev Actual/Allocated scale)
 };
 
 // The arguments buffer (MotionBlurFeature: 16 uints, raw, DRAWINDIRECT_ARGS): pack dispatch (listed tiles, 25 groups
@@ -126,12 +128,25 @@ float2 CameraMotion(float2 uv, float depth)
     return prevUv - uv + g_Jitter.xy;
 }
 
-// The blur radius vector (px) of the chosen mode; moving = the moving-object weight, depth = the device depth (both
-// left 0 in "both" mode unless full is set: its vector is the velocity alone).
+// Maps a display pixel to its corresponding render-resolution texel and UV center.
+uint2 RenderPixel(uint2 px, out float2 renderUv)
+{
+    float2 uv = (float2(px) + 0.5) / float2(g_Size.xy);
+    uint2 rpx = min(uint2(uv * float2(g_RenderSize.xy)), g_RenderSize.xy - 1);
+    renderUv = (float2(rpx) + 0.5) / float2(g_RenderSize.xy);
+    return rpx;
+}
+
+// The blur radius vector (display px) of the chosen mode; moving = the moving-object weight, depth = the device depth
+// (both left 0 in "both" mode unless full is set: its vector is the velocity alone).
 float2 BlurVector(uint2 px, bool full, out float moving, out float depth)
 {
-    float2 size = float2(g_Size.xy);
-    float2 total = tVelocity.Load(int3(px, 0));
+    float2 displaySize = float2(g_Size.xy);
+    float2 renderSize = float2(g_RenderSize.xy);
+    float2 ruv;
+    uint2 rpx = RenderPixel(px, ruv);
+    float2 raw = tVelocity.Load(int3(rpx, 0));
+    float2 total = any(!(abs(raw) < 4.0)) ? 0 : raw * g_VelocityUnscale.xy;
     if (any(!(abs(total) < 4.0)))
         total = 0; // NaN, inf or a sentinel: nothing usable
     moving = 0;
@@ -140,28 +155,28 @@ float2 BlurVector(uint2 px, bool full, out float moving, out float depth)
     [branch]
     if (full || g_Size.z != 0)
     {
-        depth = tDepth.Load(int3(px, 0));
-        float2 uv = (float2(px) + 0.5) / size;
-        float2 camera = CameraMotion(uv, depth);
-        if (depth > 0 && tG3.Load(int3(px, 0)).r < 60000.0)
-            moving = smoothstep(MOVING_PIXELS * 0.5, MOVING_PIXELS * 1.5, length((total - camera) * size));
+        depth = tDepth.Load(int3(rpx, 0));
+        float2 camera = CameraMotion(ruv, depth);
+        if (depth > 0 && tG3.Load(int3(rpx, 0)).r < 60000.0)
+            moving = smoothstep(MOVING_PIXELS * 0.5, MOVING_PIXELS * 1.5, length((total - camera) * renderSize));
         if (g_Size.z == 1)
             v = lerp(camera, dot(total, total) < dot(camera, camera) ? total : camera, moving);
         else if (g_Size.z == 2)
             v = total * moving;
     }
-    v *= size * (0.5 * MB_SHUTTER); // UV per frame → radius in pixels (the blur runs both ways)
+    v *= displaySize * (0.5 * MB_SHUTTER); // UV per frame -> radius in display pixels (the blur runs both ways)
     float l = length(v);
     return l > TILE ? v * (TILE / l) : v;
 }
 
-// The packed data of one pixel: blur vector (px), linear depth, moving-object weight.
+// The packed data of one display pixel: blur vector (display px), linear depth, moving-object weight.
 float4 PackPixel(uint2 px)
 {
     float moving, depth;
     float2 v = BlurVector(px, true, moving, depth);
-    float2 uv = (float2(px) + 0.5) / float2(g_Size.xy);
-    float4 p = float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1);
+    float2 ruv;
+    RenderPixel(px, ruv);
+    float4 p = float4(ruv.x * 2 - 1, 1 - ruv.y * 2, depth, 1);
     float w = dot(p, g_InvProjW);
     float linDepth = abs(w) > 1e-9 ? min(abs(dot(p, g_InvProjZ) / w), MAX_DEPTH) : MAX_DEPTH;
     return float4(v, linDepth, moving);
@@ -322,7 +337,7 @@ void CSPack(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
 #elif MB_PASS == PASS_BLUR
 
-Texture2D<float4> tColor : register(t0);       // the image at stage C (RTM+0x4D0)
+Texture2D<float4> tColor : register(t0);       // the post-upscale display image (RTM+0x4E0)
 Texture2D<float4> tPacked : register(t1);
 Texture2D<float2> tNeighborMax : register(t2);
 ByteAddressBuffer tLists : register(t3);
@@ -473,7 +488,7 @@ void VSCopy(uint vertex : SV_VertexID, out float4 position : SV_Position)
     position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
-// The blurred pixels of the listed tiles (the viewport is the render size at (0, 0)); the others keep the image.
+// The blurred pixels of the listed tiles (the viewport is the display size at (0, 0)); the others keep the image.
 float4 PSCopy(float4 position : SV_Position) : SV_Target
 {
     uint2 px = uint2(position.xy);
