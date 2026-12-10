@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Generic;
+using FFXIVLumina.Core;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -11,7 +11,6 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVLumina.Native;
-using GameMain = FFXIVClientStructs.FFXIV.Client.Game.GameMain;
 
 namespace FFXIVLumina.Features.Water.Shore;
 
@@ -28,8 +27,6 @@ namespace FFXIVLumina.Features.Water.Shore;
 /// </summary>
 internal sealed unsafe class ZoneBakeService : IDisposable
 {
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
     private const uint DxgiR32Float = 41, UsageImmutable = 1, BindShaderResource = 0x8;
 
     /// <summary>The debug picture: 0 off, 1..5 <see cref="ZoneMapImages.View"/> Bodies..Steepness, 6 + d the fetch
@@ -62,6 +59,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
         public string? Path, Error;
     }
 
+    private readonly FeatureManager manager;
     private readonly IDataManager data;
     private readonly ITextureProvider textures;
     private readonly IPluginLog log;
@@ -77,8 +75,6 @@ internal sealed unsafe class ZoneBakeService : IDisposable
     // main thread
     private uint territory;                       // the territory being baked or shown (0 none)
     private nint bedTexture, bedSrv;
-    private readonly List<(nint Texture, nint Srv, long Frame, long Tick)> retired = new();
-    private long frame;
     private ZoneMap? map;
     private Outcome? report;
     private string state = "idle";
@@ -86,8 +82,9 @@ internal sealed unsafe class ZoneBakeService : IDisposable
     private Task<Picture?>? painting;
     private Picture? shown;
 
-    public ZoneBakeService(IDataManager data, ITextureProvider textures, IPluginLog log, string configFolder)
+    public ZoneBakeService(FeatureManager manager, IDataManager data, ITextureProvider textures, IPluginLog log, string configFolder)
     {
+        this.manager = manager;
         this.data = data;
         this.textures = textures;
         this.log = log;
@@ -143,8 +140,6 @@ internal sealed unsafe class ZoneBakeService : IDisposable
     /// <summary>Every frame; <paramref name="wanted"/> false (waves off): any bake stops and the bed is let go.</summary>
     public void Update(bool wanted)
     {
-        frame++;
-        ReleaseRetired(false);
         TakeReady();
         TakePicture();
         if (!wanted)
@@ -153,8 +148,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
                 Stop("off");
             return;
         }
-        var gm = GameMain.Instance();
-        var id = gm == null ? 0u : gm->CurrentTerritoryTypeId;
+        var id = Plugin.ClientState.TerritoryType;
         if (id != 0 && id != territory)
             StartBake(id);
         else if (view != 0 && painting == null && report != null && report.Territory == territory
@@ -243,23 +237,9 @@ internal sealed unsafe class ZoneBakeService : IDisposable
 
     private void RetireBed()
     {
-        if (bedTexture != 0 || bedSrv != 0)
-            retired.Add((bedTexture, bedSrv, frame, Environment.TickCount64));
+        manager.Retirement.AddObject(bedTexture, manager.Frame);
+        manager.Retirement.AddObject(bedSrv, manager.Frame);
         bedTexture = bedSrv = 0;
-    }
-
-    /// <summary>Releases what the render thread can no longer be using (all of it when <paramref name="all"/>).</summary>
-    private void ReleaseRetired(bool all)
-    {
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (!all && (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds))
-                continue;
-            Release(r.Texture, r.Srv);
-            retired.RemoveAt(i);
-        }
     }
 
     private void StartPicture()
@@ -459,7 +439,6 @@ internal sealed unsafe class ZoneBakeService : IDisposable
         {
         }
         RetireBed();
-        ReleaseRetired(true);
         shown?.Wrap?.Dispose();
         shown = null;
         map = null;

@@ -34,7 +34,10 @@ internal sealed class FeatureManager : IDisposable
         Profiler.Warn = message => log.Warning(message);
         ShaderDirectory = shaderDirectory;
         Plugin.GameConfig.SystemChanged += OnSystemConfigChanged;
+        Plugin.ClientState.TerritoryChanged += OnTerritoryChanged;
     }
+
+    private static void OnTerritoryChanged(uint territory) => Native.ShcdShaders.Invalidate();
 
     // graphics settings can unload and reload the game's .shcd shaders: their cached lookup walks the graph again
     private static void OnSystemConfigChanged(object? sender, Dalamud.Game.Config.ConfigChangeEvent e) => Native.ShcdShaders.Invalidate();
@@ -58,6 +61,15 @@ internal sealed class FeatureManager : IDisposable
 
     /// <summary>The number of frames since the plugin loaded.</summary>
     public long Frame { get; private set; }
+
+    private readonly FrameCamera camera = new();
+    private bool? hasCamera;
+    internal FrameCamera? PerspectiveCamera => (hasCamera ??= camera.Capture()) ? camera : null;
+
+    private FrameGeometry? recordGeometry;
+
+    /// <summary>Render dimensions and velocity scaling for this main-view recording.</summary>
+    public FrameGeometry Geometry => recordGeometry ??= FrameGeometry.Read();
 
     /// <summary>GPU time per stage and per feature range (debug bridge /perf, the window).</summary>
     public GpuProfiler Profiler { get; } = new();
@@ -607,9 +619,8 @@ internal sealed class FeatureManager : IDisposable
             0x8007000E => "E_OUTOFMEMORY",
             _ => "unknown",
         };
-        var gm = FFXIVClientStructs.FFXIV.Client.Game.GameMain.Instance();
         var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} GPU device lost: {reason} (0x{hr:X8}); territory "
-                   + $"{(gm == null ? 0 : gm->CurrentTerritoryTypeId)}; on: "
+                   + $"{Plugin.ClientState.TerritoryType}; on: "
                    + string.Join(" | ", features.Where(f => f.Enabled).Select(f => $"{f.Id}: {f.Status}"));
         log.Fatal(line);
         try
@@ -649,6 +660,8 @@ internal sealed class FeatureManager : IDisposable
     /// (by the next Update's <see cref="DrainFaults"/>).</summary>
     public void Record(nint context)
     {
+        recordGeometry = null;
+        hasCamera = null;
         foreach (var f in features)
         {
             if (!f.Enabled)
@@ -673,6 +686,7 @@ internal sealed class FeatureManager : IDisposable
     public void Dispose()
     {
         Plugin.GameConfig.SystemChanged -= OnSystemConfigChanged;
+        Plugin.ClientState.TerritoryChanged -= OnTerritoryChanged;
         for (var i = features.Count - 1; i >= 0; i--)
         {
             try

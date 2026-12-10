@@ -231,8 +231,7 @@ internal sealed unsafe class SkylightingFeature : Feature
         if (nextDebugMode != debugMode)
             haveDebugShot = false;
         debugMode = nextDebugMode;
-        var game = GameMain.Instance();
-        var currentTerritory = game == null ? 0u : game->CurrentTerritoryTypeId;
+        var currentTerritory = Plugin.ClientState.TerritoryType;
         if (currentTerritory != 0 && currentTerritory != observedTerritory)
         {
             observedTerritory = currentTerritory;
@@ -302,7 +301,7 @@ internal sealed unsafe class SkylightingFeature : Feature
         var position = rtm->ViewPosition;
         var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
         var occlusion = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.AmbientOcclusion);
-        if (!Ready(g0) || !Ready(position))
+        if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(position))
         {
             state = "waiting for the render targets";
             return;
@@ -319,9 +318,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(position->ActualWidth, allocW), Math.Min(position->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(position);
         if (w == 0 || h == 0)
             return;
         var manager3d = Manager.Instance();
@@ -332,7 +329,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             return;
         }
         uint aoAllocW = 0, aoAllocH = 0, aoW = 0, aoH = 0;
-        if (Ready(occlusion) && Rtv(occlusion) != 0 && occlusion->AllocatedWidth > 4 && occlusion->AllocatedHeight > 4
+        if (Gpu.HasShaderView(occlusion) && Rtv(occlusion) != 0 && occlusion->AllocatedWidth > 4 && occlusion->AllocatedHeight > 4
             && occlusion->TextureFormat == TextureFormat.B8G8R8A8_UNORM)
         {
             aoAllocW = occlusion->AllocatedWidth;
@@ -388,7 +385,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             Occlusion = aoW > 0 && aoH > 0 ? occlusion : null,
             OcclusionWidth = aoW,
             OcclusionHeight = aoH,
-            SceneColour = debugMode is 1 or 2 or 4 && Ready(scene) && Rtv(scene) != 0 ? scene : null,
+            SceneColour = debugMode is 1 or 2 or 4 && Gpu.HasShaderView(scene) && Rtv(scene) != 0 ? scene : null,
             Capture = shot ? s.Depth : null,
             Bed = bed.Srv,
             RoofDepthSrv = roofDepth,
@@ -493,7 +490,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 

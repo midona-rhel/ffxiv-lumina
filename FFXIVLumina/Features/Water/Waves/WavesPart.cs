@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
@@ -97,9 +96,6 @@ internal sealed unsafe class WavesPart : WaterPart
     private const float WaveCutoff = 0f;
     private const float TessPixels = 64f;
 
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
-
     [StructLayout(LayoutKind.Sequential)]
     private struct Frame   // cbuffer WavesFrame, ocean_params.hlsli
     {
@@ -148,13 +144,11 @@ internal sealed unsafe class WavesPart : WaterPart
         public Frame Frame;
     }
 
-    private readonly record struct Retired(nint Block, int Count, long Frame, long Tick);
 
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
     private readonly Func<string, float, float> tunable;   // the Water feature's tunables (WAVE_HEIGHT, WAVE_WIND)
     private readonly TessellationReplacer tess;
-    private readonly List<Retired> retired = new();
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private Pipeline* pipeline;
     private Targets* targets;
@@ -163,7 +157,6 @@ internal sealed unsafe class WavesPart : WaterPart
     private Task<(nint Pipeline, string? Error)>? building;
     private string? buildingKey;
     private long frame;
-    private long lastRecordTick;
     private double time, lastSeconds;
     private float dt;
     private Vector2 wind;                // the game's wind as a vector (world x, z), game speed units
@@ -181,7 +174,7 @@ internal sealed unsafe class WavesPart : WaterPart
         this.log = log;
         this.tunable = tunable;
         tess = new TessellationReplacer(manager, data, log);
-        ZoneMaps = new ZoneBakeService(data, Plugin.Textures, log, Plugin.PluginInterface.GetPluginConfigDirectory());
+        ZoneMaps = new ZoneBakeService(manager, data, Plugin.Textures, log, Plugin.PluginInterface.GetPluginConfigDirectory());
         manager.Profiler.Add("water", "Waves FFT (compute + mips)", ComputeKey - 1, ComputeKey + 1);
     }
 
@@ -241,7 +234,7 @@ internal sealed unsafe class WavesPart : WaterPart
         windDirection = new { x = shown.Wind.X, z = shown.Wind.Y },
         layers = new[] { (shown.Layer0, shown.Spectrum0), (shown.Layer1, shown.Spectrum1), (shown.Layer2, shown.Spectrum2),
                          (shown.Layer3, shown.Spectrum3) }
-            .Select((l, i) => new { tile = 1 / l.Item1.Y, weight = l.Item1.Z, lw = l.Item2.Y, amplitude = l.Item2.X, rmsHeightYards = layerHeight[i], gain = rms?.Gain[i] ?? 0, exponent = l.Item2.Z }),
+            .Select((l, i) => new { tile = l.Item1.Y == 0 ? (float?)null : 1 / l.Item1.Y, weight = l.Item1.Z, lw = l.Item2.Y, amplitude = l.Item2.X, rmsHeightYards = layerHeight[i], gain = rms?.Gain[i] ?? 0, exponent = l.Item2.Z }),
         displacementMargin = shown.Tess.W,
         debugGeometry = Geometry,
         bedMap = new { source = bedSource, bound = shown.Bed.W > 0 },
@@ -263,7 +256,7 @@ internal sealed unsafe class WavesPart : WaterPart
         }
         catch (Exception e)
         {
-            Retire(ref targets);
+            manager.Retirement.Add(ref targets, TargetObjects, manager.Frame);
             log.Error($"waves: {e.Message}");
             return FirstLine(e.Message);
         }
@@ -275,8 +268,8 @@ internal sealed unsafe class WavesPart : WaterPart
     protected override void OnDisable()
     {
         tess.Stop();
-        Retire(ref pipeline);
-        Retire(ref targets);
+        manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);
+        manager.Retirement.Add(ref targets, TargetObjects, manager.Frame);
         compiledKey = null;
         compileError = null;
     }
@@ -317,7 +310,7 @@ internal sealed unsafe class WavesPart : WaterPart
         nint device;
         try
         {
-            device = Device3D();
+            device = Gpu.Device();
         }
         catch (Exception e)
         {
@@ -354,10 +347,10 @@ internal sealed unsafe class WavesPart : WaterPart
             log.Error($"waves: compute build failed{(pipeline != null ? ", keeping the previous shaders" : "")}: {error}");
         }
         else if (!Enabled)
-            retired.Add(new Retired(built, PipelineObjects, frame, Environment.TickCount64));
+            GpuRetirement.ReleaseBlock(built, PipelineObjects);
         else
         {
-            Retire(ref pipeline);
+            manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);
             pipeline = (Pipeline*)built;
             compiledKey = key;
             compileError = null;
@@ -370,15 +363,6 @@ internal sealed unsafe class WavesPart : WaterPart
     {
         frame++;
         PollBuild();
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds)
-                continue;
-            ReleaseBlock(r.Block, r.Count);
-            retired.RemoveAt(i);
-        }
 
         var seconds = clock.Elapsed.TotalSeconds;
         dt = (float)Math.Clamp(seconds - lastSeconds, 0, 0.25);
@@ -529,7 +513,7 @@ internal sealed unsafe class WavesPart : WaterPart
             return;
         }
         var proj = (float*)&camera->ProjectionMatrix2;
-        uint rw = rtm->Resolution_Width, rh = rtm->Resolution_Height;
+        var (rw, rh) = manager.Geometry.RenderSize;
         if (rh == 0)
             return;
         // the scene position target: passed as its Kernel texture, its view read on the render thread
@@ -636,7 +620,6 @@ internal sealed unsafe class WavesPart : WaterPart
         RenderHook.PushCallback(context, WaterZKey, &Run, arg);
         arg.Kind = Kind.Unbind;
         RenderHook.PushCallback(context, UnbindKey, &Run, arg);
-        lastRecordTick = Environment.TickCount64;
         drawState = "recording";
     }
 
@@ -778,14 +761,6 @@ internal sealed unsafe class WavesPart : WaterPart
 
     // ---- creating (pipeline: worker; targets: main thread) and releasing (main thread) ----
 
-    private static nint Device3D()
-    {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
-
     /// <summary>On a worker: compiles every compute entry and creates the pipeline's objects (the device is
     /// free-threaded). Throws on failure, nothing leaked.</summary>
     private static Pipeline* Build(nint device, string path, string source, List<(string Name, string Value)> defines)
@@ -807,7 +782,7 @@ internal sealed unsafe class WavesPart : WaterPart
         }
         catch
         {
-            ReleaseBlock((nint)p, PipelineObjects);
+            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
             throw;
         }
     }
@@ -824,7 +799,7 @@ internal sealed unsafe class WavesPart : WaterPart
 
     private static Targets* CreateTargets()
     {
-        var device = Device3D();
+        var device = Gpu.Device();
         var t = (Targets*)NativeMemory.AllocZeroed((nuint)sizeof(Targets));
         try
         {
@@ -842,31 +817,9 @@ internal sealed unsafe class WavesPart : WaterPart
         }
         catch
         {
-            ReleaseBlock((nint)t, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, TargetObjects);
             throw;
         }
-    }
-
-    private void Retire(ref Pipeline* p)
-    {
-        if (p != null)
-            retired.Add(new Retired((nint)p, PipelineObjects, frame, Environment.TickCount64));
-        p = null;
-    }
-
-    private void Retire(ref Targets* t)
-    {
-        if (t != null)
-            retired.Add(new Retired((nint)t, TargetObjects, frame, Environment.TickCount64));
-        t = null;
-    }
-
-    private static void ReleaseBlock(nint block, int count)
-    {
-        var objects = (nint*)block;
-        for (var i = 0; i < count; i++)
-            D3DCompiler.Release(objects[i]);
-        NativeMemory.Free((void*)block);
     }
 
     // ---- diagnostics ----
@@ -994,24 +947,15 @@ internal sealed unsafe class WavesPart : WaterPart
     public override void Dispose()
     {
         tess.Dispose();
-        try
+        if (building != null)
         {
-            building?.Wait(5000);
+            var result = building.GetAwaiter().GetResult();
+            if (result.Pipeline != 0)
+                GpuRetirement.ReleaseBlock(result.Pipeline, PipelineObjects);
+            building = null;
         }
-        catch (AggregateException)
-        {
-        }
-        if (building is { IsCompletedSuccessfully: true } last && last.Result.Pipeline != 0)
-            retired.Add(new Retired(last.Result.Pipeline, PipelineObjects, frame, 0));
-        building = null;
-        Retire(ref pipeline);
-        Retire(ref targets);
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < RetireMilliseconds)
-            Thread.Sleep((int)(RetireMilliseconds - since));
-        foreach (var r in retired)
-            ReleaseBlock(r.Block, r.Count);
-        retired.Clear();
+        manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);
+        manager.Retirement.Add(ref targets, TargetObjects, manager.Frame);
         ZoneMaps.Dispose();
     }
 }

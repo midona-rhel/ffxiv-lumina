@@ -14,7 +14,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
-using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.DepthOfField;
 
@@ -220,7 +219,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
         var depth = *(KernelTexture**)((byte*)rtm + slot.Depth);
         var depthMain = rtm->DepthStencil;
-        if (!Ready(image) || !Ready(depth) || !Ready(depthMain) || image->D3D11Texture2D == null)
+        if (!Gpu.HasShaderView(image) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(depthMain) || image->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return;
@@ -238,15 +237,12 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(image->ActualWidth, allocW), Math.Min(image->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(image);
         if (w == 0 || h == 0)
             return;
 
-        var manager3d = Manager.Instance();
-        var camera = manager3d == null ? null : manager3d->MainCamera;
-        if (camera == null || camera->IsOrtho)
+        var camera = Host.PerspectiveCamera;
+        if (camera == null)
         {
             state = "no perspective main camera";
             return;
@@ -299,11 +295,11 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         state = $"{w}×{h}, half {constants.HalfWidth}×{constants.HalfHeight}, {slot.Text}";
     }
 
-    private Constants BuildConstants(RenderCamera* camera, uint w, uint h)
+    private Constants BuildConstants(FrameCamera camera, uint w, uint h)
     {
-        var view = Load((byte*)&camera->ViewMatrix);
-        var proj = Load((byte*)&camera->ProjectionMatrix2);
-        var invProj = Invert(proj);
+        var view = camera.View;
+        var proj = camera.Projection;
+        var invProj = camera.InverseProjection;
         var p22 = Math.Abs(proj[5]);
         focalLength = (float)(SensorHeight * 0.5 * p22);
 
@@ -365,7 +361,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         focusSource = source;
         maxCoc = MathF.Min(MaxCocPixels, MathF.Round(h * MaxCocShare));
 
-        Vector4 Column(double[] a, int c) => new((float)a[c], (float)a[4 + c], (float)a[8 + c], (float)a[12 + c]);
+        Vector4 Column(in CameraMatrix a, int c) => new((float)a[c], (float)a[4 + c], (float)a[8 + c], (float)a[12 + c]);
         uint hw = (w + 1) / 2, hh = (h + 1) / 2;
         return new Constants
         {
@@ -380,7 +376,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     /// View distance (m, along the camera's forward axis) of the GPose target in GPose, else of the local player: the
     /// actor position plus 0.85 of its height (about the chest; unverified against bones). 0 if there is none.
     /// </summary>
-    private static float AutoFocus(double[] view, out string target)
+    private static float AutoFocus(in CameraMatrix view, out string target)
     {
         GameObject* obj = null;
         target = "none";
@@ -413,65 +409,6 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         return distance > 0.05f ? distance : 0;
     }
 
-    private static double[] Load(byte* p)
-    {
-        var f = (float*)p;
-        var m = new double[16];
-        for (var i = 0; i < 16; i++)
-            m[i] = f[i];
-        return m;
-    }
-
-    /// <summary>Gauss-Jordan with partial pivoting; the identity if singular.</summary>
-    private static double[] Invert(double[] a)
-    {
-        var m = (double[])a.Clone();
-        var inv = new double[16];
-        for (var i = 0; i < 4; i++)
-            inv[i * 4 + i] = 1;
-        for (var c = 0; c < 4; c++)
-        {
-            var pivot = c;
-            for (var r = c + 1; r < 4; r++)
-                if (Math.Abs(m[r * 4 + c]) > Math.Abs(m[pivot * 4 + c]))
-                    pivot = r;
-            if (Math.Abs(m[pivot * 4 + c]) < 1e-12)
-            {
-                var id = new double[16];
-                for (var i = 0; i < 4; i++)
-                    id[i * 4 + i] = 1;
-                return id;
-            }
-            if (pivot != c)
-                for (var k = 0; k < 4; k++)
-                {
-                    (m[c * 4 + k], m[pivot * 4 + k]) = (m[pivot * 4 + k], m[c * 4 + k]);
-                    (inv[c * 4 + k], inv[pivot * 4 + k]) = (inv[pivot * 4 + k], inv[c * 4 + k]);
-                }
-            var d = m[c * 4 + c];
-            for (var k = 0; k < 4; k++)
-            {
-                m[c * 4 + k] /= d;
-                inv[c * 4 + k] /= d;
-            }
-            for (var r = 0; r < 4; r++)
-            {
-                if (r == c)
-                    continue;
-                var f = m[r * 4 + c];
-                if (f == 0)
-                    continue;
-                for (var k = 0; k < 4; k++)
-                {
-                    m[r * 4 + k] -= f * m[c * 4 + k];
-                    inv[r * 4 + k] -= f * inv[c * 4 + k];
-                }
-            }
-        }
-        return inv;
-    }
-
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     // ---- render thread ----
 

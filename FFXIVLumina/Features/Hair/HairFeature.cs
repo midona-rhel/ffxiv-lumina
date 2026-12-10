@@ -198,7 +198,7 @@ internal sealed unsafe class HairFeature : Feature
         }
         var atlas = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ShadowAtlas);
         var map = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SpecialShadow);
-        if (!Ready(atlas) || atlas->AllocatedWidth == 0 || map == null || map->D3D11Texture2D == null)
+        if (!Gpu.HasShaderView(atlas) || atlas->AllocatedWidth == 0 || map == null || map->D3D11Texture2D == null)
         {
             state = "no sun shadow maps (shadows off?): nothing added";
             return;
@@ -326,7 +326,7 @@ internal sealed unsafe class HairFeature : Feature
             SpecialInfo = specialInfo,
         };
 
-        uint rw = rtm->Resolution_Width, rh = rtm->Resolution_Height;
+        var (rw, rh) = Host.Geometry.RenderSize;
         var copy = pipeline->MapCopySrv;
         var opaque = MakeLayer((byte*)rtm, KernelOffsets.RenderTargets.G0, KernelOffsets.RenderTargets.G1, KernelOffsets.RenderTargets.G2, KernelOffsets.RenderTargets.G4, rtm->ViewPosition, KernelOffsets.RenderTargets.Diffuse, atlas, copy, rw, rh, 0, c);
         var edge = MakeLayer((byte*)rtm, KernelOffsets.RenderTargets.EdgeG0, KernelOffsets.RenderTargets.EdgeG1, KernelOffsets.RenderTargets.EdgeG2, KernelOffsets.RenderTargets.EdgeG4, *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.EdgeViewPosition), KernelOffsets.RenderTargets.EdgeDiffuse, atlas,
@@ -354,7 +354,7 @@ internal sealed unsafe class HairFeature : Feature
         {
             var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
             var source = debugMode == 2 ? edge : opaque;
-            if (source != null && Ready(scene) && Rtv(scene) != 0)
+            if (source != null && Gpu.HasShaderView(scene) && Rtv(scene) != 0)
             {
                 var d = source.Value;
                 d.Target = scene;
@@ -407,7 +407,7 @@ internal sealed unsafe class HairFeature : Feature
         var g2 = *(KernelTexture**)(rtm + g2o);
         var g4 = *(KernelTexture**)(rtm + g4o);
         var target = *(KernelTexture**)(rtm + targeto);
-        if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g4) || !Ready(vp) || Rtv(target) == 0 || map == 0)
+        if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g4) || !Gpu.HasShaderView(vp) || Rtv(target) == 0 || map == 0)
             return null;
         uint allocW = g0->AllocatedWidth, allocH = g0->AllocatedHeight;
         if (allocW == 0 || allocH == 0 || vp->AllocatedWidth != allocW || target->AllocatedWidth != allocW
@@ -465,7 +465,6 @@ internal sealed unsafe class HairFeature : Feature
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 

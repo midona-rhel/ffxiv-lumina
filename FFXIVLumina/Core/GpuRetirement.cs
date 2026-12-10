@@ -24,6 +24,12 @@ internal sealed unsafe class GpuRetirement
 
     public int Count => blocks.Count;
 
+    public void Add<T>(ref T* address, int count, long frame) where T : unmanaged
+    {
+        Add((nint)address, count, frame);
+        address = null;
+    }
+
     public void Add(nint address, int count, long frame, int offset = 0)
     {
         if (address != 0)

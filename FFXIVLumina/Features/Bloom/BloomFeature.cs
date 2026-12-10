@@ -304,9 +304,7 @@ internal sealed unsafe class BloomFeature : Feature
             return false;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(color);
         if (w < 64 || h < 64)
             return false;
         if (targets == null || targets->Width != allocW || targets->Height != allocH)

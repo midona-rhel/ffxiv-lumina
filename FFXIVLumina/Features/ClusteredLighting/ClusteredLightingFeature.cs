@@ -197,10 +197,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             state = "waiting for matching opaque targets";
             return;
         }
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > diffuse->AllocatedWidth || h > diffuse->AllocatedHeight)
-            (w, h) = (Math.Min(diffuse->ActualWidth, diffuse->AllocatedWidth),
-                      Math.Min(diffuse->ActualHeight, diffuse->AllocatedHeight));
+        var (w, h) = Host.Geometry.RenderSizeFor(diffuse);
         if (w == 0 || h == 0)
             return;
         var target = diffuse;

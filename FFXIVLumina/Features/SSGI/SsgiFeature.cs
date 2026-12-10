@@ -159,7 +159,7 @@ internal sealed unsafe class SsgiFeature : Feature
         var g4 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G4);
         var diffuse = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.Diffuse);
         var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
-        if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g4) || !Ready(diffuse) || !Ready(depth)
+        if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g4) || !Gpu.HasShaderView(diffuse) || !Gpu.HasShaderView(depth)
             || diffuse->MipRenderTargets == null)
         {
             state = "waiting for the render targets";
@@ -182,9 +182,7 @@ internal sealed unsafe class SsgiFeature : Feature
             return;
         }
         // Render size under dynamic resolution; targets are allocated at display size.
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(diffuse->ActualWidth, allocW), Math.Min(diffuse->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(diffuse);
         if (w == 0 || h == 0)
             return;
 
@@ -274,7 +272,6 @@ internal sealed unsafe class SsgiFeature : Feature
         }
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     // ---- render thread ----
 

@@ -10,7 +10,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
-using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.MotionBlur;
 
@@ -102,7 +101,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private uint imageRtvFormat;
     private double cameraDelta;
     private Vector2 jitter, prevJitter, velocityUnscale;
-    private double[][]? lastMatrices; // formatted only when the bridge asks
+    private CameraMatrix[]? lastMatrices; // formatted only when the bridge asks
     private bool gameMotionBlur;
 
     protected override void Setup()
@@ -154,7 +153,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         },
     };
 
-    private static string Text(double[] m) =>
+    private static string Text(CameraMatrix m) =>
         string.Join(" | ", Enumerable.Range(0, 4).Select(r =>
             string.Join(" ", Enumerable.Range(0, 4).Select(c => m[r * 4 + c].ToString("G5", System.Globalization.CultureInfo.InvariantCulture)))));
 
@@ -226,7 +225,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
         var g3 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G3);
         var display = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UiComposite);
-        if (!Ready(velocity) || !Ready(depth) || !Ready(g3) || display == null || display->D3D11Texture2D == null)
+        if (!Gpu.HasShaderView(velocity) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(g3) || display == null || display->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return;
@@ -246,13 +245,11 @@ internal sealed unsafe class MotionBlurFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint renderW = rtm->Resolution_Width, renderH = rtm->Resolution_Height;
-        if (renderW == 0 || renderH == 0 || renderW > renderAllocW || renderH > renderAllocH)
-            (renderW, renderH) = (Math.Min(velocity->ActualWidth, renderAllocW), Math.Min(velocity->ActualHeight, renderAllocH));
+        var (renderW, renderH) = Host.Geometry.RenderSizeFor(velocity);
         if (renderW == 0 || renderH == 0)
             return;
 
-        uint displayW = device->Width, displayH = device->Height;
+        var (displayW, displayH) = Host.Geometry.DisplaySize;
         var displayTex = (nint)display->D3D11Texture2D;
         var displayDesc = D3D11.GetDesc(displayTex);
         if (displayW == 0 || displayH == 0 || displayDesc.Width < displayW || displayDesc.Height < displayH || displayDesc.SampleCount != 1)
@@ -264,9 +261,8 @@ internal sealed unsafe class MotionBlurFeature : Feature
         displayHasSrv = display->D3D11ShaderResourceView != null;
         uint copyFormat = displayHasSrv ? 0u : displayDesc.Format;
 
-        var manager3d = Manager.Instance();
-        var camera = manager3d == null ? null : manager3d->MainCamera;
-        if (camera == null || camera->IsOrtho)
+        var camera = Host.PerspectiveCamera;
+        if (camera == null)
         {
             state = "no perspective main camera";
             return;
@@ -286,9 +282,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
             }
         }
 
-        var vsx = *(float*)((byte*)rtm + KernelOffsets.RenderTargets.VelocityScalePrev);
-        var vsy = *(float*)((byte*)rtm + KernelOffsets.RenderTargets.VelocityScalePrev + 4);
-        velocityUnscale = new Vector2(vsx > 1e-4f ? 1f / vsx : 1f, vsy > 1e-4f ? 1f / vsy : 1f);
+        velocityUnscale = Host.Geometry.VelocityUnscale;
 
         var constants = BuildConstants(camera, displayW, displayH, renderW, renderH, velocityUnscale);
         constants.Capacity = targets->Capacity;
@@ -334,19 +328,18 @@ internal sealed unsafe class MotionBlurFeature : Feature
     /// (0, 0, 0, 1); the jitter is read from the projections (Proj × Translate(j) puts j·M34 into M31/M32, the frustum
     /// is symmetric otherwise), because Camera+0x280/+0x288 do not hold it at record time.
     /// </summary>
-    private Constants BuildConstants(RenderCamera* camera, uint displayW, uint displayH, uint renderW, uint renderH, Vector2 unscale)
+    private Constants BuildConstants(FrameCamera camera, uint displayW, uint displayH, uint renderW, uint renderH, Vector2 unscale)
     {
-        var view = Affine(Load((byte*)&camera->ViewMatrix));
-        var proj = Load((byte*)&camera->ProjectionMatrix2);
-        var cam = (byte*)camera;
-        var prevView = Affine(Load(cam + KernelOffsets.Camera.PreviousView));
-        var prevProj = Load(cam + KernelOffsets.Camera.PreviousProjection);
+        var view = camera.View;
+        var proj = camera.Projection;
+        var prevView = camera.PreviousView;
+        var prevProj = camera.PreviousProjection;
         jitter = Jitter(proj);
         prevJitter = Jitter(prevProj);
-        var invProj = Invert(proj);
+        var invProj = camera.InverseProjection;
         // inverse(View·Proj)·PrevView·PrevProj, with the view pair multiplied first: world coordinates are large, so
         // ViewToPrevView = inverse(View)·PrevView is formed in double before the projections.
-        var m = Mul(Mul(invProj, Mul(Invert(view), prevView)), prevProj);
+        var m = CameraMatrix.Multiply(CameraMatrix.Multiply(invProj, CameraMatrix.Multiply(CameraMatrix.InverseOrIdentity(view), prevView)), prevProj);
 
         // camera movement for the debug state: largest entry of M − I
         var delta = 0.0;
@@ -354,9 +347,14 @@ internal sealed unsafe class MotionBlurFeature : Feature
             for (var c = 0; c < 4; c++)
                 delta = Math.Max(delta, Math.Abs(m[r * 4 + c] - (r == c ? 1 : 0)));
         cameraDelta = delta;
-        lastMatrices = [view, prevView, proj, prevProj, m];
+        lastMatrices ??= new CameraMatrix[5];
+        lastMatrices[0] = view;
+        lastMatrices[1] = prevView;
+        lastMatrices[2] = proj;
+        lastMatrices[3] = prevProj;
+        lastMatrices[4] = m;
 
-        Vector4 Column(double[] a, int c) =>
+        Vector4 Column(in CameraMatrix a, int c) =>
             new((float)a[c], (float)a[4 + c], (float)a[8 + c], (float)a[12 + c]);
         uint tilesX = (displayW + Tile - 1) / Tile, tilesY = (displayH + Tile - 1) / Tile;
         return new Constants
@@ -371,90 +369,10 @@ internal sealed unsafe class MotionBlurFeature : Feature
         };
     }
 
-    private static double[] Affine(double[] m)
-    {
-        m[3] = m[7] = m[11] = 0;
-        m[15] = 1;
-        return m;
-    }
-
     /// <summary>NDC jitter of a jittered perspective projection: (M31, M32) / M34.</summary>
-    private static Vector2 Jitter(double[] p) =>
+    private static Vector2 Jitter(in CameraMatrix p) =>
         p[11] == 0 ? Vector2.Zero : new Vector2((float)(p[8] / p[11]), (float)(p[9] / p[11]));
 
-    private static double[] Load(byte* p)
-    {
-        var f = (float*)p;
-        var m = new double[16];
-        for (var i = 0; i < 16; i++)
-            m[i] = f[i];
-        return m;
-    }
-
-    private static double[] Mul(double[] a, double[] b)
-    {
-        var m = new double[16];
-        for (var r = 0; r < 4; r++)
-            for (var c = 0; c < 4; c++)
-            {
-                double s = 0;
-                for (var k = 0; k < 4; k++)
-                    s += a[r * 4 + k] * b[k * 4 + c];
-                m[r * 4 + c] = s;
-            }
-        return m;
-    }
-
-    /// <summary>Gauss-Jordan with partial pivoting; the identity if singular (no blur rather than garbage).</summary>
-    private static double[] Invert(double[] a)
-    {
-        var m = (double[])a.Clone();
-        var inv = new double[16];
-        for (var i = 0; i < 4; i++)
-            inv[i * 4 + i] = 1;
-        for (var c = 0; c < 4; c++)
-        {
-            var pivot = c;
-            for (var r = c + 1; r < 4; r++)
-                if (Math.Abs(m[r * 4 + c]) > Math.Abs(m[pivot * 4 + c]))
-                    pivot = r;
-            if (Math.Abs(m[pivot * 4 + c]) < 1e-12)
-            {
-                var id = new double[16];
-                for (var i = 0; i < 4; i++)
-                    id[i * 4 + i] = 1;
-                return id;
-            }
-            if (pivot != c)
-                for (var k = 0; k < 4; k++)
-                {
-                    (m[c * 4 + k], m[pivot * 4 + k]) = (m[pivot * 4 + k], m[c * 4 + k]);
-                    (inv[c * 4 + k], inv[pivot * 4 + k]) = (inv[pivot * 4 + k], inv[c * 4 + k]);
-                }
-            var d = m[c * 4 + c];
-            for (var k = 0; k < 4; k++)
-            {
-                m[c * 4 + k] /= d;
-                inv[c * 4 + k] /= d;
-            }
-            for (var r = 0; r < 4; r++)
-            {
-                if (r == c)
-                    continue;
-                var f = m[r * 4 + c];
-                if (f == 0)
-                    continue;
-                for (var k = 0; k < 4; k++)
-                {
-                    m[r * 4 + k] -= f * m[c * 4 + k];
-                    inv[r * 4 + k] -= f * inv[c * 4 + k];
-                }
-            }
-        }
-        return inv;
-    }
-
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     // ---- render thread ----
 

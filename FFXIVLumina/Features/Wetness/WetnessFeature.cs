@@ -364,7 +364,7 @@ internal sealed unsafe class WetnessFeature : Feature
         var g3 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G3);
         var position = rtm->ViewPosition;
         var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g3) || !Ready(position) || Rtv(g0) == 0 || Rtv(g1) == 0
+        if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g3) || !Gpu.HasShaderView(position) || Rtv(g0) == 0 || Rtv(g1) == 0
             || Rtv(g2) == 0 || D3D(g0) == 0 || D3D(g1) == 0 || D3D(g2) == 0)
         {
             state = "waiting for the render targets";
@@ -386,9 +386,7 @@ internal sealed unsafe class WetnessFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(g0->ActualWidth, allocW), Math.Min(g0->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(g0);
         if (w == 0 || h == 0)
             return;
         var manager3d = Manager.Instance();
@@ -508,7 +506,7 @@ internal sealed unsafe class WetnessFeature : Feature
             ClearMap = clear ? 1 : 0,
             StepMap = step ? 1 : 0,
             Splat = splat,
-            SceneColour = debugMode != 0 && Ready(scene) && Rtv(scene) != 0 ? scene : null,
+            SceneColour = debugMode != 0 && Gpu.HasShaderView(scene) && Rtv(scene) != 0 ? scene : null,
             Constants = new Constants
             {
                 InvView0 = new Vector4(view.M11, view.M12, view.M13, 0),
@@ -555,7 +553,6 @@ internal sealed unsafe class WetnessFeature : Feature
 
     private static float Mod(float a, float m) => ((a % m) + m) % m;
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     private static nint D3D(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11Texture2D;
 

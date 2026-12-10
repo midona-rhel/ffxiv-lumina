@@ -1,4 +1,5 @@
 using System;
+using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 using FFXIVLumina.Native;
 
 namespace FFXIVLumina.Core;
@@ -6,6 +7,8 @@ namespace FFXIVLumina.Core;
 /// <summary>Helpers for making D3D11 objects. Safe on the main thread and on build workers.</summary>
 internal static unsafe class Gpu
 {
+    public static bool HasShaderView(KernelTexture* texture) => texture != null && texture->D3D11ShaderResourceView != null;
+
     /// <summary>The game's D3D11 device. Throws if the game has not created it yet.</summary>
     public static nint Device()
     {

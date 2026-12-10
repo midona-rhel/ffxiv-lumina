@@ -502,10 +502,10 @@ internal sealed unsafe class WaterFeature : Feature
             return;
         var mask = (Texture*)((Arg*)argument)->SunMask;
         var view = mask == null ? 0 : (nint)mask->D3D11ShaderResourceView;
-        ((delegate* unmanaged<nint, uint, uint, nint*, void>)(*(nint**)ctx)[8])(ctx, TextureSlots.SunMask, 1, &view); // PSSetShaderResources
+        D3D11Views.PsSetShaderResource(ctx, TextureSlots.SunMask, view);
         var cloud = (Texture*)((Arg*)argument)->CloudShadow;
         view = cloud == null ? 0 : (nint)cloud->D3D11ShaderResourceView;
-        ((delegate* unmanaged<nint, uint, uint, nint*, void>)(*(nint**)ctx)[8])(ctx, TextureSlots.CloudShadow, 1, &view);
+        D3D11Views.PsSetShaderResource(ctx, TextureSlots.CloudShadow, view);
     }
 
     public override void Dispose()

@@ -24,10 +24,10 @@
 
 // ## Lens
 // DOF_FNUMBER_SCALE: multiplies the f-number (the game's own while its DoF runs, else f/1.4): lower = shallower focus
-#define DOF_FNUMBER_SCALE 1.0 // [0.05, 8] Changes how blurry things out of focus are; lower blurs more.
+#define DOF_FNUMBER_SCALE 1.0 // [0.05, 8] Aperture scale | Reduces blur outside the focus distance.
 // ## Debug
 // DOF_DEBUG: 1 CoC (red near, blue far, green in focus); 2 DoF depth nearer than the main depth +0x70 (red); 3 stencil: red = DoF depth's, green = +0x70's, blue = DoF depth nearer
-#define DOF_DEBUG 0 // [0, 3] 0 Off; 1 Blur amount: Red is blurred in front, blue behind, green is in focus.; 2 Depth mismatch: Red where the blur's depth is nearer than the scene's.; 3 Depth sources: Compares the two depths the blur reads.
+#define DOF_DEBUG 0 // [0, 3] Debug view | 0 Off; 1 Blur amount: Red is blurred in front, blue behind, green is in focus.; 2 Depth mismatch: Red where the blur's depth is nearer than the scene's.; 3 Depth sources: Compares the two depths the blur reads.
 
 #define PASS_PREP 1
 #define PASS_NEIGHBOR 2

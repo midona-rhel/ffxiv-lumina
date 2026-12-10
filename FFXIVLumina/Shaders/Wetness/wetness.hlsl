@@ -51,13 +51,13 @@
 // keeps the game's look.
 
 // ## Wetness
-#define WET_DROP_SIZE 6.0 // [2.0, 20.0] Diameter of the drops running down walls, in millimetres
-#define WET_DRY_TIME 120.0 // [10.0, 600.0] Seconds a rain blob (the dark mark where a drop landed) takes to dry; surfaces dry as the game dries them
-#define WET_SHEEN 1.0 // [0.0, 1.0] How shiny wet surfaces get in rain.
-#define WET_DROPS 1.0 // [0.0, 1.0] How many water droplets sparkle on surfaces.
-#define WET_POROSITY 0.5 // [0.0, 1.0] How absorbent surfaces are: 0 sealed (gets a water film at once), 1 like dry sandstone (darkens a lot, film late)
+#define WET_DROP_SIZE 6.0 // [2.0, 20.0] Drop size (mm) | Makes drops running down walls larger.
+#define WET_DRY_TIME 120.0 // [10.0, 600.0] Drying time (s) | Keeps rain marks visible longer.
+#define WET_SHEEN 1.0 // [0.0, 1.0] Surface sheen | Makes wet surfaces shinier.
+#define WET_DROPS 1.0 // [0.0, 1.0] Droplet density | Adds more sparkling droplets to wet surfaces.
+#define WET_POROSITY 0.5 // [0.0, 1.0] Surface porosity | Makes surfaces darken more before a film of water forms.
 // ## Debug
-#define WET_DEBUG 0 // [0, 4] 0 Off; 1 Surface wetness: Shows wetness in red, sky exposure in green and water film in blue.; 2 Game wetness; 3 Water beading; 4 Roof-map comparison
+#define WET_DEBUG 0 // [0, 4] Debug view | 0 Off; 1 Surface wetness: Shows wetness in red, sky exposure in green and water film in blue.; 2 Game wetness; 3 Water beading; 4 Roof-map comparison
 
 // WET_PASS is defined by WetnessFeature per compiled entry point.
 #define PASS_APPLY 1

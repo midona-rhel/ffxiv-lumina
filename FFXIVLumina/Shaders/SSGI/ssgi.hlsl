@@ -32,15 +32,15 @@
 // the debug view only.
 
 // ## Strength
-#define SSGI_INTENSITY 1.0 // [0, 4] Scale of the bounce light (1 = the game's own light units)
-#define SSGI_EMISSIVE 1.0 // [0, 4] How much emissive BG surfaces (lamps, signs) light their surroundings
+#define SSGI_INTENSITY 1.0 // [0, 4] Bounce strength | Brightens light reflected onto nearby surfaces.
+#define SSGI_EMISSIVE 1.0 // [0, 4] Emissive strength | Makes glowing surfaces light their surroundings more strongly.
 // ## Sampling
-#define SSGI_RADIUS 3.0 // [0.5, 20] Search radius in the world, in yalms
-#define SSGI_SLICES 1 // [1, 4] Directions per pixel (each searched both ways)
-#define SSGI_STEPS 8 // [2, 16] Samples per side of a direction
-#define SSGI_THICKNESS 0.5 // [0.05, 4] Assumed thickness of everything in front, in yalms (thinner lets light pass behind)
+#define SSGI_RADIUS 3.0 // [0.5, 20] Bounce distance (yalms) | Lets light reach farther from nearby surfaces.
+#define SSGI_SLICES 1 // [1, 4] Trace directions | Samples bounce light from more directions.
+#define SSGI_STEPS 8 // [2, 16] Trace steps | Samples more points along each direction.
+#define SSGI_THICKNESS 0.5 // [0.05, 4] Surface thickness (yalms) | Blocks more light behind thin surfaces.
 // ## Debug
-#define SSGI_DEBUG 0 // [0, 3] 0 Off; 1 Bounce light; 2 Trace visibility; 3 View normals
+#define SSGI_DEBUG 0 // [0, 3] Debug view | 0 Off; 1 Bounce light; 2 Trace visibility; 3 View normals
 
 // Float tunables are runtime parameters (cbuffer LuminaParams, b13, bound by SsgiFeature for CS and PS); whole ones
 // are compile-time. Fixed choices that are not worth a slider:

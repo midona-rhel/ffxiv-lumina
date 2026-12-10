@@ -264,8 +264,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             return;
         }
 
-        uint displayW = device->Width, displayH = device->Height;
-        uint renderW = rtm->Resolution_Width, renderH = rtm->Resolution_Height;
+        var (displayW, displayH) = host.Geometry.DisplaySize;
+        var (renderW, renderH) = host.Geometry.RenderSize;
         seen = (renderW, renderH, displayW, displayH, 0);
         if (renderW == 0 || renderH == 0 || renderW > displayW || renderH > displayH)
         {
@@ -277,7 +277,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
         var velocity = rtm->Velocity;
         var display = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UiComposite);
-        if (!Ready(color) || !Ready(depth) || !Ready(velocity) || display == null || D3D(display) == 0)
+        if (!Gpu.HasShaderView(color) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(velocity) || display == null || D3D(display) == 0)
         {
             state = State.WaitingForRenderer;
             return;
@@ -286,10 +286,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         var displayDesc = D3D11.GetDesc(D3D(display));
         var velocityDesc = D3D11.GetDesc(D3D(velocity));
         velocityTex = (velocityDesc.Width, velocityDesc.Height);
-        var vsx = *(float*)((byte*)rtm + KernelOffsets.RenderTargets.VelocityScalePrev);
-        var vsy = *(float*)((byte*)rtm + KernelOffsets.RenderTargets.VelocityScalePrev + 4);
-        velocityScalePrev = (vsx, vsy);
-        mvScale = (vsx > 0 ? renderW / vsx : velocityDesc.Width, vsy > 0 ? renderH / vsy : velocityDesc.Height);
+        var scale = host.Geometry.PreviousVelocityScale;
+        velocityScalePrev = (scale.X, scale.Y);
+        mvScale = host.Geometry.VelocityInPixels(velocityDesc.Width, velocityDesc.Height);
         uint outputFormat = displayDesc.Format, outputW = displayDesc.Width, outputH = displayDesc.Height;
         seen.Format = outputFormat;
         if (FsrPass.FfxFormat(outputFormat) == 0)
@@ -542,7 +541,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
 
         if (capture == null)
             return false;
-        if (output == null || !Ready(input) || count > MaxNativeDispatches
+        if (output == null || !Gpu.HasShaderView(input) || count > MaxNativeDispatches
             || (upscaling && nativeUpscaleDispatches == 0))
         {
             capture->Type = RenderCommandType.None;
@@ -566,7 +565,6 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
     private static nint D3D(KernelTexture* t) => (nint)t->D3D11Texture2D;
     private static nint Srv(KernelTexture* t) => (nint)t->D3D11ShaderResourceView;
 
