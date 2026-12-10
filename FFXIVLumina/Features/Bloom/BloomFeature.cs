@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using Dalamud.Bindings.ImGui;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
@@ -58,7 +59,7 @@ internal sealed unsafe class BloomFeature : Feature
     {
         public float SrcTexelX, SrcTexelY, SrcRegionX, SrcRegionY;
         public uint DstW, DstH, HereMaxX, HereMaxY;
-        public uint SplitX, Combine, Pad0, Pad1;
+        public uint SplitX, Level, Pad0, Pad1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -103,8 +104,8 @@ internal sealed unsafe class BloomFeature : Feature
     public override string Id => "bloom";
     public override string Title => "Bloom";
     // Replaces the game's bloom (a hard-cut, sqrt-space glow of selected pixels, amplified and added after encoding)
-    // with a lens glow of the whole linear HDR image: a 6-level pyramid with a firefly-safe first step, mixed in
-    // before the tone map so total light is kept.
+    // with a lens glow of the whole linear HDR image (a 6-level pyramid with a firefly-safe first step, mixed in
+    // before the tone map so its light is kept) plus the emissive glare as added light, filtered on its own.
     public override string Summary => "Adds a soft glow around bright lights.";
     public override IReadOnlyList<string> TunableFiles => [TunableFile];
     public override bool DefaultOn => true;
@@ -152,6 +153,33 @@ internal sealed unsafe class BloomFeature : Feature
     };
 
     public override bool IsDebugSetting(string name) => name is "isolate" or "split" or "probe";
+
+    // ---- presets: every bloom tunable, set at once (the defaults are "Reset to defaults") ----
+
+    private static readonly (string Name, string Help, (string Name, float Value)[] Values)[] Presets =
+    [
+        // the glare matched to the game's bloom by A/B screenshots of an emissive weapon, ring by ring out to 150 px
+        // (within ~4 levels of 255; unchanged elsewhere); the game also greys the faint outer halo, which this keeps
+        ("Vanilla", "Looks like the game's own bloom: no lens glow, a bright glare around glowing materials.",
+            [("BLOOM_STRENGTH", 0f), ("BLOOM_RADIUS", 0.75f), ("BLOOM_GLARE_STRENGTH", 14f),
+             ("BLOOM_GLARE_RADIUS", 0.85f), ("BLOOM_GLARE_THRESHOLD", 0.015f)]),
+        ("Cinematic", "A wide, soft lens glow around all bright light and a stronger, wider glare.",
+            [("BLOOM_STRENGTH", 0.15f), ("BLOOM_RADIUS", 0.85f), ("BLOOM_GLARE_STRENGTH", 15f),
+             ("BLOOM_GLARE_RADIUS", 0.9f), ("BLOOM_GLARE_THRESHOLD", 0.015f)]),
+    ];
+
+    public override void DrawSettings(Action<string, string> set)
+    {
+        ImGui.TextUnformatted("Presets:");
+        foreach (var (name, help, values) in Presets)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button(name) && Host.SetValues(values, $"{name} preset") is { Count: > 0 } unknown)
+                Log.Warning($"bloom: {name} preset names unknown tunables: {string.Join(", ", unknown)}");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(help);
+        }
+    }
 
     public override string? SetSetting(string name, string value)
     {
@@ -355,7 +383,7 @@ internal sealed unsafe class BloomFeature : Feature
         var ctx = RenderHook.D3DContext();
         if (ctx == 0)
             return;
-        nint top = 0;
+        nint top = 0, glareTop = 0;
         var glare = a->Glare == null ? 0 : *a->Glare;
         materialGlareBound = glare != 0;
         if (a->Run != 0)
@@ -365,9 +393,11 @@ internal sealed unsafe class BloomFeature : Feature
             {
                 Pyramid(ctx, a, color, glare);
                 top = (nint)a->Targets->Objects[UpIndex(1) + 1];
+                glareTop = (nint)a->Targets->Objects[UpIndex(1, glare: true) + 1];
             }
         }
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.Bloom, top);
+        D3D11Views.PsSetShaderResource(ctx, TextureSlots.BloomGlare, glareTop);
         D3D11Views.PsSetSampler(ctx, TextureSlots.BloomSampler, a->Pipeline->Sampler);
         if (a->Isolate != 0)
             ClearBoundTarget(ctx);
@@ -427,14 +457,14 @@ internal sealed unsafe class BloomFeature : Feature
                     DstW = dw, DstH = dh, HereMaxX = regionW[i] - 1, HereMaxY = regionH[i] - 1,
                     // diagnostic split: the left half of the image without bloom
                     SplitX = i == 1 && a->Split != 0 ? regionW[1] / 2 : 0,
-                    Combine = i == 1 ? 1u : 0u,
+                    Level = (uint)i,
                 };
                 inputs[0] = (nint)t->Objects[DownIndex(i) + 1];
                 inputs[1] = (nint)t->Objects[UpIndex(i + 1) + 1];
                 inputs[2] = (nint)t->Objects[DownIndex(i, glare: true) + 1];
                 inputs[3] = (nint)t->Objects[UpIndex(i + 1, glare: true) + 1];
                 outputs[0] = (nint)t->Objects[UpIndex(i) + 2];
-                outputs[1] = i == 1 ? 0 : (nint)t->Objects[UpIndex(i, glare: true) + 2];
+                outputs[1] = (nint)t->Objects[UpIndex(i, glare: true) + 2];
                 Dispatch(ctx, p->Up, &c, p->Constants, inputs, outputs, empty);
             }
             D3D11State.CsSetShaderResources(ctx, 4, empty);
@@ -493,6 +523,7 @@ internal sealed unsafe class BloomFeature : Feature
         if (ctx == 0)
             return;
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.Bloom, 0);
+        D3D11Views.PsSetShaderResource(ctx, TextureSlots.BloomGlare, 0);
         D3D11Views.PsSetSampler(ctx, TextureSlots.BloomSampler, 0);
         D3D11Views.PsSetConstantBuffer(ctx, TextureSlots.Params, 0);
     }
@@ -583,9 +614,9 @@ internal sealed unsafe class BloomFeature : Feature
                 Make(t, DownIndex(i, glare: true), w, h, D3D11.FormatR11G11B10Float);
                 if (i < Levels)
                 {
+                    // U1 is what the tone map reads: RGBA16F, .a = 1 where written
                     Make(t, UpIndex(i), w, h, i == 1 ? D3D11.FormatR16G16B16A16Float : D3D11.FormatR11G11B10Float);
-                    if (i > 1)
-                        Make(t, UpIndex(i, glare: true), w, h, D3D11.FormatR11G11B10Float);
+                    Make(t, UpIndex(i, glare: true), w, h, D3D11.FormatR11G11B10Float);
                 }
             }
             return t;

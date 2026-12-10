@@ -58,6 +58,9 @@ internal static class TextureSlots
     /// </summary>
     public const uint Bloom = 27;
 
+    /// <summary>PS t29: the Bloom feature's blurred emissive glare (half size, sqrt encoded), bound with <see cref="Bloom"/>.</summary>
+    public const uint BloomGlare = 29;
+
     /// <summary>PS s14: the Bloom feature's linear clamp sampler for <see cref="Bloom"/>, bound over the same keys (the
     /// water PS use s14 only in stage 9; the post shaders of stage D use s0..s1).</summary>
     public const uint BloomSampler = 14;
@@ -110,6 +113,7 @@ internal static class TextureSlots
         new("SLOT_SKY_MAP", 't', SkyMap, Stage.Pixel, WaterStart, FogEnd),
         new("SLOT_FOG_FRAME", 'b', FogFrame, Stage.Pixel, WaterStart, WaterEnd),
         new("SLOT_BLOOM", 't', Bloom, Stage.Pixel, BloomStart, BloomEnd),
+        new("SLOT_BLOOM_GLARE", 't', BloomGlare, Stage.Pixel, BloomStart, BloomEnd),
         new("SLOT_BLOOM_SAMPLER", 's', BloomSampler, Stage.Pixel, BloomStart, BloomEnd),
         new("SLOT_SUN_MASK", 't', SunMask, Stage.Pixel, WaterStart, WaterEnd),
         new("SLOT_CLOUD_SHADOW", 't', CloudShadow, Stage.Pixel, WaterStart, WaterEnd),

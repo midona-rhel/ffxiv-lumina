@@ -9,7 +9,11 @@
 //                 1 / (1 + luma) (Karis average) so a single very bright texel cannot flicker the glow; quads are shared
 //                 through group memory.
 //   BLOOM_PASS 2  D(i-1) -> D(i): the same 13-tap filter with bilinear taps.
-//   BLOOM_PASS 3  Upsample both pyramids with their own radii and combine their glow at level 1.
+//                 Alongside, the game's emissive material glare (GlareSource), in its sqrt encoding, gets its own pyramid.
+//   BLOOM_PASS 3  U(i) = lerp(D(i), tent3x3(U(i+1)), radius) for both pyramids, from level 5 up to 1 (U6 = D6);
+//                 the glare's uses levels 2..5 only, as the game's blur spans about 1/4 to 1/8 size.
+// No threshold: the whole image is convolved; composite.hlsli takes BLOOM_STRENGTH of the light out of the image and
+// puts it back spread, so energy is kept. The glare is added on top, in the sqrt encoding, as the game's is.
 
 #include "composite.hlsli"
 
@@ -20,16 +24,16 @@ cbuffer BloomPass : register(b0)
     uint2 DstSize;      // pixels to write
     uint2 HereMax;      // pass 3: last valid pixel of this level's D
     uint SplitX;        // pass 3, top level, diagnostic: pixels left of this get .a = 0 (no bloom there); 0 = off
-    uint Combine;      // pass 3, top level: combine bloom and glare for the tone map
+    uint Level;         // pass 3: the level written (1 = top)
     uint2 Pad;
 };
 
 Texture2D<float4> Src : register(t0);   // pass 1: scene; 2: D(i-1); 3: D(i)
 Texture2D<float4> Low : register(t1);   // pass 1: material glare; pass 3: U(i+1)
-Texture2D<float4> GlareSrc : register(t2);
-Texture2D<float4> GlareLow : register(t3);
+Texture2D<float4> GlareSrc : register(t2);  // pass 2: glare D(i-1); 3: glare D(i)
+Texture2D<float4> GlareLow : register(t3);  // pass 3: glare U(i+1)
 RWTexture2D<float4> Dst : register(u0);
-RWTexture2D<float4> GlareDst : register(u1);
+RWTexture2D<float4> GlareDst : register(u1);   // the glare pyramid: sqrt(linear) * k
 SamplerState Linear : register(s0);     // linear, clamp
 
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
@@ -54,13 +58,17 @@ void CSMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint index : S
         float4 g = max(Src.GatherGreen(Linear, uv), 0.0);
         float4 b = max(Src.GatherBlue(Linear, uv), 0.0);
         float3 mean = float3(dot(r, r), dot(g, g), dot(b, b)) * 0.25;   // mean of the squares = linear * k²
-        // The game's glare texture carries linear colour and the material's glare weight.
+        // The game's glare texture: .rgb the scene (half size), .a the material's glare share (higher on emissives,
+        // small but not zero elsewhere). Like the game's bright pass, the share scales the sqrt-encoded colour (not
+        // the linear one: that would weight the small shares of ordinary surfaces by sqrt(share), many times more),
+        // and the glare is cut and blurred in the sqrt encoding (sqrt compresses peaks: a wide halo, and a lone texel
+        // cannot flicker); the small cut, on luma so the hue is kept, keeps what is left of ordinary surfaces out.
         float4 glare = Low.Load(int3(int2(corner * 0.5), 0));
-        float3 material = min(mean, max(glare.rgb, 0.0) * saturate(glare.a));
-        float3 remainder = mean - material;
-        float w = 1.0 / (1.0 + Luma(remainder));
-        MaterialGlare[q] = material;
-        Quads[q] = float4(remainder * w, w);
+        float3 material = sqrt(min(mean, max(glare.rgb, 0.0))) * saturate(glare.a);
+        float level = Luma(material);
+        float w = 1.0 / (1.0 + Luma(mean));
+        MaterialGlare[q] = material * (max(level - BLOOM_GLARE_THRESHOLD, 0.0) / max(level, 1e-6));
+        Quads[q] = float4(mean * w, w);
     }
     GroupMemoryBarrierWithGroupSync();
     uint2 p = gid.xy * 8 + tid.xy;
@@ -137,19 +145,11 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float2 lo = clamp(centre - lerp(11.0 / 12.0, 11.0 / 20.0, odd), 0.5, SrcRegion - 0.5) * SrcTexel;
     float2 hi = clamp(centre + lerp(11.0 / 20.0, 11.0 / 12.0, odd), 0.5, SrcRegion - 0.5) * SrcTexel;
     float2 upperWeight = lerp(0.625, 0.375, odd);
-    float3 bloom = Upsample(Src, Low, id.xy, BLOOM_RADIUS, lo, hi, upperWeight);
-    float3 glare = Upsample(GlareSrc, GlareLow, id.xy, BLOOM_GLARE_RADIUS, lo, hi, upperWeight);
-    if (Combine != 0)
-    {
-        float3 glow = BLOOM_DEBUG == 2 ? bloom + glare
-            : bloom * BLOOM_STRENGTH + glare * BLOOM_GLARE_STRENGTH;
-        Dst[id.xy] = float4(glow, id.x < SplitX ? 0.0 : 1.0);
-    }
-    else
-    {
-        Dst[id.xy] = float4(bloom, 1.0);
-        GlareDst[id.xy] = float4(glare, 1.0);
-    }
+    Dst[id.xy] = float4(Upsample(Src, Low, id.xy, BLOOM_RADIUS, lo, hi, upperWeight), id.x < SplitX ? 0.0 : 1.0);
+    // the glare, like the game's, from levels 2 (1/4 size) to 5 (1/32) only: the top level takes level 2's whole, and
+    // level 5 ends it (no 1/64 haze)
+    float glareRadius = Level == 1 ? 1.0 : Level >= 5 ? 0.0 : BLOOM_GLARE_RADIUS;
+    GlareDst[id.xy] = float4(Upsample(GlareSrc, GlareLow, id.xy, glareRadius, lo, hi, upperWeight), 1.0);
 }
 
 
