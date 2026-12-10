@@ -18,7 +18,9 @@ internal static unsafe class D3D11
     // DXGI_FORMAT
     public const uint FormatR16G16B16A16Float = 10;
     public const uint FormatR11G11B10Float = 26;
+    public const uint FormatR10G10B10A2Unorm = 24;
     public const uint FormatR8G8B8A8Unorm = 28;
+    public const uint FormatR16G16Float = 34;
     public const uint FormatR32Float = 41;
     public const uint FormatB8G8R8A8Unorm = 87;
 
@@ -28,7 +30,7 @@ internal static unsafe class D3D11
     public const uint BindUnorderedAccess = 0x80;
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Texture2DDesc
+    public struct Texture2DDesc
     {
         public uint Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality, Usage, BindFlags,
                     CpuAccessFlags, MiscFlags;
@@ -89,6 +91,14 @@ internal static unsafe class D3D11
     }
 
     private static void** Vtbl(nint com) => *(void***)com;
+
+    /// <summary>ID3D11Texture2D::GetDesc (10).</summary>
+    public static Texture2DDesc GetDesc(nint texture)
+    {
+        Texture2DDesc d;
+        ((delegate* unmanaged<nint, Texture2DDesc*, void>)Vtbl(texture)[10])(texture, &d);
+        return d;
+    }
 
     /// <summary>A DEFAULT-usage 2D texture, one mip, no initial data (CreateTexture2D, 5); 0 on failure.</summary>
     public static nint CreateTexture2D(nint device, uint width, uint height, uint format, uint bindFlags, out int hr)

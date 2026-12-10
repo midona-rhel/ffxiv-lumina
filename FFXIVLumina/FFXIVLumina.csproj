@@ -16,6 +16,8 @@
 	<ItemGroup>
 		<!-- compiled at runtime by the plugin; read from the output folder (Shaders/<Feature>/...) -->
 		<None Include="Shaders\**\*.hlsl;Shaders\**\*.hlsli" CopyToOutputDirectory="PreserveNewest" />
+		<!-- AMD's signed FidelityFX dll (SDK v1.1.4, MIT) next to the plugin dll: FSR 3.1 when the driver has no FSR 4 -->
+		<None Include="Redist\*" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
 </Project>

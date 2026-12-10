@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <LangVersion>preview</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../FFXIVLumina/Native/D3D12.cs" />
+    <Compile Include="../../FFXIVLumina/Native/D3D11.cs" />
+    <Compile Include="../../FFXIVLumina/Native/D3D11Views.cs" />
+    <Compile Include="../../FFXIVLumina/Native/D3DCompiler.cs" />
+    <Compile Include="../../FFXIVLumina/Shaders/DxbcResources.cs" />
+    <Compile Include="../../FFXIVLumina/Native/FidelityFx.cs" />
+    <Compile Include="../../FFXIVLumina/Native/FsrPass.cs" />
+    <None Include="../../FFXIVLumina/Redist/amd_fidelityfx_dx12.dll" Link="amd_fidelityfx_dx12.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
