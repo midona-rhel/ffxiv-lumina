@@ -41,12 +41,12 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     public enum DofSlot { Transparent, GameSlot }
 
-    private readonly record struct SlotInfo(uint Key, int ImageEntry, int Depth, string Text);
+    private readonly record struct SlotInfo(uint Key, string Text);
 
     private static readonly SlotInfo[] Slots =
     [
-        new(0xCB7FFFFE, KernelOffsets.RenderTargets.StageB, KernelOffsets.RenderTargets.TransparentDepth, "B/0x7FFFFE, stage-B image, depth +0xE8"),
-        new(0xCC000080, KernelOffsets.RenderTargets.StageC, KernelOffsets.RenderTargets.DepthCopy, "C/C/0x80, stage-C image, depth +0x88"),
+        new(0xCB7FFFFE, "B/0x7FFFFE, stage-B image, depth +0xE8"),
+        new(0xCC000080, "C/C/0x80, stage-C image, depth +0x88"),
     ];
 
     /// <summary>The one switch for where the pass runs and which depth it reads.</summary>
@@ -208,17 +208,17 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         if (pipeline == null)
             return;
         var slot = Slots[(int)Slot];
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
         }
-        var image = *(KernelTexture**)((byte*)rtm + slot.ImageEntry);
+        var image = Slot == DofSlot.Transparent ? rt.StageB : rt.StageC;
         if (image == null)
-            image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var depth = *(KernelTexture**)((byte*)rtm + slot.Depth);
-        var depthMain = rtm->DepthStencil;
+            image = rt.SceneColor;
+        var depth = Slot == DofSlot.Transparent ? rt.TransparentDepth : rt.DepthCopy;
+        var depthMain = rt.DepthStencil;
         if (!Gpu.HasShaderView(image) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(depthMain) || image->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";

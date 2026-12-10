@@ -352,9 +352,8 @@ internal sealed unsafe class WetnessFeature : Feature
             hitTime1 = hitTime2 = -1;
             return;
         }
-        var rtm = RenderTargetManager.Instance();
         var rt = Host.Targets;
-        if (rtm == null)
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
@@ -363,7 +362,7 @@ internal sealed unsafe class WetnessFeature : Feature
         var g1 = rt.G1;
         var g2 = rt.G2;
         var g3 = rt.G3;
-        var position = rtm->ViewPosition;
+        var position = rt.ViewPosition;
         var scene = rt.SceneColor;
         if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g3) || !Gpu.HasShaderView(position) || Rtv(g0) == 0 || Rtv(g1) == 0
             || Rtv(g2) == 0 || D3D(g0) == 0 || D3D(g1) == 0 || D3D(g2) == 0)
@@ -494,7 +493,7 @@ internal sealed unsafe class WetnessFeature : Feature
             Targets = targets,
             Map = map,
             Probe = probeArg,
-            G4 = probeArg != null ? *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G4) : null,
+            G4 = probeArg != null ? rt.G4 : null,
             G0 = g0, G1 = g1, G2 = g2, G3 = g3, ViewPosition = position,
             Hits = splat != 0 ? shared.HitsSrv : 0,
             Bed = bedSrv,

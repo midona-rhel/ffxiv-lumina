@@ -133,6 +133,10 @@ internal unsafe struct D3D11State
     /// <summary>Clears CS SRVs first (avoiding SRV/UAV hazards), then binds UAVs, SRVs, and the compute shader.</summary>
     public static void BindCompute(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount)
     {
+        if ((uint)srvCount > Slots)
+            throw new System.ArgumentOutOfRangeException(nameof(srvCount));
+        if ((uint)uavCount > Slots)
+            throw new System.ArgumentOutOfRangeException(nameof(uavCount));
         var s = stackalloc nint[Slots];
         var u = stackalloc nint[Slots];
         CsSetShaderResources(ctx, Slots, s);

@@ -948,9 +948,15 @@ internal sealed unsafe class WavesPart : WaterPart
         tess.Dispose();
         if (building != null)
         {
-            var result = building.GetAwaiter().GetResult();
-            if (result.Pipeline != 0)
-                GpuRetirement.ReleaseBlock(result.Pipeline, PipelineObjects);
+            try
+            {
+                if (building.Wait(5000) && building.Result.Pipeline != 0)
+                    GpuRetirement.ReleaseBlock(building.Result.Pipeline, PipelineObjects);
+            }
+            catch (Exception e)
+            {
+                log.Warning($"waves: dispose wait failed ({e.Message})");
+            }
             building = null;
         }
         manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);

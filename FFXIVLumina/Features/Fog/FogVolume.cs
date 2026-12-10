@@ -310,7 +310,7 @@ internal sealed unsafe class FogVolume : IDisposable
 
         var view = camera.View;
         var proj = camera.Projection;
-        var camPos = Position(view);
+        var camPos = camera.Position;
         CameraMatrix.Multiply(view, proj, vp);
         if (!CameraMatrix.TryInvert(vp, inv))
         {
@@ -653,14 +653,6 @@ internal sealed unsafe class FogVolume : IDisposable
     }
 
     // ---- matrices (row vectors: clip = (world, 1) · View · Proj) ----
-
-    /// <summary>World position of a row-vector view matrix's camera.</summary>
-    private static Vector3 Position(in CameraMatrix v)
-    {
-        double tx = v[12], ty = v[13], tz = v[14];
-        return new Vector3((float)-(tx * v[0] + ty * v[1] + tz * v[2]), (float)-(tx * v[4] + ty * v[5] + tz * v[6]),
-                           (float)-(tx * v[8] + ty * v[9] + tz * v[10]));
-    }
 
     /// <summary>The matrix that takes camera-relative points (world − camera) where m takes world points:
     /// Translate(camera) · m, in double, then to float.</summary>

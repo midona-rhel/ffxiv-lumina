@@ -512,11 +512,7 @@ internal sealed unsafe class BloomFeature : Feature
     private static void Dispatch(nint ctx, nint shader, PassConstants* c, nint constants, nint* inputs, nint* outputs, nint* empty)
     {
         D3D11.UpdateSubresource(ctx, constants, c);
-        D3D11State.CsSetShaderResources(ctx, 4, empty);
-        D3D11State.CsSetUnorderedAccessViews(ctx, 2, outputs);
-        D3D11State.CsSetShaderResources(ctx, 4, inputs);
-        D3D11State.CsSetShader(ctx, shader);
-        D3D11.Dispatch(ctx, (c->DstW + 7) / 8, (c->DstH + 7) / 8, 1);
+        D3D11State.DispatchCompute(ctx, shader, inputs, 4, outputs, 2, (c->DstW + 7) / 8, (c->DstH + 7) / 8);
         D3D11State.CsSetUnorderedAccessViews(ctx, 2, empty);
     }
 

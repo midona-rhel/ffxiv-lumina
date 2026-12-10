@@ -665,23 +665,31 @@ internal sealed class FeatureManager : IDisposable
     {
         recordGeometry = null;
         hasCamera = null;
-        foreach (var f in features)
+        try
         {
-            if (!f.Enabled)
-                continue;
-            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            try
+            foreach (var f in features)
             {
-                f.Record(context);
-                var ms = Ms(t0);
-                if (Profiler.Enabled)
-                    Profiler.CpuAdd(TimingNames(f).Record, ms);
-                LogSlow(f, "record", ms);
+                if (!f.Enabled)
+                    continue;
+                var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                try
+                {
+                    f.Record(context);
+                    var ms = Ms(t0);
+                    if (Profiler.Enabled)
+                        Profiler.CpuAdd(TimingNames(f).Record, ms);
+                    LogSlow(f, "record", ms);
+                }
+                catch (Exception e)
+                {
+                    NativeGuard.Fault(f.Id, nameof(Record), e);
+                }
             }
-            catch (Exception e)
-            {
-                NativeGuard.Fault(f.Id, nameof(Record), e);
-            }
+        }
+        finally
+        {
+            recordGeometry = null;
+            hasCamera = null;
         }
     }
 

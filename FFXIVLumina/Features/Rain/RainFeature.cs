@@ -271,6 +271,7 @@ internal sealed unsafe class RainFeature : Feature
     {
         gameRain.Update(false);
         RetireLow();
+        imageRtv.Retire(this);
         intensity = 0;
         Shared = default;
     }

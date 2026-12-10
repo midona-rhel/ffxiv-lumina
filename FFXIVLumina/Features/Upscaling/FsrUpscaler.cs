@@ -693,15 +693,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             D3D11.UpdateSubresource(ctx, sh->Constants, &a->Pack);
             D3D11State.SetRenderTarget(ctx, 0);
             D3D11State.CsSetConstantBuffer(ctx, sh->Constants);
-            var s = stackalloc nint[D3D11State.Slots];
-            var u = stackalloc nint[D3D11State.Slots];
-            D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-            u[0] = b->ColorUav; u[1] = b->DepthUav; u[2] = b->MotionUav;
-            D3D11State.CsSetUnorderedAccessViews(ctx, D3D11State.Slots, u);
-            s[0] = color; s[1] = depth; s[2] = velocity;
-            D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-            D3D11State.CsSetShader(ctx, sh->Shader);
-            D3D11.Dispatch(ctx, (a->Pack.Width + 7) / 8, (a->Pack.Height + 7) / 8, 1);
+            var s = stackalloc nint[3] { color, depth, velocity };
+            var u = stackalloc nint[3] { b->ColorUav, b->DepthUav, b->MotionUav };
+            D3D11State.DispatchCompute(ctx, sh->Shader, s, 3, u, 3, (a->Pack.Width + 7) / 8, (a->Pack.Height + 7) / 8);
         }
         finally
         {

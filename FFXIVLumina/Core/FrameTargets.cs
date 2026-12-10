@@ -18,10 +18,18 @@ internal readonly unsafe struct FrameTargets(RenderTargetManager* manager)
     public KernelTexture* G2 => At(KernelOffsets.RenderTargets.G2);
     public KernelTexture* G3 => At(KernelOffsets.RenderTargets.G3);
     public KernelTexture* G4 => At(KernelOffsets.RenderTargets.G4);
+    public KernelTexture* EdgeG0 => At(KernelOffsets.RenderTargets.EdgeG0);
+    public KernelTexture* EdgeG1 => At(KernelOffsets.RenderTargets.EdgeG1);
+    public KernelTexture* EdgeG2 => At(KernelOffsets.RenderTargets.EdgeG2);
+    public KernelTexture* EdgeG4 => At(KernelOffsets.RenderTargets.EdgeG4);
+    public KernelTexture* EdgeDiffuse => At(KernelOffsets.RenderTargets.EdgeDiffuse);
+    public KernelTexture* EdgeViewPosition => At(KernelOffsets.RenderTargets.EdgeViewPosition);
     public KernelTexture* SunMask => At(KernelOffsets.RenderTargets.SunMask);
     public KernelTexture* Diffuse => At(KernelOffsets.RenderTargets.Diffuse);
     public KernelTexture* SceneColor => At(KernelOffsets.RenderTargets.SceneColor);
     public KernelTexture* DepthCopy => At(KernelOffsets.RenderTargets.DepthCopy);
+    public KernelTexture* DepthStencil => manager == null ? null : manager->DepthStencil;
+    public KernelTexture* ViewPosition => manager == null ? null : manager->ViewPosition;
     public KernelTexture* WaterSunMask => At(KernelOffsets.RenderTargets.WaterSunMask);
     public KernelTexture* TransparentDepth => At(KernelOffsets.RenderTargets.TransparentDepth);
     public KernelTexture* ShadowAtlas => At(KernelOffsets.RenderTargets.ShadowAtlas);
@@ -39,8 +47,4 @@ internal readonly unsafe struct FrameTargets(RenderTargetManager* manager)
     public KernelTexture* GlareSourceA => At(KernelOffsets.RenderTargets.GlareSourceA);
     public KernelTexture* GlareSourceB => At(KernelOffsets.RenderTargets.GlareSourceB);
     public KernelTexture* Velocity => manager == null ? null : manager->Velocity;
-
-    public static bool HasSrv(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
-    public static bool SameAllocatedSize(KernelTexture* a, KernelTexture* b) =>
-        a != null && b != null && a->AllocatedWidth == b->AllocatedWidth && a->AllocatedHeight == b->AllocatedHeight;
 }

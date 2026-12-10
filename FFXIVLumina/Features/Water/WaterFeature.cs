@@ -338,16 +338,14 @@ internal sealed unsafe class WaterFeature : Feature
     /// <summary>Debug: the sun mask's live size and format (RTM+0xC0: full or the translucent targets' size).</summary>
     private static string SunMaskMap()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.WaterSunMask);
+        var map = FrameTargets.Current.WaterSunMask;
         return map == null ? "none" : $"{map->ActualWidth}x{map->ActualHeight} format {map->TextureFormat}";
     }
 
     /// <summary>Debug: the cloud-shadow map's live size and format (expected 256×256 B8G8R8A8).</summary>
     private static string CloudMap()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.CloudShadow);
+        var map = FrameTargets.Current.CloudShadow;
         return map == null ? "none" : $"{map->ActualWidth}x{map->ActualHeight} format {map->TextureFormat}";
     }
 
@@ -473,11 +471,11 @@ internal sealed unsafe class WaterFeature : Feature
     {
         manager.Params.PushBind(context, BindKey);
         manager.Params.PushUnbind(context, UnbindKey);
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var mask = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.WaterSunMask);
+        var rt = manager.Targets;
+        var mask = rt.WaterSunMask;
         if (mask == null)
             return;
-        var cloud = *(Texture**)(rtm + KernelOffsets.RenderTargets.CloudShadow);
+        var cloud = rt.CloudShadow;
         RenderHook.PushCallback(context, BindKey, &OnCommand, new Arg { SunMask = (nint)mask, CloudShadow = (nint)cloud });
         RenderHook.PushCallback(context, UnbindKey, &OnCommand, new Arg());
     }

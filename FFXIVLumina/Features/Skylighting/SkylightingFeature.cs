@@ -279,15 +279,14 @@ internal sealed unsafe class SkylightingFeature : Feature
         if (pipeline == null || capture == null)
             return;
         capture.Record(context);
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
         }
-        var rt = Host.Targets;
         var g0 = rt.G0;
-        var position = rtm->ViewPosition;
+        var position = rt.ViewPosition;
         var scene = rt.SceneColor;
         var occlusion = rt.AmbientOcclusion;
         if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(position))
@@ -363,7 +362,7 @@ internal sealed unsafe class SkylightingFeature : Feature
         var solidAngle = 2 * MathF.PI * (1 - MathF.Cos(maxZenith));
         var sin = MathF.Sin(maxZenith);
         var bed = capture.Bed;
-        var roofDepth = roof.Record(context, (byte*)rtm, out var roofViewProjection, out var roofReverseZ);
+        var roofDepth = roof.Record(context, rt, out var roofViewProjection, out var roofReverseZ);
         lastRecordTick = Environment.TickCount64;
         var arg = new Arg
         {
