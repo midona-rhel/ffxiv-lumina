@@ -287,6 +287,13 @@ internal sealed class FeatureManager : IDisposable
             config.Tunables.Remove(f.Id);
         foreach (var t in features.Where(x => f == null || x == f).SelectMany(Tunables).Where(t => t.DebugOnly))
             debugValues.Remove(t.Name);
+        foreach (var target in features.Where(x => f == null || x == f))
+        {
+            target.OnReset();
+            if (target.Settings is { } current)
+                config.Settings[target.Id] = current.Where(p => !target.IsDebugSetting(p.Key))
+                                                    .ToDictionary(p => p.Key, p => p.Value);
+        }
         Commit();
     }
 

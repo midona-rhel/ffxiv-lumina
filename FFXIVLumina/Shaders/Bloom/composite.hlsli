@@ -8,18 +8,14 @@
 // added in the game's sqrt encoding like the game's bloom, so it can match the game's look.
 
 // ## Bloom
-// BLOOM_STRENGTH: share of the light the lens spreads into the glow (0.06 = 6 %)
-#define BLOOM_STRENGTH 0.06 // [0, 0.2] Changes the brightness of the soft glow around all bright light.
-// BLOOM_RADIUS: the share of each level's light handed on to the next, twice as wide one (0.75: the widest level,
-// 1/64 size, carries 0.75^5 = 24 % of the glow)
-#define BLOOM_RADIUS 0.75 // [0.3, 0.95] Changes how far the glow around bright light spreads.
-// BLOOM_GLARE_*: the game's own glare of glowing materials, in its sqrt encoding. Its blur, like the game's, uses
-// the 1/4 to 1/32 size levels only (no sharp top level, no haze from the widest). 14, 0.85, 0.015 match the game's
-// glare by A/B screenshots (ring by ring around an emissive weapon).
-#define BLOOM_GLARE_STRENGTH 14.0 // [0, 32] Changes the brightness of the glare around glowing materials.
-#define BLOOM_GLARE_RADIUS 0.85 // [0, 0.95] Changes how far the glare around glowing materials spreads.
-// BLOOM_GLARE_THRESHOLD: subtracted from the material glare's sqrt luma; ordinary surfaces have a small glare share
-// (the game cuts them with a similar tiny threshold)
+// BLOOM_STRENGTH: share of the light the lens spreads into the glow (0.15 = 15 %; 0 in Vanilla)
+#define BLOOM_STRENGTH 0.15 // [0, 0.2] Changes the brightness of the soft glow around all bright light.
+// BLOOM_RADIUS: the share of each level's light handed on to the next, twice as wide one
+#define BLOOM_RADIUS 0.6 // [0.3, 0.95] Changes how far the glow around bright light spreads.
+// BLOOM_GLARE_*: the game's own glare of glowing materials, in its sqrt encoding.
+#define BLOOM_GLARE_STRENGTH 15.0 // [0, 32] Changes the brightness of the glare around glowing materials.
+#define BLOOM_GLARE_RADIUS 0.9 // [0, 0.95] Changes how far the glare around glowing materials spreads.
+// BLOOM_GLARE_THRESHOLD: subtracted from the material glare's sqrt luma; keeps ordinary surfaces out
 #define BLOOM_GLARE_THRESHOLD 0.015 // [0, 0.1] Raises how bright a material must glow to glare; keeps ordinary surfaces out.
 
 // ## Debug

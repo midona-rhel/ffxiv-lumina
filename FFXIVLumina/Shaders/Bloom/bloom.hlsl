@@ -23,9 +23,10 @@ cbuffer BloomPass : register(b0)
     float2 SrcRegion;   // its valid (render) region in texels
     uint2 DstSize;      // pixels to write
     uint2 HereMax;      // pass 3: last valid pixel of this level's D
-    uint SplitX;        // pass 3, top level, diagnostic: pixels left of this get .a = 0 (no bloom there); 0 = off
-    uint Level;         // pass 3: the level written (1 = top)
-    uint2 Pad;
+    uint SplitX;         // pass 3, top level, diagnostic: pixels left of this get .a = 0 (no bloom there); 0 = off
+    uint Level;          // pass 3: the level written (1 = top)
+    float LevelShift;    // pass 3: log2(renderHeight / 1440) so blur radii match across render resolutions
+    float MaxLevelFloat; // pass 3: continuous pyramid depth (6.0 at 1440p) for smooth fractional coarsest fade
 };
 
 Texture2D<float4> Src : register(t0);   // pass 1: scene; 2: D(i-1); 3: D(i)
@@ -63,7 +64,8 @@ void CSMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint index : S
         // the linear one: that would weight the small shares of ordinary surfaces by sqrt(share), many times more),
         // and the glare is cut and blurred in the sqrt encoding (sqrt compresses peaks: a wide halo, and a lone texel
         // cannot flicker); the small cut, on luma so the hue is kept, keeps what is left of ordinary surfaces out.
-        float4 glare = Low.Load(int3(int2(corner * 0.5), 0));
+        int2 glareMax = max(int2(SrcRegion * 0.5) - 1, 0);
+        float4 glare = Low.Load(int3(min(int2(corner * 0.5), glareMax), 0));
         float3 material = sqrt(min(mean, max(glare.rgb, 0.0))) * saturate(glare.a);
         float level = Luma(material);
         float w = 1.0 / (1.0 + Luma(mean));
@@ -145,10 +147,19 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float2 lo = clamp(centre - lerp(11.0 / 12.0, 11.0 / 20.0, odd), 0.5, SrcRegion - 0.5) * SrcTexel;
     float2 hi = clamp(centre + lerp(11.0 / 20.0, 11.0 / 12.0, odd), 0.5, SrcRegion - 0.5) * SrcTexel;
     float2 upperWeight = lerp(0.625, 0.375, odd);
-    Dst[id.xy] = float4(Upsample(Src, Low, id.xy, BLOOM_RADIUS, lo, hi, upperWeight), id.x < SplitX ? 0.0 : 1.0);
-    // the glare, like the game's, from levels 2 (1/4 size) to 5 (1/32) only: the top level takes level 2's whole, and
-    // level 5 ends it (no 1/64 haze)
-    float glareRadius = Level == 1 ? 1.0 : Level >= 5 ? 0.0 : BLOOM_GLARE_RADIUS;
+    // Scale both the lens pyramid and the glare band by LevelShift = log2(renderHeight / 1440) so the glow covers
+    // the same screen fraction at any render resolution (exact match to levels 1..6 and glare 2..5 at 1440p).
+    float levelF = float(Level);
+    float bloomExp = Level == 1 ? max(1.0 - LevelShift, 0.0) : saturate(levelF - LevelShift);
+    float bloomRadius = (bloomExp <= 0.0 ? 1.0 : (BLOOM_RADIUS <= 0.0 ? 0.0 : pow(BLOOM_RADIUS, bloomExp)))
+                      * saturate(MaxLevelFloat - levelF);
+    Dst[id.xy] = float4(Upsample(Src, Low, id.xy, bloomRadius, lo, hi, upperWeight), id.x < SplitX ? 0.0 : 1.0);
+
+    float glareStart = 2.0 + LevelShift;
+    float glareEnd = 5.0 + LevelShift;
+    float glareExp = Level == 1 ? max(2.0 - glareStart, 0.0) : saturate(levelF + 1.0 - glareStart);
+    float glareRadius = (glareExp <= 0.0 ? 1.0 : (BLOOM_GLARE_RADIUS <= 0.0 ? 0.0 : pow(BLOOM_GLARE_RADIUS, glareExp)))
+                      * saturate(glareEnd - levelF);
     GlareDst[id.xy] = float4(Upsample(GlareSrc, GlareLow, id.xy, glareRadius, lo, hi, upperWeight), 1.0);
 }
 
