@@ -5,11 +5,9 @@ using System.Threading;
 namespace FFXIVLumina.Native;
 
 /// <summary>
-/// Runs FSR (<see cref="FidelityFx"/>) for a D3D11 game. A D3D12 device on the same adapter shares four textures with
-/// the game's device: colour, depth and motion in (render size), output out (display size). <see cref="Run"/> syncs the
-/// two queues with a shared fence around the upscale. The command list is re-recorded every frame over six allocators, since the CPU can
-/// be several frames ahead of the GPU. Each slot also keeps a timestamp pair for the GPU time, read back when the slot
-/// comes round again.
+/// Runs FidelityFX FSR (<see cref="FidelityFx"/>) on a sibling D3D12 device for a D3D11 game.
+/// Shares color, depth, motion, and output textures plus a cross-API fence between D3D11 and D3D12,
+/// rotating across six command allocators with a GPU timestamp pair per slot.
 /// </summary>
 internal static unsafe class FsrPass
 {
@@ -24,24 +22,24 @@ internal static unsafe class FsrPass
     {
         public nint Device, Queue, Allocator0, Allocator1, Allocator2, Allocator3, Allocator4, Allocator5, List, Fence, Fence11, Context11;
         public nint Color, Depth, Motion, Output;          // ID3D12Resource
-        public nint Color11, Depth11, Motion11, Output11;  // ID3D11Texture2D of the same textures
-        public nint QueryHeap, Readback;                   // timestamps: 2 per allocator slot, resolved into Readback
-        public nint Context;                               // the FFX context (not COM)
-        public ulong* Timestamps;                          // Readback, mapped
+        public nint Color11, Depth11, Motion11, Output11;  // shared ID3D11Texture2D
+        public nint QueryHeap, Readback;                   // timestamp query heap + mapped readback buffer
+        public nint Context;                               // FidelityFX upscale context
+        public ulong* Timestamps;
         public ulong TimestampFrequency;
-        public double GpuMilliseconds;                     // render thread: the D3D12 list's GPU time, smoothed
-        public uint FfxOutputFormat;                       // the output's FfxApiSurfaceFormat
+        public double GpuMilliseconds;                     // smoothed D3D12 dispatch time
+        public uint FfxOutputFormat;
         public uint RenderWidth, RenderHeight, DisplayWidth, DisplayHeight;
-        public ulong Value;                                // render thread: last fence value signalled
-        public fixed ulong AllocatorDone[Allocators];      // fence value that ends each allocator's last list
+        public ulong Value;                                // latest fence value signalled
+        public fixed ulong AllocatorDone[Allocators];      // fence value when each allocator becomes reusable
         public long Frames;
-        public int Failed;                                 // HRESULT or 0x7F000000 | ffxReturnCode that stopped it
-        public int FromDriver;                             // the context is the driver's FSR 4, not the dll's
+        public int Failed;                                 // HRESULT or 0x7F000000 | ffxReturnCode
+        public int FromDriver;                             // 1 when using the AMD driver's FSR 4 provider
     }
 
-    private const int Objects = 22;   // COM pointers at the start of Pass
+    private const int Objects = 22; // leading COM pointers released in Release()
 
-    /// <summary>The FfxApiSurfaceFormat FSR writes for a DXGI output format; 0 if it cannot write that one.</summary>
+    /// <summary>Maps a DXGI output format to its FfxApiSurfaceFormat, or 0 if unsupported.</summary>
     public static uint FfxFormat(uint dxgiFormat) => dxgiFormat switch
     {
         FormatColor => FidelityFx.FormatRgba16F,
@@ -51,10 +49,7 @@ internal static unsafe class FsrPass
         _ => 0,
     };
 
-    /// <summary>Worker or main thread: everything for upscaling <paramref name="renderWidth"/> × <paramref name="renderHeight"/>
-    /// (the most a frame renders) to the display size, the output in <paramref name="outputFormat"/> (DXGI, one
-    /// <see cref="FfxFormat"/> knows). <paramref name="flags"/>: FidelityFx.Create*. Throws with what failed; nothing is left
-    /// behind then.</summary>
+    /// <summary>Creates the D3D12 device, shared textures/fence, timestamp readback, and FSR context.</summary>
     public static Pass* Create(nint device11, uint renderWidth, uint renderHeight, uint displayWidth, uint displayHeight,
         uint outputFormat, uint flags, string sdkDll)
     {
@@ -63,11 +58,12 @@ internal static unsafe class FsrPass
         (p->RenderWidth, p->RenderHeight, p->DisplayWidth, p->DisplayHeight) = (renderWidth, renderHeight, displayWidth, displayHeight);
         try
         {
+            // Create D3D12 device, direct queue, command allocators, closed command list, and shared fence
             var d = p->Device = D3D12.CreateDevice(device11);
             if (FidelityFx.Load(sdkDll) is { } error)
                 throw new InvalidOperationException(error);
             var dv = D3D12.Vtbl(d);
-            var queueDesc = stackalloc uint[4] { D3D12.ListDirect, 0, 0, 0 };   // a compute queue measured no faster
+            var queueDesc = stackalloc uint[4] { D3D12.ListDirect, 0, 0, 0 };
             var iid = D3D12.IidQueue;
             D3D12.Check(((delegate* unmanaged<nint, uint*, Guid*, nint*, int>)dv[8])(d, queueDesc, &iid, &p->Queue), "CreateCommandQueue");
             iid = D3D12.IidAllocator;
@@ -83,24 +79,26 @@ internal static unsafe class FsrPass
                 "CreateFence");
             p->Fence11 = D3D12.ShareFence(device11, d, p->Fence, out p->Context11);
 
+            // Share input and output textures between the game's D3D11 device and D3D12
             p->Color = D3D12.ShareTexture(device11, d, renderWidth, renderHeight, FormatColor, out p->Color11);
             p->Depth = D3D12.ShareTexture(device11, d, renderWidth, renderHeight, FormatDepth, out p->Depth11);
             p->Motion = D3D12.ShareTexture(device11, d, renderWidth, renderHeight, FormatMotion, out p->Motion11);
             p->Output = D3D12.ShareTexture(device11, d, displayWidth, displayHeight, outputFormat, out p->Output11);
 
+            // Set up D3D12 GPU timestamp query heap and mapped readback buffer
             var heapDesc = stackalloc uint[3] { QueryHeapTimestamp, Allocators * 2, 0 };
             iid = IidQueryHeap;
             D3D12.Check(((delegate* unmanaged<nint, uint*, Guid*, nint*, int>)dv[39])(d, heapDesc, &iid, &p->QueryHeap), "CreateQueryHeap");
             var heapProps = stackalloc uint[5] { HeapReadback, 0, 0, 0, 0 };
-            var bufferDesc = stackalloc ulong[7];   // D3D12_RESOURCE_DESC (56 bytes): a BUFFER of Allocators × 16 bytes
+            var bufferDesc = stackalloc ulong[7]; // D3D12_RESOURCE_DESC (BUFFER of Allocators * 16 bytes)
             var b = (byte*)bufferDesc;
-            *(uint*)b = 1;                                  // Dimension BUFFER
-            *(ulong*)(b + 16) = Allocators * 16;            // Width
-            *(uint*)(b + 24) = 1;                           // Height
-            *(ushort*)(b + 28) = 1;                         // DepthOrArraySize
-            *(ushort*)(b + 30) = 1;                         // MipLevels
-            *(uint*)(b + 36) = 1;                           // SampleDesc.Count
-            *(uint*)(b + 44) = 1;                           // Layout ROW_MAJOR
+            *(uint*)b = 1;                        // Dimension = BUFFER
+            *(ulong*)(b + 16) = Allocators * 16;  // Width
+            *(uint*)(b + 24) = 1;                 // Height
+            *(ushort*)(b + 28) = 1;               // DepthOrArraySize
+            *(ushort*)(b + 30) = 1;               // MipLevels
+            *(uint*)(b + 36) = 1;                 // SampleDesc.Count
+            *(uint*)(b + 44) = 1;                 // Layout = ROW_MAJOR
             iid = D3D12.IidResource;
             D3D12.Check(((delegate* unmanaged<nint, uint*, uint, void*, uint, void*, Guid*, nint*, int>)dv[27])(
                 d, heapProps, 0, bufferDesc, StateCopyDest, null, &iid, &p->Readback), "CreateCommittedResource (readback)");
@@ -108,9 +106,10 @@ internal static unsafe class FsrPass
             D3D12.Check(((delegate* unmanaged<nint, uint, void*, void**, int>)D3D12.Vtbl(p->Readback)[8])(p->Readback, 0, null, &mapped), "Map");
             p->Timestamps = (ulong*)mapped;
             ulong frequency = 0;
-            ((delegate* unmanaged<nint, ulong*, int>)D3D12.Vtbl(p->Queue)[16])(p->Queue, &frequency);   // GetTimestampFrequency
+            ((delegate* unmanaged<nint, ulong*, int>)D3D12.Vtbl(p->Queue)[16])(p->Queue, &frequency);
             p->TimestampFrequency = frequency;
 
+            // Create the FidelityFX upscaling context (driver FSR 4 if available, otherwise bundled FSR 3.1)
             p->Context = FidelityFx.CreateContext(d, flags, renderWidth, renderHeight, displayWidth, displayHeight,
                 out var code, out var fromDriver);
             p->FromDriver = fromDriver ? 1 : 0;
@@ -126,28 +125,30 @@ internal static unsafe class FsrPass
     }
 
     /// <summary>
-    /// Render thread, inside a callback, after the D3D11 side wrote the inputs (top-left renderWidth × renderHeight of
-    /// <paramref name="desc"/>): records FSR into the command list and queues D3D11 signal → D3D12 wait, upscale,
-    /// signal → D3D11 wait, so later D3D11 commands see the output. Fills in the command list and the resources of
-    /// <paramref name="desc"/>; the caller sets the rest. Changes no D3D11 bindings. False after a failure
-    /// (<see cref="Pass.Failed"/>); nothing is submitted then.
+    /// Records the FSR upscale and timestamps into the next D3D12 command list without touching D3D11.
+    /// Returns the allocator slot to pass to <see cref="Submit"/>, or -1 on failure.
     /// </summary>
-    public static bool Run(Pass* p, nint context11, FidelityFx.DispatchUpscale* desc)
+    public static int Record(Pass* p, FidelityFx.DispatchUpscale* desc)
     {
         if (p->Failed != 0)
-            return false;
+            return -1;
         var slot = (int)(p->Frames % Allocators);
         var allocator = (&p->Allocator0)[slot];
-        // that allocator's list ran five frames ago and D3D11 has waited for it since; only a GPU far behind still has it
-        var completed = (delegate* unmanaged<nint, ulong>)D3D12.Vtbl(p->Fence)[8];   // GetCompletedValue
+
+        // Wait for this allocator slot to finish from 6 frames ago
+        var completed = (delegate* unmanaged<nint, ulong>)D3D12.Vtbl(p->Fence)[8];
         var until = Environment.TickCount64 + 100;
         while (completed(p->Fence) < p->AllocatorDone[slot])
         {
             if (Environment.TickCount64 > until)
-                return Fail(p, unchecked((int)0x887A0005));   // DXGI_ERROR_DEVICE_REMOVED-like: the GPU stopped
+            {
+                Fail(p, unchecked((int)0x887A0005));
+                return -1;
+            }
             Thread.Yield();
         }
 
+        // Read back the previous GPU timestamp pair for this slot
         if (p->AllocatorDone[slot] != 0 && p->TimestampFrequency != 0)
         {
             ulong t0 = p->Timestamps[slot * 2], t1 = p->Timestamps[slot * 2 + 1];
@@ -158,21 +159,26 @@ internal static unsafe class FsrPass
             }
         }
 
-        var hr = ((delegate* unmanaged<nint, int>)D3D12.Vtbl(allocator)[8])(allocator);   // allocator Reset
+        // Reset allocator and command list, then record FSR dispatch bracketed by timestamps
+        var hr = ((delegate* unmanaged<nint, int>)D3D12.Vtbl(allocator)[8])(allocator);
         if (hr < 0)
-            return Fail(p, hr);
+        {
+            Fail(p, hr);
+            return -1;
+        }
         var l = p->List;
         var lv = D3D12.Vtbl(l);
-        hr = ((delegate* unmanaged<nint, nint, nint, int>)lv[10])(l, allocator, 0);   // list Reset
+        hr = ((delegate* unmanaged<nint, nint, nint, int>)lv[10])(l, allocator, 0);
         if (hr < 0)
-            return Fail(p, hr);
+        {
+            Fail(p, hr);
+            return -1;
+        }
 
         var endQuery = (delegate* unmanaged<nint, nint, uint, uint, void>)lv[53];
         endQuery(l, p->QueryHeap, QueryTimestamp, (uint)slot * 2);
 
-        // No barriers: textures shared from D3D11 open with ALLOW_SIMULTANEOUS_ACCESS (flags 0x24), so COMMON is promoted
-        // to whatever FSR reads or writes and decays back to COMMON when the list ends (the four COMMON ↔ read / UAV
-        // transitions each way measured ~0.01 ms of GPU time).
+        // Shared D3D11 textures open with ALLOW_SIMULTANEOUS_ACCESS, so COMMON promotes/decays without explicit barriers
         desc->CommandList = l;
         desc->Color = FidelityFx.Resource.Texture(p->Color, FidelityFx.FormatRgba16F, p->RenderWidth, p->RenderHeight, false);
         desc->Depth = FidelityFx.Resource.Texture(p->Depth, FidelityFx.FormatR32F, p->RenderWidth, p->RenderHeight, false);
@@ -181,22 +187,43 @@ internal static unsafe class FsrPass
         var code = FidelityFx.Dispatch(p->Context, p->FromDriver != 0, desc);
 
         endQuery(l, p->QueryHeap, QueryTimestamp, (uint)slot * 2 + 1);
-        ((delegate* unmanaged<nint, nint, uint, uint, uint, nint, ulong, void>)lv[54])(   // ResolveQueryData
+        ((delegate* unmanaged<nint, nint, uint, uint, uint, nint, ulong, void>)lv[54])(
             l, p->QueryHeap, QueryTimestamp, (uint)slot * 2, 2, p->Readback, (ulong)slot * 16);
-        hr = ((delegate* unmanaged<nint, int>)lv[9])(l);   // Close
+        hr = ((delegate* unmanaged<nint, int>)lv[9])(l);
         if (code != 0)
-            return Fail(p, 0x7F000000 | code);
+        {
+            Fail(p, 0x7F000000 | code);
+            return -1;
+        }
         if (hr < 0)
-            return Fail(p, hr);
+        {
+            Fail(p, hr);
+            return -1;
+        }
+        return slot;
+    }
 
-        var c4 = D3D12.Vtbl(p->Context11);   // ID3D11DeviceContext4: 147 Signal, 148 Wait
-        var qv = D3D12.Vtbl(p->Queue);       // ID3D12CommandQueue: 10 ExecuteCommandLists, 14 Signal, 15 Wait
+    /// <summary>
+    /// Synchronizes the queues around the recorded D3D12 upscale:
+    /// D3D11 Signal + Flush -> D3D12 Wait -> ExecuteCommandLists -> D3D12 Signal -> D3D11 Wait.
+    /// </summary>
+    public static bool Submit(Pass* p, int slot)
+    {
+        if (p->Failed != 0 || slot < 0)
+            return false;
+        var l = p->List;
+        var c4 = D3D12.Vtbl(p->Context11); // ID3D11DeviceContext4: 111 Flush, 147 Signal, 148 Wait
+        var qv = D3D12.Vtbl(p->Queue);     // ID3D12CommandQueue: 10 ExecuteCommandLists, 14 Signal, 15 Wait
         ulong toD3D12 = p->Value + 1, toD3D11 = p->Value + 2;
-        hr = ((delegate* unmanaged<nint, nint, ulong, int>)c4[147])(p->Context11, p->Fence11, toD3D12);
+
+        // Hand off packed D3D11 inputs to D3D12 and flush so the Signal reaches the GPU immediately
+        var hr = ((delegate* unmanaged<nint, nint, ulong, int>)c4[147])(p->Context11, p->Fence11, toD3D12);
         if (hr < 0)
             return Fail(p, hr);
-        // no Flush: the wait below is queued after the signal in the same context, so D3D11 submits them in order
+        ((delegate* unmanaged<nint, void>)c4[111])(p->Context11);
         p->Value = toD3D12;
+
+        // Wait on D3D12, execute FSR, and signal back to D3D11
         hr = ((delegate* unmanaged<nint, nint, ulong, int>)qv[15])(p->Queue, p->Fence, toD3D12);
         if (hr < 0)
             return Fail(p, hr);
@@ -207,9 +234,13 @@ internal static unsafe class FsrPass
         p->Value = toD3D11;
         p->AllocatorDone[slot] = toD3D11;
         p->Frames++;
+
         hr = ((delegate* unmanaged<nint, nint, ulong, int>)c4[148])(p->Context11, p->Fence11, toD3D11);
         return hr >= 0 || Fail(p, hr);
     }
+
+    public static bool Run(Pass* p, nint context11, FidelityFx.DispatchUpscale* desc) =>
+        Record(p, desc) is var slot && slot >= 0 && Submit(p, slot);
 
     private static bool Fail(Pass* p, int hr)
     {
@@ -217,11 +248,7 @@ internal static unsafe class FsrPass
         return false;
     }
 
-    /// <summary>
-    /// Once nothing records it any more: waits for the GPU to finish with it, then destroys the FSR context and releases
-    /// everything. If the GPU still isn't done after 3 s it is left allocated, since freeing what the GPU still uses can
-    /// crash the driver. 3 s is longer than Windows takes to reset a hung GPU, after which the fence reads as done.
-    /// </summary>
+    /// <summary>Waits for the GPU to finish all queued D3D12 work, then destroys the FSR context and COM objects.</summary>
     public static void Release(Pass* p)
     {
         if (p == null)
@@ -233,7 +260,7 @@ internal static unsafe class FsrPass
             while (completed(p->Fence) < p->Value)
             {
                 if (Environment.TickCount64 > until)
-                    return;
+                    return; // leave allocated if the GPU hung to avoid crashing the driver
                 Thread.Sleep(1);
             }
         }

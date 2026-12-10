@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using Dalamud.Bindings.ImGui;
@@ -11,86 +12,104 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
+using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.Upscaling;
 
 /// <summary>
-/// Fixed upscaler quality modes for the upscaler chosen in the game's settings (FSR or DLSS), instead of the game's
-/// frame-time driven dynamic resolution. With FSR, FSR 4 replaces the game's FSR 1 (FSR 3.1 on GPUs without FSR 4;
-/// <see cref="FsrUpscaler"/>), at the same render scale and sharpening. Nothing here is saved to the game's
-/// configuration: the fields below are held in memory every frame while on, and given back when switched off (unless the game changed them in the meantime).
-///
-/// How the game drives them (game build 2026.11.25; the code finds every address by signature, the addresses below
-/// are that build's):
-/// - GraphicsConfig+0x54 = upscaler (1 FSR 1, 2 DLSS); +0x4C = 3D resolution scale; +0x44 dynamic resolution option;
-///   +0x45 "dynamic allowed in this scene" (written from a scene flag at 0x1417CB614, cleared and saved around
-///   0x1400EBA2E); +0x55 DLSS quality selector, no config option, set to 4 (Balanced) on every upscaler change.
-/// - Dlss::UpdateSettings (0x1403758A0, every frame from the PEM update 0x14035F6BC) maps +0x55 to an NGX quality only
-///   when +0x45 is set; otherwise it asks NGX for DLAA. So in scenes without +0x45 DLSS runs as DLAA at full size, and
-///   elsewhere as Balanced with the render height moved by frame time between NGX's min and max (UpdateRenderHeight
-///   0x1402DA6D0 steps RTM+0x702 by 9/18 px inside [RTM+0x706, RTM+0x704]).
-/// - FSR: RTM+0x71C follows GraphicsConfig+0x4C (0x1402DAC27, which also triggers the resize that recomputes the range),
-///   and the FSR 1 pass runs while it is below 1 (0x1402DACAC). Max height = display × scale, min = 2/3 of it
-///   (SetupRenderHeightRange 0x1402DB7D0); the height only moves while +0x44 and +0x45 are set.
-/// - DLSS preset: the feature creation (0x140375FE9) sets DLSS.Hint.Render.Preset.{DLAA,Quality,Balanced,Performance,
-///   UltraPerformance} all to Requested+0x24, and UpdateSettings writes that as the constant 3 (preset C) at 0x140375A84.
+/// Controls FFXIV's upscaler in memory without touching the game's saved configuration:
+/// - Locks DLSS or FSR to a fixed quality mode instead of frame-time dynamic resolution.
+/// - Replaces FSR 1 with FSR 3.1 / FSR 4 via <see cref="FsrUpscaler"/>.
+/// - Skips pre-upscale edge smoothing (CMAA2/TSCMAA) and aligns projection jitter for DLSS.
+/// - Restores all modified game fields when disabled or unloaded.
 /// </summary>
 internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 {
-    /// <summary>Custom renders at <see cref="CustomScale"/> × the output size; at 1 that is Lumina's FSR as anti-aliasing
-    /// (FSR 1 then does nothing). FSR only: with DLSS, Custom leaves the game's own mode.</summary>
-    public enum QualityMode { Quality, Balanced, Performance, UltraPerformance, Custom }
+    public enum UpscalerChoice { Game, Fsr, Dlss }
 
-    /// <summary>NVSDK_NGX_DLSS_Hint_Render_Preset values; Game = leave the game's constant (C).</summary>
-    public enum DlssPreset : uint { Game = uint.MaxValue, Default = 0, J = 10, K = 11, L = 12, M = 13 }
+    public enum QualityMode { Native, Quality, Balanced, Performance, UltraPerformance, Custom }
+
+    /// <summary>DLSS model family. Each resolves to the NVIDIA preset matched to the active mode and DLL version.</summary>
+    public enum DlssModel { Game, Cnn, Transformer }
 
     public override string Id => "upscaling";
     public override string Title => "Upscaling";
-    // Fixed quality mode for the upscaler picked in the game's settings (DLSS or FSR): Quality, Balanced, Performance,
-    // Ultra Performance or a custom render scale, instead of the game's dynamic resolution. Nothing is saved to
-    // the game's settings; off gives the game's values back.
-    public override string Summary => "Locks the upscaler to a fixed quality mode.";
+    public override string Summary => "Controls the upscaler, fixed quality modes, DLSS model, and FSR 3.1/4 replacement.";
 
-    /// <summary>The mode held while on (setting "mode").</summary>
-    public QualityMode Mode { get; set; } = QualityMode.Quality;
+    public UpscalerChoice Upscaler
+    {
+        get => upscaler;
+        set
+        {
+            if (upscaler == value)
+                return;
+            upscaler = value;
+            dlssRejected = false;
+        }
+    }
 
-    /// <summary>The render scale of <see cref="QualityMode.Custom"/> (setting "customScale"), kept within 0.5 to 1.</summary>
+    public QualityMode Mode
+    {
+        get => mode;
+        set
+        {
+            if (mode == value)
+                return;
+            mode = value;
+            dlssRejected = false;
+        }
+    }
+
     public float CustomScale
     {
         get => customScale;
         set => customScale = float.IsFinite(value) ? Math.Clamp(value, MinCustomScale, 1) : 1;
     }
 
-    private float customScale = 1;
+    public DlssModel Model
+    {
+        get => model;
+        set
+        {
+            if (model == value)
+                return;
+            model = value;
+            dlssRejected = false;
+        }
+    }
 
-    /// <summary>The DLSS model preset requested from NGX; takes effect when the game recreates its DLSS feature.</summary>
-    public DlssPreset Preset { get; set; } = DlssPreset.Game;
-
-    /// <summary>
-    /// FSR 1 RCAS sharpening in stops (0 = sharpest, higher = softer); null = the game's. The game always runs RCAS
-    /// (GraphicsConfig+0x60 = 1) at a fixed 0.25 (+0x5C) with no option for it; the pass at 0x140372D38 reads both
-    /// and uploads exp2(-sharpness).
-    /// </summary>
+    /// <summary>FSR sharpening in stops (0 = sharpest, 2 = softest); null keeps the game's default (0.25).</summary>
     public float? FsrSharpness { get; set; }
 
-    // DLSS: GraphicsConfig+0x55 value and NGX PerfQualityValue per mode (the switch at 0x140375904).
-    private static readonly byte[] DlssSelector = [3, 4, 5, 6];
-    private static readonly int[] NgxMode = [2, 1, 0, 3];
-    // FSR: the render scale of each fixed mode (AMD's ratios 1.5, 1.7, 2.0, 3.0).
-    private static readonly float[] FsrScale = [1 / 1.5f, 1 / 1.7f, 0.5f, 1 / 3f];
-    private const float MinCustomScale = 0.5f;
+    private UpscalerChoice upscaler = UpscalerChoice.Game;
+    private QualityMode mode = QualityMode.Quality;
+    private DlssModel model = DlssModel.Game;
+    private float customScale = 1;
 
-    private float RenderScale => Mode == QualityMode.Custom ? CustomScale : FsrScale[(int)Mode];
+    // DLSS mode mapping: game GraphicsConfig.DlssQuality selector and NGX PerfQualityValue
+    private static readonly byte[] DlssSelector = [1, 3, 4, 5, 6];
+    private static readonly int[] NgxMode = [NgxDlaa, 2, 1, 0, 3];
+    // Standard AMD FSR ratios (1.0x native AA, 1.5x, 1.7x, 2.0x, 3.0x)
+    private static readonly float[] FsrScale = [1f, 1 / 1.5f, 1 / 1.7f, 0.5f, 1 / 3f];
+    private const float MinCustomScale = 0.5f;
 
     private const byte UpscalerFsr = 1;
     private const byte UpscalerDlss = 2;
     private const int NgxDlaa = 5;
+    private const uint UpscalerDirtyMask = 0x0A; // GraphicsConfig+0x08 dirty bits set on upscaler switch
+    // NVSDK_NGX_DLSS_Hint_Render_Preset values
+    private const uint PresetC = 3, PresetE = 5, PresetF = 6, PresetJ = 10, PresetK = 11, PresetL = 12, PresetM = 13;
 
-    // ---- held fields ----
+    private float RenderScale => Mode == QualityMode.Custom ? CustomScale : FsrScale[(int)Mode];
+    private QualityMode EffectiveDlssMode => Mode == QualityMode.Custom ? QualityMode.Quality : Mode;
 
+    // Game fields held in memory every frame while active and restored on disable
+    private readonly Held<byte> upscalerType = new();
     private readonly Held<byte> dlssSelector = new();
     private readonly Held<bool> dynamicActive = new();
-    private readonly Held<ushort> heightTarget = new(), heightMax = new(), heightMin = new();
+    private readonly Held<byte> dynamicStep = new();
+    private readonly Held<ushort> heightTarget = new();
+    private readonly Held<float> jitterMultiplier = new();
     private readonly Held<float> rezoScale = new();
     private readonly Held<byte> dynamicEnable = new();
     private readonly Held<float> fsrSharpness = new();
@@ -98,13 +117,21 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     private FsrUpscaler fsr = null!;
     private nint presetPatch;
     private uint presetOriginal;
-    private string? reason = "off";   // null: FSR, described by FsrStatus when asked (no string per frame)
+    private Version? dlssVersion;
+    private bool dlssVersionFromLoadedModule;
+    private string? reason = "off";
+    private bool dlssActive;
+    private bool dlssRejected; // prevents retrying DLSS every frame if NGX bounces the game back to FSR
+
+    protected override void Setup() =>
+        fsr = new FsrUpscaler(Host, Log, AddShaders<FsrUpscaler.PackShader>(FsrUpscaler.ShaderFile, FsrUpscaler.BuildPack));
 
     protected override string? OnEnable()
     {
         if (GraphicsConfig.Instance() == null || RenderTargetManager.Instance() == null || Device.Instance() == null)
             return "the renderer is not up yet";
         FindPresetPatch();
+        dlssRejected = false;
         reason = "starting";
         return null;
     }
@@ -114,7 +141,9 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         fsr.Stop();
         ReleaseDlss();
         ReleaseFsr();
+        ReleaseUpscaler(GraphicsConfig.Instance());
         WritePreset(presetOriginal);
+        dlssRejected = false;
         reason = "off";
     }
 
@@ -125,24 +154,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         fsr.Dispose();
     }
 
-    protected override void Setup() =>
-        fsr = new FsrUpscaler(Host, Log, AddShaders<FsrUpscaler.PackShader>(FsrUpscaler.ShaderFile, FsrUpscaler.BuildPack));
-
-    public override void BeforeMainView() => fsr.BeforeMainView();
-
-    public override void Record(nint context)
-    {
-        var gc = GraphicsConfig.Instance();
-        if (gc == null || gc->GraphicsRezoUpscaleType != UpscalerFsr)
-        {
-            fsr.Stop();
-            return;
-        }
-        // the game's FSR 1 RCAS settings (held by ApplyFsr when set here): stops, 0 = sharpest; FFX sharpness = 1 − stops / 2
-        var g = (byte*)gc;
-        fsr.Record(context, g[KernelOffsets.GameConfigFsrSharpen] != 0,
-            Math.Clamp(1 - *(float*)(g + KernelOffsets.GameConfigFsrSharpness) / 2, 0, 1));
-    }
+    // ---- per-frame update and command-list recording ----
 
     public override void Update()
     {
@@ -157,6 +169,11 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             reason = "no renderer";
             return;
         }
+
+        // Apply the user's upscaler override (FSR or DLSS) if requested, or follow the game's setting
+        if (!ApplyUpscalerChoice(gc, device))
+            return;
+
         switch (gc->GraphicsRezoUpscaleType)
         {
             case UpscalerDlss:
@@ -175,49 +192,143 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         }
     }
 
+    public override void Record(nint context)
+    {
+        var gc = GraphicsConfig.Instance();
+        if (gc == null)
+        {
+            fsr.Stop();
+            return;
+        }
+        if (gc->GraphicsRezoUpscaleType == UpscalerDlss)
+        {
+            fsr.Stop();
+            if (dlssActive)
+                SkipPreDlssAa((Context*)context);
+            return;
+        }
+        if (gc->GraphicsRezoUpscaleType != UpscalerFsr)
+        {
+            fsr.Stop();
+            return;
+        }
+        // Convert the game's RCAS stops (0 = sharpest, 2 = softest) to FFX sharpness (0..1)
+        var g = (byte*)gc;
+        var sharpen = g[KernelOffsets.GameConfigFsrSharpen] != 0;
+        var sharpness = Math.Clamp(1 - *(float*)(g + KernelOffsets.GameConfigFsrSharpness) / 2, 0, 1);
+        fsr.Record(context, sharpen, sharpness);
+    }
+
+    /// <summary>
+    /// Holds GraphicsConfig.GraphicsRezoUpscaleType when the user explicitly selects FSR or DLSS.
+    /// Returns false if DLSS was rejected by NGX so we stop retrying until the user changes settings.
+    /// </summary>
+    private bool ApplyUpscalerChoice(GraphicsConfig* gc, Device* device)
+    {
+        var want = Upscaler switch
+        {
+            UpscalerChoice.Fsr => UpscalerFsr,
+            UpscalerChoice.Dlss when device->IsDlssSupported => UpscalerDlss,
+            _ => (byte)0,
+        };
+
+        if (want == 0)
+        {
+            ReleaseUpscaler(gc);
+            return true;
+        }
+
+        // If we held DLSS last frame and the game bounced it back to FSR, NGX rejected this mode/preset
+        if (want == UpscalerDlss && upscalerType.Active && upscalerType.WrittenValue == UpscalerDlss
+            && gc->GraphicsRezoUpscaleType != UpscalerDlss)
+            dlssRejected = true;
+
+        if (dlssRejected && want == UpscalerDlss)
+        {
+            ReleaseDlss();
+            ReleaseUpscaler(gc);
+            reason = $"DLSS failed to start for {Label(EffectiveDlssMode, dlss: true)} ({Model})";
+            return false;
+        }
+
+        var before = gc->GraphicsRezoUpscaleType;
+        upscalerType.Hold(&gc->GraphicsRezoUpscaleType, want);
+        if (before != want)
+            MarkUpscalerChanged(gc);
+        return true;
+    }
+
+    private void ReleaseUpscaler(GraphicsConfig* gc)
+    {
+        if (!upscalerType.Active || gc == null)
+        {
+            upscalerType.Release();
+            return;
+        }
+        var before = gc->GraphicsRezoUpscaleType;
+        upscalerType.Release();
+        if (gc->GraphicsRezoUpscaleType != before)
+            MarkUpscalerChanged(gc);
+    }
+
+    private static void MarkUpscalerChanged(GraphicsConfig* gc) =>
+        *(uint*)((byte*)gc + KernelOffsets.GameConfigDirtyFlags) |= UpscalerDirtyMask;
+
+    /// <summary>
+    /// Locks DLSS to the requested quality mode and optimal render height, disables dynamic height stepping,
+    /// and compensates the game's projection jitter attenuation so DLSS receives 1:1 sub-pixel jitter.
+    /// </summary>
     private void ApplyDlss(GraphicsConfig* gc, RenderTargetManager* rtm, Device* device)
     {
-        var dlss = PostEffectManager.Instance() is var pem && pem != null ? pem->Dlss : null;
+        dlssActive = false;
+        var pem = PostEffectManager.Instance();
+        var dlss = pem == null ? null : pem->Dlss;
         if (dlss == null || !device->IsDlssSupported)
         {
             ReleaseDlss();
-            reason = "DLSS selected but not available";
+            reason = "DLSS is not available on this GPU";
             return;
         }
-        if (Mode == QualityMode.Custom)
-        {
-            ReleaseDlss();
-            reason = "the custom render scale works with FSR only";
-            return;
-        }
-        var ngx = NgxMode[(int)Mode];
-        // An unsupported mode makes UpdateSettings fail, and the game then switches the upscaler to FSR
-        // (0x14035F6E4 writes +0x54 = 1, +0x55 = 4).
+
+        var dlssMode = EffectiveDlssMode;
+        var ngx = NgxMode[(int)dlssMode];
         if ((dlss->QualityModes[ngx].Flags & Dlss.QualityModeFlags.Supported) == 0)
         {
             ReleaseDlss();
-            reason = $"DLSS {Mode} not supported by NGX";
+            reason = $"DLSS {Label(dlssMode, dlss: true)} is not supported by NGX";
             return;
         }
-        dlssSelector.Hold((byte*)&gc->DlssQuality, DlssSelector[(int)Mode]);
-        dynamicActive.Hold(&gc->DynamicRezoActive, true);
 
-        // NGX's own optimal height for the mode (cached per mode for the queried output size), else the mode's ratio
-        var height = (ushort)MathF.Round(device->Height * DlssRatio(Mode));
-        if (dlss->QueriedOutputHeight == device->Height && NgxSettings(dlss, ngx) is { } s && s.OptimalHeight > 0)
-            height = (ushort)s.OptimalHeight;
-        // min = max = target: the frame-time stepping (0x1402DA6D0) is clamped into an empty range
-        heightMax.Hold(&rtm->MaxRenderHeight, height);
-        heightMin.Hold(&rtm->MinRenderHeight, height);
+        // Select the NGX quality mode and disable frame-time +/- 9/18 px stepping
+        dlssSelector.Hold((byte*)&gc->DlssQuality, DlssSelector[(int)dlssMode]);
+        dynamicActive.Hold(&gc->DynamicRezoActive, true);
+        dynamicStep.Hold((byte*)gc + KernelOffsets.GameConfigDynamicStep, 0);
+
+        // Lock RenderHeight to NGX's optimal height (do not overwrite MaxRenderHeight, which triggers resets)
+        var height = (ushort)MathF.Round(device->Height * DlssRatio(dlssMode));
+        if (dlss->QueriedOutputHeight == device->Height && NgxSettings(dlss, ngx) is { OptimalHeight: > 0 } s)
+            height = (ushort)Math.Clamp(s.OptimalHeight, s.MinHeight > 0 ? s.MinHeight : 1u, s.MaxHeight > 0 ? s.MaxHeight : device->Height);
         heightTarget.Hold(&rtm->RenderHeight, height);
 
-        WritePreset(Preset == DlssPreset.Game ? presetOriginal : (uint)Preset);
-        reason = $"DLSS {Mode}, render height {height}";
+        // Cancel FFXIV's (CurrentHeight / MaxRenderHeight * GraphicsRezoScale)^2 jitter attenuation so
+        // projection jitter matches the unscaled Halton offset passed to NGX
+        var currentH = *(ushort*)((byte*)rtm + KernelOffsets.RenderTargets.CurrentHeight);
+        if (rtm->MaxRenderHeight > 0 && currentH > 0)
+        {
+            var scale = currentH / (float)rtm->MaxRenderHeight * gc->GraphicsRezoScale;
+            if (scale > 0)
+                jitterMultiplier.Hold(&gc->JitterMultiplier, 0.001f + 0.999f / (scale * scale));
+        }
+
+        WritePreset(ResolveDlssPreset(Model, dlssMode, GetDlssVersion(dlss)));
+        dlssActive = true;
+        reason = null;
     }
 
+    /// <summary>Sets the fixed 3D resolution scale and optional RCAS sharpening for FSR.</summary>
     private void ApplyFsr(GraphicsConfig* gc)
     {
-        // The game's own 3D-resolution-scale path: RTM+0x71C follows +0x4C and the range is recomputed natively.
+        dlssActive = false;
         rezoScale.Hold(&gc->GraphicsRezoScale, RenderScale);
         dynamicEnable.Hold(&gc->DynamicRezoEnable, 0);
         if (FsrSharpness is { } sharpness)
@@ -229,12 +340,13 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
     private void ReleaseDlss()
     {
-        var wasHeld = heightMax.Active;
+        var wasHeld = heightTarget.Active;
+        dlssActive = false;
         dlssSelector.Release();
         dynamicActive.Release();
+        dynamicStep.Release();
         heightTarget.Release();
-        heightMax.Release();
-        heightMin.Release();
+        jitterMultiplier.Release();
         WritePreset(presetOriginal);
         if (wasHeld)
             RestoreDlssRange();
@@ -248,9 +360,90 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     }
 
     /// <summary>
-    /// The range the game itself would set for its own mode now (SetupRenderHeightRange takes NGX's min/max of the
-    /// mode UpdateSettings picks), so a resize while on does not leave the forced mode's range behind.
+    /// Walks the main-view post-effect commands and nops pre-DLSS CMAA2/TSCMAA dispatches and history copies while
+    /// keeping the ToneMapped -> SceneColor copy, so DLSS gets clean input without modifying AntiAliasing.
     /// </summary>
+    private static void SkipPreDlssAa(Context* ctx)
+    {
+        var rtm = RenderTargetManager.Instance();
+        var pem = PostEffectManager.Instance();
+        var dlss = pem == null ? null : pem->Dlss;
+        if (rtm == null || dlss == null)
+            return;
+
+        // Read main-view command list header safely in case of a game patch
+        const uint postKey = 0xCDFFFFFF;
+        const int first = KernelOffsets.ViewCommands.First, size = KernelOffsets.ViewCommands.ChunkCount + 4 - first;
+        var header = stackalloc byte[size];
+        if (!ModuleInfo.TryRead((nint)ctx + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride + first, size, header))
+            return;
+        byte* head = *(byte**)header, write = *(byte**)(header + KernelOffsets.ViewCommands.Write - first);
+        var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount - first);
+        if (head == null || write == null || chunks <= 0 || chunks > 4096)
+            return;
+
+        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        var toneMapped = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ToneMapped);
+        var scratch = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UpscaleInput);
+
+        // Collect all AA commands between Copy(SceneColor <- ToneMapped) and the DLSS evaluate callback
+        var aaCmds = stackalloc nint[16];
+        var aaCount = 0;
+        var inAa = false;
+        var foundDlss = false;
+        var chunk = head;
+        for (var c = 0; c < chunks && chunk != null && !foundDlss; c++)
+        {
+            var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
+            var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
+            for (var i = 0; i < end; i++)
+            {
+                var e = chunk + i * KernelOffsets.ViewCommands.EntrySize;
+                var cmd = *(RenderCommandType**)(e + 8);
+                if (*(uint*)e != postKey || cmd == null)
+                    continue;
+
+                if (*cmd == RenderCommandType.CopySubresourceRegion)
+                {
+                    var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
+                    var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
+                    if (dst == scene && src == toneMapped)
+                    {
+                        inAa = true;
+                        aaCount = 0;
+                    }
+                    else if (inAa && scratch != null && dst == scratch && src == scene && aaCount < 16)
+                    {
+                        aaCmds[aaCount++] = (nint)cmd;
+                    }
+                }
+                else if (inAa && *cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect or RenderCommandType.Draw)
+                {
+                    if (aaCount < 16)
+                        aaCmds[aaCount++] = (nint)cmd;
+                }
+                else if (*cmd == RenderCommandType.Callback)
+                {
+                    var cb = (RenderCommandCallback*)cmd;
+                    if (cb->Argument != null && *(nint*)((byte*)cb->Argument + KernelOffsets.DlssArgOwner) == (nint)dlss)
+                    {
+                        foundDlss = true;
+                        break;
+                    }
+                }
+            }
+            if (last)
+                break;
+            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
+        }
+
+        if (!foundDlss)
+            return;
+        for (var i = 0; i < aaCount; i++)
+            *(RenderCommandType*)aaCmds[i] = RenderCommandType.None;
+    }
+
+    /// <summary>Restores the game's native DLSS render-height range after releasing our height lock.</summary>
     private static void RestoreDlssRange()
     {
         var gc = GraphicsConfig.Instance();
@@ -268,7 +461,6 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         rtm->RenderHeight = (ushort)s.MaxHeight;
     }
 
-    /// <summary>The game's selector → NGX mode, as UpdateSettings does it (0x140375904; 0 = by output pixels).</summary>
     private static int GameNgxMode(byte selector, Device* device)
     {
         var pixels = (long)device->Width * device->Height;
@@ -287,6 +479,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
     private static float DlssRatio(QualityMode mode) => mode switch
     {
+        QualityMode.Native => 1f,
         QualityMode.Quality => 2 / 3f,
         QualityMode.Balanced => 0.58f,
         QualityMode.Performance => 0.5f,
@@ -299,7 +492,82 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         return dlss->RenderSettingsByMode.TryGetValuePointer(ngx, out s) && s != null ? *s : null;
     }
 
-    // ---- DLSS preset (code patch of one immediate) ----
+    // ---- DLSS version detection and preset resolution ----
+
+    private Version? GetDlssVersion(Dlss* dlss)
+    {
+        var loaded = dlss != null && dlss->NgxFeature != null;
+        if (dlssVersion != null && (dlssVersionFromLoadedModule || !loaded))
+            return dlssVersion;
+        try
+        {
+            // Prefer the loaded module so NVIDIA App OTA overrides are detected accurately
+            foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
+            {
+                if (!m.ModuleName.Equals("nvngx_dlss.dll", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var info = m.FileVersionInfo;
+                dlssVersion = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart);
+                dlssVersionFromLoadedModule = true;
+                return dlssVersion;
+            }
+            if (dlssVersion == null && Environment.ProcessPath is { } exe)
+            {
+                var path = Path.Combine(Path.GetDirectoryName(exe)!, "nvngx_dlss.dll");
+                if (File.Exists(path))
+                {
+                    var info = FileVersionInfo.GetVersionInfo(path);
+                    dlssVersion = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart);
+                }
+            }
+        }
+        catch { }
+        return dlssVersion;
+    }
+
+    private static bool HasPresetE(Version? v) => v != null && (v.Major > 3 || (v.Major == 3 && v.Minor >= 7));
+    private static bool HasTransformer(Version? v) => v != null && (v.Major > 310 || (v.Major == 310 && v.Minor >= 1));
+    private static bool HasPresetK(Version? v) => v != null && (v.Major > 310 || (v.Major == 310 && v.Minor >= 2));
+    private static bool HasTransformerV2(Version? v) => v != null && (v.Major > 310 || (v.Major == 310 && v.Minor >= 5));
+
+    /// <summary>
+    /// Maps (model, mode, installed DLL version) to the exact NGX preset designed for that mode:
+    /// - CNN: F for DLAA / Ultra performance; E for Quality / Balanced / Performance (C on stock DLSS 3.5).
+    /// - Transformer (310.1+): K for DLAA / Quality / Balanced, M for Performance (310.5+), L for Ultra performance (310.5+).
+    /// </summary>
+    private uint ResolveDlssPreset(DlssModel choice, QualityMode dlssMode, Version? v)
+    {
+        if (choice == DlssModel.Transformer && !HasTransformer(v))
+            choice = DlssModel.Cnn;
+        return choice switch
+        {
+            DlssModel.Game => presetOriginal != 0 ? presetOriginal : PresetC,
+            DlssModel.Cnn => dlssMode is QualityMode.Native or QualityMode.UltraPerformance
+                ? PresetF
+                : HasPresetE(v) ? PresetE : PresetC,
+            DlssModel.Transformer => dlssMode switch
+            {
+                QualityMode.UltraPerformance => HasTransformerV2(v) ? PresetL : HasPresetK(v) ? PresetK : PresetJ,
+                QualityMode.Performance => HasTransformerV2(v) ? PresetM : HasPresetK(v) ? PresetK : PresetJ,
+                _ => HasPresetK(v) ? PresetK : PresetJ,
+            },
+            _ => presetOriginal != 0 ? presetOriginal : PresetC,
+        };
+    }
+
+    private static string PresetLetter(uint preset) => preset switch
+    {
+        PresetC => "C",
+        PresetE => "E",
+        PresetF => "F",
+        PresetJ => "J",
+        PresetK => "K",
+        PresetL => "L",
+        PresetM => "M",
+        _ => preset.ToString(CultureInfo.InvariantCulture),
+    };
+
+    // ---- DLSS preset code patch ----
 
     private void FindPresetPatch()
     {
@@ -309,8 +577,6 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         {
             var at = Plugin.SigScanner.ScanText(KernelOffsets.Signatures.DlssPreset) + KernelOffsets.DlssPresetImmediate;
             var value = *(uint*)at;
-            // only the constant the game ships (3 = C); anything else means the code is not what was analysed, or
-            // a previous load left it patched
             if (value != 3)
             {
                 log.Warning($"[upscaling] preset constant at {at:X} is {value}, expected 3; preset override disabled");
@@ -349,15 +615,18 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     [LibraryImport("kernel32.dll")]
     private static partial nint GetCurrentProcess();
 
-    // ---- settings (saved by the manager, set from the window and the bridge) ----
+    // ---- settings and UI ----
 
-    private const string ModeSetting = "mode", ScaleSetting = "customScale", PresetSetting = "preset", SharpnessSetting = "fsrSharpness";
+    private const string UpscalerSetting = "upscaler", ModeSetting = "mode", ScaleSetting = "customScale",
+        ModelSetting = "dlssModel", LegacyPresetSetting = "preset", SharpnessSetting = "fsrSharpness";
+    private const float ControlWidth = 220;
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
     {
+        [UpscalerSetting] = Upscaler.ToString(),
         [ModeSetting] = Mode.ToString(),
         [ScaleSetting] = CustomScale.ToString("0.##", CultureInfo.InvariantCulture),
-        [PresetSetting] = Preset.ToString(),
+        [ModelSetting] = Model.ToString(),
         [SharpnessSetting] = FsrSharpness is { } v ? v.ToString("0.##", CultureInfo.InvariantCulture) : "game",
     };
 
@@ -365,8 +634,16 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     {
         switch (name)
         {
-            case ModeSetting when Enum.TryParse<QualityMode>(value, true, out var mode):
-                Mode = mode;
+            case UpscalerSetting when Enum.TryParse<UpscalerChoice>(value, true, out var choice):
+                Upscaler = choice;
+                return null;
+            case UpscalerSetting:
+                return $"upscaler: {string.Join(", ", Enum.GetNames<UpscalerChoice>())}";
+            case ModeSetting when value.Equals("dlaa", StringComparison.OrdinalIgnoreCase):
+                Mode = QualityMode.Native;
+                return null;
+            case ModeSetting when Enum.TryParse<QualityMode>(value, true, out var q):
+                Mode = q;
                 return null;
             case ModeSetting:
                 return $"mode: {string.Join(", ", Enum.GetNames<QualityMode>())}";
@@ -375,16 +652,24 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                 return null;
             case ScaleSetting:
                 return "customScale: 0.5 to 1";
-            case PresetSetting when Enum.TryParse<DlssPreset>(value, true, out var preset) && Enum.IsDefined(preset):
-                Preset = preset;
+            case ModelSetting when Enum.TryParse<DlssModel>(value, true, out var m):
+                Model = m;
                 return null;
-            case PresetSetting:
-                return $"preset: {string.Join(", ", Enum.GetNames<DlssPreset>())}";
+            case ModelSetting:
+                return $"dlssModel: {string.Join(", ", Enum.GetNames<DlssModel>())}";
+            case LegacyPresetSetting:
+                // Migrate legacy per-letter preset settings cleanly without logging config warnings
+                Model = value.ToUpperInvariant() switch
+                {
+                    "J" or "K" or "L" or "M" => DlssModel.Transformer,
+                    "DEFAULT" => DlssModel.Cnn,
+                    _ => DlssModel.Game,
+                };
+                return null;
             case SharpnessSetting when value.Equals("game", StringComparison.OrdinalIgnoreCase):
                 FsrSharpness = null;
                 return null;
-            case SharpnessSetting when float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var v)
-                                       && float.IsFinite(v):
+            case SharpnessSetting when float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && float.IsFinite(v):
                 FsrSharpness = Math.Clamp(v, 0, 2);
                 return null;
             case SharpnessSetting:
@@ -396,41 +681,135 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
     public override void DrawSettings(Action<string, string> set)
     {
-        Combo("Mode", Mode, v => set(ModeSetting, v), Label);
-        if (Mode == QualityMode.Custom)
+        var gc = GraphicsConfig.Instance();
+        var device = Device.Instance();
+        var pem = PostEffectManager.Instance();
+        var dlss = pem == null ? null : pem->Dlss;
+        var dlssSupported = device != null && device->IsDlssSupported;
+        var gameType = gc == null ? UpscalerFsr : (upscalerType.Active ? upscalerType.GameValue : gc->GraphicsRezoUpscaleType);
+
+        // Determine which upscaler controls to show based on user choice and GPU support
+        var showingDlss = dlssSupported && (Upscaler == UpscalerChoice.Dlss || (Upscaler == UpscalerChoice.Game && gameType == UpscalerDlss));
+
+        if (dlssSupported)
         {
-            var scale = CustomScale;
-            ImGui.SetNextItemWidth(220);
-            if (ImGui.SliderFloat("Render scale", ref scale, MinCustomScale, 1, "%.2fx", ImGuiSliderFlags.AlwaysClamp))
-                CustomScale = scale;   // live while dragging or typing; saved once on release
-            if (ImGui.IsItemDeactivatedAfterEdit())
-                set(ScaleSetting, scale.ToString("0.##", CultureInfo.InvariantCulture));
+            var gameLabel = gameType == UpscalerDlss ? "Game (DLSS)" : "Game (FSR)";
+            Combo("Upscaler", Upscaler, v => set(UpscalerSetting, v), v => v switch
+            {
+                UpscalerChoice.Game => gameLabel,
+                UpscalerChoice.Fsr => "FSR",
+                UpscalerChoice.Dlss => "DLSS",
+                _ => v.ToString(),
+            });
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("How much of the output resolution the game renders. 1x is anti-aliasing only. FSR only.");
+                ImGui.SetTooltip("Pick FSR or DLSS directly, or follow the game's System Configuration.");
         }
-        Combo("DLSS preset", Preset, v => set(PresetSetting, v));
+
+        if (showingDlss)
+        {
+            DrawDlssModeCombo(dlss, set);
+            DrawDlssModelCombo(dlss, set);
+        }
+        else
+        {
+            Combo("Mode", Mode, v => set(ModeSetting, v), m => Label(m, dlss: false));
+            if (Mode == QualityMode.Custom)
+            {
+                var scale = CustomScale;
+                ImGui.SetNextItemWidth(ControlWidth);
+                if (ImGui.SliderFloat("Render scale", ref scale, MinCustomScale, 1, "%.2fx", ImGuiSliderFlags.AlwaysClamp))
+                    CustomScale = scale;
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                    set(ScaleSetting, scale.ToString("0.##", CultureInfo.InvariantCulture));
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Render resolution as a fraction of display resolution. 1.00x is anti-aliasing only.");
+            }
+            DrawFsrSharpness(set);
+        }
+    }
+
+    private void DrawDlssModeCombo(Dlss* dlss, Action<string, string> set)
+    {
+        var current = EffectiveDlssMode;
+        ImGui.SetNextItemWidth(ControlWidth);
+        if (!ImGui.BeginCombo("Mode", Label(current, dlss: true)))
+            return;
+        for (var i = 0; i < DlssSelector.Length; i++)
+        {
+            var q = (QualityMode)i;
+            if (dlss != null && (dlss->QualityModes[NgxMode[i]].Flags & Dlss.QualityModeFlags.Supported) == 0)
+                continue;
+            if (ImGui.Selectable(Label(q, dlss: true), q == current))
+                set(ModeSetting, q.ToString());
+        }
+        ImGui.EndCombo();
+    }
+
+    private void DrawDlssModelCombo(Dlss* dlss, Action<string, string> set)
+    {
+        var v = GetDlssVersion(dlss);
+        var dlssMode = EffectiveDlssMode;
+        var hasTransformer = HasTransformer(v);
+        var current = Model == DlssModel.Transformer && !hasTransformer ? DlssModel.Cnn : Model;
+
+        string ModelLabel(DlssModel m)
+        {
+            var letter = PresetLetter(ResolveDlssPreset(m, dlssMode, v));
+            return m switch
+            {
+                DlssModel.Game => $"Game (Preset {letter})",
+                DlssModel.Cnn => $"CNN (Preset {letter})",
+                DlssModel.Transformer => $"Transformer (Preset {letter})",
+                _ => m.ToString(),
+            };
+        }
+
+        ImGui.SetNextItemWidth(ControlWidth);
+        if (ImGui.BeginCombo("DLSS model", ModelLabel(current)))
+        {
+            foreach (var m in Enum.GetValues<DlssModel>())
+            {
+                if (m == DlssModel.Transformer && !hasTransformer)
+                    continue;
+                if (ImGui.Selectable(ModelLabel(m), m == current))
+                    set(ModelSetting, m.ToString());
+            }
+            ImGui.EndCombo();
+        }
+
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Picks the DLSS model.");   // requested from NGX; Game = the game's preset C; takes effect when the game recreates DLSS
-        var game = FsrSharpness == null;
-        if (ImGui.Button(game ? " " : "↺", new System.Numerics.Vector2(22, 0)) && !game)
-            set(SharpnessSetting, "game");
-        if (ImGui.IsItemHovered() && !game)
-            ImGui.SetTooltip("Resets to the game's sharpening.");   // 0.25
-        ImGui.SameLine();
+        {
+            var dllInfo = v == null ? "unknown" : $"{v.Major}.{v.Minor}.{v.Build}";
+            var extra = hasTransformer ? "" : "\nUpdate nvngx_dlss.dll to 310.x (or enable NVIDIA App override) for Transformer.";
+            ImGui.SetTooltip($"Chooses CNN or Transformer DLSS using the preset designed for the active mode.\nDLSS DLL: {dllInfo}{extra}");
+        }
+    }
+
+    private void DrawFsrSharpness(Action<string, string> set)
+    {
+        var isGame = FsrSharpness == null;
         var sharpness = FsrSharpness ?? 0.25f;
-        ImGui.SetNextItemWidth(220);
-        if (ImGui.SliderFloat("FSR sharpening", ref sharpness, 0, 2, game ? "game (%.2f)" : "%.2f stops", ImGuiSliderFlags.AlwaysClamp))
-            FsrSharpness = sharpness;   // live while dragging; saved once on release
+        ImGui.SetNextItemWidth(ControlWidth);
+        if (ImGui.SliderFloat("FSR sharpening", ref sharpness, 0, 2, isGame ? "game (%.2f)" : "%.2f stops", ImGuiSliderFlags.AlwaysClamp))
+            FsrSharpness = sharpness;
         if (ImGui.IsItemDeactivatedAfterEdit())
             set(SharpnessSetting, sharpness.ToString("0.##", CultureInfo.InvariantCulture));
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Changes how sharp FSR makes the image.");   // FSR 1 RCAS stops: 0 = sharpest, higher = softer
+            ImGui.SetTooltip("FSR sharpening in stops (0 = sharpest, higher = softer).");
+        if (!isGame)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button("Reset"))
+                set(SharpnessSetting, "game");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Return to the game's default sharpening (0.25).");
+        }
     }
 
     private static void Combo<T>(string label, T current, Action<string> set, Func<T, string>? name = null) where T : struct, Enum
     {
         name ??= v => v.ToString();
-        ImGui.SetNextItemWidth(220);
+        ImGui.SetNextItemWidth(ControlWidth);
         if (!ImGui.BeginCombo(label, name(current)))
             return;
         foreach (var v in Enum.GetValues<T>())
@@ -439,24 +818,36 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         ImGui.EndCombo();
     }
 
-    // ---- state ----
+    // ---- status and debug state ----
 
-    public override string Status => !Enabled ? "off" : reason ?? FsrStatus();
+    public override string Status => !Enabled ? "off" : reason ?? (dlssActive ? DlssStatus() : FsrStatus());
+
+    private string DlssStatus()
+    {
+        var rtm = RenderTargetManager.Instance();
+        var device = Device.Instance();
+        var pem = PostEffectManager.Instance();
+        var dlss = pem == null ? null : pem->Dlss;
+        var dlssMode = EffectiveDlssMode;
+        var letter = PresetLetter(ResolveDlssPreset(Model, dlssMode, GetDlssVersion(dlss)));
+        return dlssMode == QualityMode.Native
+            ? $"DLAA ({letter}), {(device == null ? "no renderer" : $"{device->Width}x{device->Height}")}"
+            : $"DLSS {Label(dlssMode, dlss: true)} ({letter}), {Resolutions(rtm, device)}";
+    }
 
     private string FsrStatus() =>
-        FormattableString.Invariant($"{(fsr.Running ? $"FSR {Native.FidelityFx.Version}" : "FSR 1")} {Label(Mode)}, ")
+        FormattableString.Invariant($"{(fsr.Running ? $"FSR {Native.FidelityFx.Version}" : "FSR 1")} {Label(Mode, dlss: false)}, ")
         + Resolutions(RenderTargetManager.Instance(), Device.Instance())
         + (fsr.Running ? "" : $" (Lumina FSR: {fsr.Status})");
 
-    /// <summary>"688x288 to 3440x1440": what the game renders now and the output it is upscaled to.</summary>
     private static string Resolutions(RenderTargetManager* rtm, Device* device) =>
         rtm == null || device == null
             ? "no renderer"
             : $"{rtm->Resolution_Width}x{rtm->Resolution_Height} to {device->Width}x{device->Height}";
 
-    /// <summary>The name the window shows for a mode: plain words, not the enum's code name.</summary>
-    private static string Label(QualityMode mode) => mode switch
+    private static string Label(QualityMode mode, bool dlss) => mode switch
     {
+        QualityMode.Native => dlss ? "DLAA" : "Native AA",
         QualityMode.UltraPerformance => "Ultra performance",
         QualityMode.Custom => "Custom",
         _ => mode.ToString(),
@@ -477,9 +868,11 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             return new
             {
                 state = Status,
+                upscalerChoice = Upscaler.ToString(),
                 mode = Mode.ToString(),
                 customScale = CustomScale,
-                preset = Preset.ToString(),
+                dlssModel = Model.ToString(),
+                dlssDll = GetDlssVersion(dlss)?.ToString(),
                 upscaler = gc->GraphicsRezoUpscaleType switch { UpscalerFsr => "FSR 1", UpscalerDlss => "DLSS", var v => v.ToString() },
                 output = $"{device->Width}x{device->Height}",
                 render = $"{rtm->Resolution_Width}x{rtm->Resolution_Height}",
@@ -493,12 +886,14 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                     rezoScale = gc->GraphicsRezoScale, dynamicEnable = gc->DynamicRezoEnable,
                     dynamicActive = gc->DynamicRezoActive, dynamicThreshold = gc->DynamicRezoThreshold,
                     dlssSelector = (byte)gc->DlssQuality, antiAliasing = gc->AntiAliasing,
-                    fsrSharpen = g[KernelOffsets.GameConfigFsrSharpen], fsrSharpness = *(float*)(g + KernelOffsets.GameConfigFsrSharpness), jitter = gc->JitterMultiplier,
+                    fsrSharpen = g[KernelOffsets.GameConfigFsrSharpen], fsrSharpness = *(float*)(g + KernelOffsets.GameConfigFsrSharpness),
+                    jitter = gc->JitterMultiplier,
                 },
                 held = new
                 {
-                    dlssSelector = dlssSelector.Describe(), dynamicActive = dynamicActive.Describe(),
-                    heightTarget = heightTarget.Describe(), heightMax = heightMax.Describe(), heightMin = heightMin.Describe(),
+                    upscalerType = upscalerType.Describe(), dlssSelector = dlssSelector.Describe(),
+                    dynamicActive = dynamicActive.Describe(), dynamicStep = dynamicStep.Describe(),
+                    heightTarget = heightTarget.Describe(), jitterMultiplier = jitterMultiplier.Describe(),
                     rezoScale = rezoScale.Describe(), dynamicEnable = dynamicEnable.Describe(),
                     fsrSharpness = fsrSharpness.Describe(),
                 },
@@ -512,28 +907,30 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
     private static object DescribeDlss(Dlss* dlss, Device* device)
     {
-        object Describe(Dlss.Settings* s)
+        object Describe(Dlss.Settings* s) => new
         {
-            var preset = *(uint*)((byte*)s + KernelOffsets.DlssRequestedPreset);
-            return new
-            {
-                ngxMode = s->Mode, preset, output = $"{s->OutputWidth}x{s->OutputHeight}",
-                optimal = $"{s->OptimalWidth}x{s->OptimalHeight}", min = $"{s->MinWidth}x{s->MinHeight}",
-                max = $"{s->MaxWidth}x{s->MaxHeight}",
-            };
-        }
+            ngxMode = s->Mode,
+            preset = *(uint*)((byte*)s + KernelOffsets.DlssRequestedPreset),
+            output = $"{s->OutputWidth}x{s->OutputHeight}",
+            optimal = $"{s->OptimalWidth}x{s->OptimalHeight}",
+            min = $"{s->MinWidth}x{s->MinHeight}",
+            max = $"{s->MaxWidth}x{s->MaxHeight}",
+        };
+
         var modes = Enumerable.Range(0, 6).Select(i =>
         {
             var q = dlss->QualityModes[i];
             var s = NgxSettings(dlss, i);
             return new
             {
-                ngxMode = i, flags = q.Flags.ToString(),
+                ngxMode = i,
+                flags = q.Flags.ToString(),
                 optimal = s == null ? null : $"{s.Value.OptimalWidth}x{s.Value.OptimalHeight}",
                 min = s == null ? null : $"{s.Value.MinWidth}x{s.Value.MinHeight}",
                 max = s == null ? null : $"{s.Value.MaxWidth}x{s.Value.MaxHeight}",
             };
         }).ToList();
+
         return new
         {
             supported = device->IsDlssSupported,
@@ -546,7 +943,6 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         };
     }
 
-    /// <summary>NGX/DLSS/Streamline/FidelityFX modules loaded in the game (path and file version).</summary>
     private static object NgxModules()
     {
         try
@@ -565,8 +961,8 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     }
 
     /// <summary>
-    /// A game field held at a value every frame. Remembers the game's own value: what was there before the first
-    /// write, or what the game wrote since our last write. Release puts that back unless the game changed it since.
+    /// Holds a game field at a target value every frame and restores the game's value on release,
+    /// unless the game changed the field in the meantime.
     /// </summary>
     private sealed class Held<T> where T : unmanaged, IEquatable<T>
     {
@@ -574,6 +970,8 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         private T game, written;
 
         public bool Active { get; private set; }
+        public T GameValue => game;
+        public T WrittenValue => written;
 
         public void Hold(T* at, T value)
         {

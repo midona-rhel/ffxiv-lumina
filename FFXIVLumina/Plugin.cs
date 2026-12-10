@@ -69,7 +69,6 @@ public sealed partial class Plugin : IDalamudPlugin
             features.Add(new Features.SkyReflect.SkyReflectFeature());
             window = new LuminaWindow(features, Log);
             renderHook = new RenderHook(Interop, Log);
-            renderHook.BeforeMainView += features.BeforeMainView;
             renderHook.MainViewRecorders += features.Record;
             renderHook.MainViewRecorders += features.Profiler.Record;
             renderHook.MainViewRecorders += probe.Record;

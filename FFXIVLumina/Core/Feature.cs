@@ -184,9 +184,6 @@ internal abstract unsafe class Feature : IDisposable
     /// <summary>Every frame (Framework.Update).</summary>
     public virtual void Update() { }
 
-    /// <summary>Every frame while on, before the main view is recorded. Camera changes made here apply to this frame.</summary>
-    public virtual void BeforeMainView() { }
-
     /// <summary>Every frame while on, after the main view is recorded (kernel Context*, main view selected).</summary>
     public virtual void Record(nint context) { }
 

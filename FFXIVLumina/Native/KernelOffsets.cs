@@ -73,6 +73,7 @@ internal static class KernelOffsets
         // stage D's tone-mapped image at render size (after FXAA if on); the game's FSR 1 writes its result back over it
         public const int ToneMapped = 0x258;
         public const int TransparentDepth = 0xE8, StageB = 0x4C8, StageC = 0x4D0, StageD = 0x4D8;
+        public const int UiComposite = 0x4E0, UpscaleInput = 0x690;
         public const int CurrentHeight = 0x700; // 16-bit, kept equal to RenderHeight (+0x702) by the resize callbacks
         public const int RoofMask = 0x140;       // the roof pass's 256² mask (ClientStructs: Unk140)
         public const int AmbientOcclusion = 0x5F0;   // the AO target, also the game's AO history (ClientStructs: Unk5F0)
@@ -81,6 +82,7 @@ internal static class KernelOffsets
     // Render::Camera fields beyond ClientStructs
     public static class Camera
     {
+        public const int FillConstantsSlot = 6, PreUpdate = 0x202;
         public const int PreviousView = 0xA0, PreviousProjection = 0xE0;
         // Which earlier frame the camera builds on, and whether it jitters.
         // - ReferenceView, ReferenceSubView: whose history temporal anti-aliasing (TAA) and motion vectors reuse.
@@ -112,6 +114,7 @@ internal static class KernelOffsets
     {
         public const int ViewStride = 24, First = 0x18, Write = 0x20, ChunkCount = 0x2C;
         public const int ChunkBytes = 0x4000, EntriesPerChunk = 0x3FF, EntrySize = 16, NextChunk = 0x3FF0;
+        public const int CopyDestination = 0x08, CopySource = 0x20;
     }
 
     public static class Culling
@@ -155,9 +158,14 @@ internal static class KernelOffsets
     }
 
     public const int SpecialShadowCameras = 0x268, SpecialShadowViewportScale = 0x298;
-    public const int DlssRequestedPreset = 0x24;       // Dlss.Settings preset, after Mode (+0x20). The code at 0x140375A84 writes +0xC4.
-    public const int GameConfigFsrSharpen = 0x60, GameConfigFsrSharpness = 0x5C;
-    public const int DlssPresetImmediate = 7;          // in Signatures.DlssPreset
+    // Upscaling fields missing from ClientStructs (GraphicsConfig and Dlss)
+    public const int GameConfigDirtyFlags = 0x08;      // GraphicsConfig: bit 0x02 | 0x08 marks an upscaler change
+    public const int GameConfigDynamicStep = 0x47;     // GraphicsConfig: 0 disables dynamic +/- 9/18 px height stepping
+    public const int GameConfigFsrSharpness = 0x5C;    // GraphicsConfig: RCAS sharpness in stops (0 = sharpest, default 0.25)
+    public const int GameConfigFsrSharpen = 0x60;      // GraphicsConfig: byte flag enabling FSR sharpening
+    public const int DlssRequestedPreset = 0x24;       // Dlss.Settings: NGX render preset immediately after Mode (+0x20)
+    public const int DlssArgOwner = 0x38;              // DLSS evaluate callback arg: owning Dlss* pointer
+    public const int DlssPresetImmediate = 7;          // byte offset of the preset immediate inside Signatures.DlssPreset
     public const int MaskTableDisplacement = 9, MaskTableInstructionEnd = 13;   // in Signatures.MaskTable
 
     public static class Signatures
