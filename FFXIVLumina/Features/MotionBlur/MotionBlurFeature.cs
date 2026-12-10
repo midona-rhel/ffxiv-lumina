@@ -421,7 +421,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var t = a->Targets;
         var c = &a->Constants;
         D3D11State saved;
-        D3D11State.Capture(&saved, ctx);
+        D3D11State.CaptureCompute(&saved, ctx);
         try
         {
             D3D11.UpdateSubresource(ctx, p->Constants, c);
@@ -447,7 +447,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         }
         finally
         {
-            D3D11State.Restore(&saved, ctx);
+            D3D11State.RestoreCompute(&saved, ctx);
         }
     }
 

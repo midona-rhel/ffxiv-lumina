@@ -700,7 +700,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
 
         // Pack scene color, depth, and velocity into the shared D3D11/D3D12 input textures
         D3D11State saved;
-        D3D11State.Capture(&saved, ctx);
+        D3D11State.CaptureCompute(&saved, ctx);
         try
         {
             D3D11.UpdateSubresource(ctx, sh->Constants, &a->Pack);
@@ -712,7 +712,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         }
         finally
         {
-            D3D11State.Restore(&saved, ctx);
+            D3D11State.RestoreCompute(&saved, ctx);
         }
 
         // Submit the D3D12 upscale, copy the output into HdrPostPipeline (or UiComposite in SDR fallback), and skip native fallback commands

@@ -208,7 +208,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         if (gc->GraphicsRezoUpscaleType == UpscalerDlss)
         {
             fsr.Stop();
-            if (dlssActive)
+            if (dlssActive && !Host.HdrPost.DlssInFrame)
                 SkipPreDlssAa((Context*)context);
             return;
         }
