@@ -368,17 +368,8 @@ internal sealed unsafe class SsgiFeature : Feature
 
     private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
-    /// <summary>Inputs off first (a texture written in the previous dispatch is an input now), then outputs, inputs,
-    /// shader, dispatch.</summary>
-    private static void Dispatch(nint ctx, nint shader, nint* srv, nint* uav, uint gx, uint gy)
-    {
-        var none = stackalloc nint[6];
-        D3D11State.CsSetShaderResources(ctx, 6, none);
-        D3D11State.CsSetUnorderedAccessViews(ctx, 3, uav);
-        D3D11State.CsSetShaderResources(ctx, 6, srv);
-        D3D11State.CsSetShader(ctx, shader);
-        D3D11.Dispatch(ctx, gx, gy, 1);
-    }
+    private static void Dispatch(nint ctx, nint shader, nint* srv, nint* uav, uint gx, uint gy) =>
+        D3D11State.DispatchCompute(ctx, shader, srv, 6, uav, 3, gx, gy);
 
     // ---- creating ----
 

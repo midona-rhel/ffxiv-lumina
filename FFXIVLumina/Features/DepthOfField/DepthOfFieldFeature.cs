@@ -456,58 +456,38 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
             // early-out: the frame's depth range → largest CoC → indirect arguments (zero work when < 1 px)
             uav[0] = p->ArgsUav;
-            Bind(ctx, p->Reset, srv, 0, uav, 1);
-            D3D11.Dispatch(ctx, 1, 1, 1);
+            D3D11State.DispatchCompute(ctx, p->Reset, srv, 0, uav, 1, 1, 1);
             srv[0] = depth; srv[1] = depthMain;
-            Bind(ctx, p->Reduce, srv, 2, uav, 1);
-            D3D11.Dispatch(ctx, (c->Width + 31) / 32, (c->Height + 31) / 32, 1);
-            Bind(ctx, p->Args, srv, 0, uav, 1);
-            D3D11.Dispatch(ctx, 1, 1, 1);
-            Bind(ctx, 0, srv, 0, uav, 0); // the arguments buffer is read as such only when no longer a UAV
+            D3D11State.DispatchCompute(ctx, p->Reduce, srv, 2, uav, 1, (c->Width + 31) / 32, (c->Height + 31) / 32);
+            D3D11State.DispatchCompute(ctx, p->Args, srv, 0, uav, 1, 1, 1);
+            D3D11State.BindCompute(ctx, 0, srv, 0, uav, 0); // the arguments buffer is read as such only when no longer a UAV
 
             srv[0] = image; srv[1] = depth; srv[2] = depthMain;
             uav[0] = t->PrepUav; uav[1] = t->TileUav;
-            Bind(ctx, p->Prep, srv, 3, uav, 2);
-            DispatchIndirect(ctx, p->ArgsBuffer, 0);
+            D3D11State.BindCompute(ctx, p->Prep, srv, 3, uav, 2);
+            D3D11.DispatchIndirect(ctx, p->ArgsBuffer, 0);
 
             srv[0] = t->TileSrv;
             uav[0] = t->NeighborUav;
-            Bind(ctx, p->Neighbor, srv, 1, uav, 1);
-            DispatchIndirect(ctx, p->ArgsBuffer, 12);
+            D3D11State.BindCompute(ctx, p->Neighbor, srv, 1, uav, 1);
+            D3D11.DispatchIndirect(ctx, p->ArgsBuffer, 12);
 
             srv[0] = t->PrepSrv; srv[1] = t->NeighborSrv;
             uav[0] = t->FarUav; uav[1] = t->NearUav;
-            Bind(ctx, p->Gather, srv, 2, uav, 2);
-            DispatchIndirect(ctx, p->ArgsBuffer, 24);
-            Bind(ctx, 0, srv, 0, uav, 0);
+            D3D11State.BindCompute(ctx, p->Gather, srv, 2, uav, 2);
+            D3D11.DispatchIndirect(ctx, p->ArgsBuffer, 24);
+            D3D11State.BindCompute(ctx, 0, srv, 0, uav, 0);
 
             // composite: a full-screen triangle blended into the image (rgb only)
-            var rtv = v->ImageRtv;
-            Vtbl(ctx, 33, out var omSetRenderTargets);
-            ((delegate* unmanaged<nint, uint, nint*, nint, void>)omSetRenderTargets)(ctx, 1, &rtv, 0);
-            var viewport = stackalloc float[6] { 0, 0, c->Width, c->Height, 0, 1 };
-            Vtbl(ctx, 44, out var rsSetViewports);
-            ((delegate* unmanaged<nint, uint, float*, void>)rsSetViewports)(ctx, 1, viewport);
-            Vtbl(ctx, 35, out var omSetBlendState);
-            ((delegate* unmanaged<nint, nint, float*, uint, void>)omSetBlendState)(ctx, p->Blend, null, 0xFFFFFFFF);
-            Vtbl(ctx, 36, out var omSetDepthStencilState);
-            ((delegate* unmanaged<nint, nint, uint, void>)omSetDepthStencilState)(ctx, 0, 0);
-            Vtbl(ctx, 43, out var rsSetState);
-            ((delegate* unmanaged<nint, nint, void>)rsSetState)(ctx, 0);
-            Vtbl(ctx, 17, out var iaSetInputLayout);
-            ((delegate* unmanaged<nint, nint, void>)iaSetInputLayout)(ctx, 0);
-            Vtbl(ctx, 24, out var iaSetTopology);
-            ((delegate* unmanaged<nint, uint, void>)iaSetTopology)(ctx, 4); // triangle list
-            Vtbl(ctx, 30, out var setPredication);
-            ((delegate* unmanaged<nint, nint, int, void>)setPredication)(ctx, 0, 0);
+            D3D11State.SetRenderTarget(ctx, v->ImageRtv);
+            D3D11State.SetDrawState(ctx, 0, p->Blend, 0, new D3D11.Viewport { Width = c->Width, Height = c->Height, MaxDepth = 1 });
             D3D11State.SetGraphicsShaders(ctx, p->CompositeVs, p->CompositePs);
             srv[0] = depth; srv[1] = depthMain; srv[2] = t->FarSrv; srv[3] = t->NearSrv;
             srv[4] = v->Stencil; srv[5] = v->StencilMain;
             D3D11State.PsSetShaderResources(ctx, 6, srv);
             D3D11State.PsSetConstantBuffer(ctx, p->Constants);
             D3D11Views.PsSetSampler(ctx, 0, p->Sampler);
-            Vtbl(ctx, 40, out var drawInstancedIndirect);
-            ((delegate* unmanaged<nint, nint, uint, void>)drawInstancedIndirect)(ctx, p->ArgsBuffer, 36);
+            D3D11.DrawInstancedIndirect(ctx, p->ArgsBuffer, 36);
             var none = stackalloc nint[6];
             D3D11State.PsSetShaderResources(ctx, 6, none);
         }
@@ -515,30 +495,6 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         {
             D3D11State.Restore(&saved, ctx);
         }
-    }
-
-    private static void Vtbl(nint com, int index, out nint function) => function = (nint)(*(void***)com)[index];
-
-    private static void DispatchIndirect(nint ctx, nint buffer, uint offset)
-    {
-        Vtbl(ctx, 42, out var f);
-        ((delegate* unmanaged<nint, nint, uint, void>)f)(ctx, buffer, offset);
-    }
-
-    /// <summary>All CS inputs and outputs off first (an SRV of a resource bound as a UAV is dropped by D3D), then
-    /// outputs, inputs, shader.</summary>
-    private static void Bind(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount)
-    {
-        var s = stackalloc nint[D3D11State.Slots];
-        var u = stackalloc nint[D3D11State.Slots];
-        D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-        for (var i = 0; i < uavCount; i++)
-            u[i] = uav[i];
-        D3D11State.CsSetUnorderedAccessViews(ctx, D3D11State.Slots, u);
-        for (var i = 0; i < srvCount; i++)
-            s[i] = srv[i];
-        D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-        D3D11State.CsSetShader(ctx, shader);
     }
 
     // ---- main thread: creating and releasing ----
@@ -559,50 +515,14 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         {
             Rt0 = new D3D11.RenderTargetBlendDesc
             {
-                BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = BlendInvSrcAlpha, BlendOp = D3D11.BlendOpAdd,
+                BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendInvSrcAlpha, BlendOp = D3D11.BlendOpAdd,
                 SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
                 WriteMask = 7,
             },
         });
-        (p->ArgsBuffer, p->ArgsUav) = CreateArgsBuffer(s.Device);
+        (p->ArgsBuffer, p->ArgsUav) = Gpu.IndirectArgsBuffer(16);
         p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
         p->Sampler = s.LinearClampSampler();
-    }
-
-    private const int BlendInvSrcAlpha = 6;   // D3D11_BLEND_INV_SRC_ALPHA
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BufferDesc
-    {
-        public uint ByteWidth, Usage, BindFlags, CpuAccessFlags, MiscFlags, StructureByteStride;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ViewDesc
-    {
-        public uint Format, Dimension, A, B, C;
-    }
-
-    /// <summary>16 uints of indirect arguments (DRAWINDIRECT_ARGS | ALLOW_RAW_VIEWS) and a raw UAV of them.</summary>
-    private static (nint Buffer, nint Uav) CreateArgsBuffer(nint device)
-    {
-        var desc = new BufferDesc { ByteWidth = 64, BindFlags = D3D11.BindUnorderedAccess, MiscFlags = 0x10 | 0x20 };
-        nint buffer = 0;
-        Vtbl(device, 3, out var createBuffer);
-        var hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)createBuffer)(device, &desc, null, &buffer);
-        if (hr < 0 || buffer == 0)
-            throw new InvalidOperationException($"CreateBuffer (indirect arguments): hr 0x{hr:X8}");
-        // R32_TYPELESS, D3D11_UAV_DIMENSION_BUFFER, first 0, 16 elements, D3D11_BUFFER_UAV_FLAG_RAW
-        var view = new ViewDesc { Format = 39, Dimension = 1, A = 0, B = 16, C = 1 };
-        nint uav = 0;
-        Vtbl(device, 8, out var createUav);
-        hr = ((delegate* unmanaged<nint, nint, ViewDesc*, nint*, int>)createUav)(device, buffer, &view, &uav);
-        if (hr < 0 || uav == 0)
-        {
-            D3DCompiler.Release(buffer);
-            throw new InvalidOperationException($"CreateUnorderedAccessView (indirect arguments): hr 0x{hr:X8}");
-        }
-        return (buffer, uav);
     }
 
     /// <summary>The image's RTV (RGBA16F, mip 0) and the two depths' stencil SRVs (X24_TYPELESS_G8_UINT), for these
@@ -618,11 +538,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             return false;
         var device = Gpu.Device();
         var v = (Views*)NativeMemory.AllocZeroed((nuint)sizeof(Views));
-        var rtvDesc = new ViewDesc { Format = D3D11.FormatR16G16B16A16Float, Dimension = 4 }; // TEXTURE2D, mip 0
-        nint rtv = 0;
-        Vtbl(device, 9, out var createRtv);
-        var hr = ((delegate* unmanaged<nint, nint, ViewDesc*, nint*, int>)createRtv)(device, keys.Item1, &rtvDesc, &rtv);
-        v->ImageRtv = hr < 0 ? 0 : rtv;
+        v->ImageRtv = D3D11.CreateRenderTargetView(device, keys.Item1, D3D11.FormatR16G16B16A16Float, out var hr);
         const uint X24G8Uint = 47;
         v->Stencil = keys.Item2 == 0 ? 0 : D3D11Views.CreateSrv(device, keys.Item2, X24G8Uint, D3D11Views.SrvTexture2D, 0, 1);
         v->StencilMain = keys.Item3 == 0 ? 0 : D3D11Views.CreateSrv(device, keys.Item3, X24G8Uint, D3D11Views.SrvTexture2D, 0, 1);

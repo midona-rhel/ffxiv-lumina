@@ -138,7 +138,7 @@ internal sealed unsafe class RainFeature : Feature
     private readonly ShaderProgram<Pipeline> program;
     private LowRes* low;
     private HitBuffers* hits;
-    private nint imageRtv, imageRtvKey;
+    private CachedRtv imageRtv;
     private string state = "";
     private long frame;
     private bool hitsCleared;
@@ -354,16 +354,14 @@ internal sealed unsafe class RainFeature : Feature
             return;
         }
         capture?.Record(context);
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
         }
-        var image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageC);
-        if (image == null)
-            image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
+        var image = rt.StageC != null ? rt.StageC : rt.SceneColor;
+        var depth = rt.DepthCopy;
         if (!Gpu.HasShaderView(image) || !Gpu.HasShaderView(depth) || image->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
@@ -404,17 +402,10 @@ internal sealed unsafe class RainFeature : Feature
                 hits = CreateHits();
                 hitsCleared = false;
             }
-            var key = (nint)image->D3D11Texture2D;
-            if (imageRtvKey != key)
+            if (!imageRtv.Ensure(this, (nint)image->D3D11Texture2D, D3D11.FormatR16G16B16A16Float))
             {
-                RetireRtv();
-                imageRtv = CreateRtv(key, out var hr);
-                imageRtvKey = imageRtv != 0 ? key : 0;
-                if (imageRtv == 0)
-                {
-                    state = $"no render target view of the image: hr 0x{hr:X8}";
-                    return;
-                }
+                state = "no render target view of the image";
+                return;
             }
         }
         catch (Exception e)
@@ -446,7 +437,7 @@ internal sealed unsafe class RainFeature : Feature
         var arg = new Arg
         {
             Pipeline = pipeline, Low = low, Hits = hits, Image = image, Depth = depth,
-            ImageRtv = imageRtv, Bed = bed.Srv, Fog = fog, Sky = sky,
+            ImageRtv = imageRtv.View, Bed = bed.Srv, Fog = fog, Sky = sky,
             Drops = drops, Candidates = candidates, ClearHits = hitsCleared ? 0 : 1,
             Constants = c,
         };
@@ -788,7 +779,7 @@ internal sealed unsafe class RainFeature : Feature
             if (a->Drops > 0)
             {
                 D3D11State.SetGraphicsShaders(ctx, p->VsDrop, p->PsDrop);
-                DrawInstancedIndirect(ctx, hb->Args, 0);   // the drops CSDrops listed
+                D3D11.DrawInstancedIndirect(ctx, hb->Args, 0);   // the drops CSDrops listed
             }
             D3D11State.SetGraphicsShaders(ctx, p->VsSplash, p->PsSplash);
             D3D11.Draw(ctx, Hits * 6, 0);
@@ -810,9 +801,6 @@ internal sealed unsafe class RainFeature : Feature
             D3D11State.Restore(&saved, ctx);
         }
     }
-
-    private static void DrawInstancedIndirect(nint ctx, nint args, uint offset) =>
-        ((delegate* unmanaged<nint, nint, uint, void>)Vtbl(ctx)[40])(ctx, args, offset);
 
     /// <summary>ID3D11DeviceContext::CSSetConstantBuffers (71), one buffer at a slot.</summary>
     private static void CsSetConstantBuffer(nint ctx, uint slot, nint buffer) =>
@@ -892,13 +880,8 @@ internal sealed unsafe class RainFeature : Feature
             (b->Counter, srv, b->CounterUav) = Gpu.Texture(1, 1, DxgiR32Uint);
             D3DCompiler.Release(srv);
             (b->Mean, b->MeanSrv, b->MeanUav) = Gpu.Texture(12, 1, DxgiR32Uint);
-            b->DropList = RawBuffer(device, (uint)(MaxDrops * DropBytes), D3D11.BindShaderResource | D3D11.BindUnorderedAccess,
-                                    MiscBufferAllowRawViews);
-            var words = (uint)(MaxDrops * DropBytes / 4);
-            b->DropListSrv = Gpu.Check(D3D11Views.CreateSrv(device, b->DropList, FormatR32Typeless, SrvBufferEx, 0, words, BufferRaw), -1, "drop list SRV");
-            b->DropListUav = Gpu.Check(D3D11Views.CreateUav(device, b->DropList, FormatR32Typeless, UavBuffer, 0, words, BufferRaw), -1, "drop list UAV");
-            b->Args = RawBuffer(device, 16, D3D11.BindUnorderedAccess, MiscDrawIndirectArgs | MiscBufferAllowRawViews);
-            b->ArgsUav = Gpu.Check(D3D11Views.CreateUav(device, b->Args, FormatR32Typeless, UavBuffer, 0, 4, BufferRaw), -1, "arguments UAV");
+            (b->DropList, b->DropListSrv, b->DropListUav) = Gpu.RawBuffer((uint)(MaxDrops * DropBytes / 4));
+            (b->Args, b->ArgsUav) = Gpu.IndirectArgsBuffer(4);
             return b;
         }
         catch
@@ -908,48 +891,7 @@ internal sealed unsafe class RainFeature : Feature
         }
     }
 
-    // D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, _BUFFER_ALLOW_RAW_VIEWS; DXGI_FORMAT_R32_TYPELESS; D3D11_UAV_DIMENSION_BUFFER,
-    // D3D11_SRV_DIMENSION_BUFFEREX, their RAW flag (as MotionBlurFeature)
-    private const uint MiscDrawIndirectArgs = 0x10, MiscBufferAllowRawViews = 0x20, FormatR32Typeless = 39;
-    private const uint UavBuffer = 1, SrvBufferEx = 11, BufferRaw = 1;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BufferDesc
-    {
-        public uint ByteWidth, Usage, BindFlags, CpuAccessFlags, MiscFlags, StructureByteStride;
-    }
-
-    /// <summary>A DEFAULT-usage buffer (ID3D11Device::CreateBuffer, vtable 3).</summary>
-    private static nint RawBuffer(nint device, uint bytes, uint bindFlags, uint miscFlags)
-    {
-        var desc = new BufferDesc { ByteWidth = bytes, BindFlags = bindFlags, MiscFlags = miscFlags };
-        nint buffer = 0;
-        var hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)Vtbl(device)[3])(device, &desc, null, &buffer);
-        return Gpu.Check(hr < 0 ? 0 : buffer, hr, $"CreateBuffer ({bytes} bytes)");
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RtvDesc
-    {
-        public uint Format, Dimension, Mip, Pad0, Pad1;
-    }
-
-    private static nint CreateRtv(nint texture, out int hr)
-    {
-        var device = Gpu.Device();
-        var desc = new RtvDesc { Format = D3D11.FormatR16G16B16A16Float, Dimension = 4 /* TEXTURE2D */ };
-        nint rtv = 0;
-        hr = ((delegate* unmanaged<nint, nint, RtvDesc*, nint*, int>)Vtbl(device)[9])(device, texture, &desc, &rtv);
-        return hr < 0 ? 0 : rtv;
-    }
-
     private void RetireLow() => Retire(ref low, LowResHeader);
-
-    private void RetireRtv()
-    {
-        RetireObject(imageRtv);
-        imageRtv = imageRtvKey = 0;
-    }
 
     // ---- matrices (engine row-vector convention, double precision) ----
 
@@ -977,7 +919,7 @@ internal sealed unsafe class RainFeature : Feature
         gameRain.Dispose();
         Shared = default;
         RetireLow();
-        RetireRtv();
+        imageRtv.Retire(this);
         Retire(ref hits);
     }
 }

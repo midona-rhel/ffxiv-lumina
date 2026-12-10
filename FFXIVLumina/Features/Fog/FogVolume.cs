@@ -287,15 +287,15 @@ internal sealed unsafe class FogVolume : IDisposable
             return;
         }
         var device = Device.Instance();
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rt = manager.Targets;
         var m = Manager.Instance();
         var camera = manager.PerspectiveCamera;
-        if (device == null || device->D3D11Forwarder == null || rtm == null || m == null || camera == null)
+        if (device == null || device->D3D11Forwarder == null || !rt.Ready || m == null || camera == null)
         {
             state = "no device, targets or perspective camera";
             return;
         }
-        var atlas = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ShadowAtlas);
+        var atlas = rt.ShadowAtlas;
         if (atlas == null || atlas->D3D11ShaderResourceView == null || atlas->AllocatedWidth == 0)
         {
             state = "no cascade atlas (shadows off?)";
@@ -458,7 +458,7 @@ internal sealed unsafe class FogVolume : IDisposable
         var bind = new BindArg
         {
             Buffer = buffer, IntegratedSrv = volumes.IntegratedSrv, Linear = linear, Compare = compare,
-            Atlas = debug == 2 ? atlas : null, Mask = debug == 2 ? *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SunMask) : null,
+            Atlas = debug == 2 ? atlas : null, Mask = debug == 2 ? rt.SunMask : null,
         };
         var paramsBound = manager.Params.PushBindCompute(context, ParamsBindKey);
         var ran = paramsBound && RenderHook.PushCallback(context, RunKey, &Run, run);

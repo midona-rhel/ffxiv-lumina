@@ -21,6 +21,7 @@ internal static unsafe class D3D11
     public const uint FormatR10G10B10A2Unorm = 24;
     public const uint FormatR8G8B8A8Unorm = 28;
     public const uint FormatR16G16Float = 34;
+    public const uint FormatR32Typeless = 39;
     public const uint FormatR32Float = 41;
     public const uint FormatB8G8R8A8Unorm = 87;
 
@@ -28,6 +29,10 @@ internal static unsafe class D3D11
     public const uint BindConstantBuffer = 0x4;
     public const uint BindShaderResource = 0x8;
     public const uint BindUnorderedAccess = 0x80;
+
+    // D3D11_RESOURCE_MISC_FLAG
+    public const uint MiscDrawIndirectArgs = 0x10;
+    public const uint MiscBufferAllowRawViews = 0x20;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct Texture2DDesc
@@ -135,6 +140,24 @@ internal static unsafe class D3D11
         return hr < 0 ? 0 : view;
     }
 
+    /// <summary>A 2D render-target view of mip 0 in <paramref name="format"/> (CreateRenderTargetView, 9).</summary>
+    public static nint CreateRenderTargetView(nint device, nint resource, uint format, out int hr)
+    {
+        var desc = stackalloc uint[5] { format, 4, 0, 0, 0 }; // D3D11_RTV_DIMENSION_TEXTURE2D, mip 0
+        nint view = 0;
+        hr = ((delegate* unmanaged<nint, nint, uint*, nint*, int>)Vtbl(device)[9])(device, resource, desc, &view);
+        return hr < 0 ? 0 : view;
+    }
+
+    /// <summary>A DEFAULT-usage raw buffer (CreateBuffer, 3).</summary>
+    public static nint CreateRawBuffer(nint device, uint byteWidth, uint bindFlags, uint miscFlags, out int hr)
+    {
+        var desc = new BufferDesc { ByteWidth = byteWidth, BindFlags = bindFlags, MiscFlags = miscFlags };
+        nint buffer = 0;
+        hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)Vtbl(device)[3])(device, &desc, null, &buffer);
+        return hr < 0 ? 0 : buffer;
+    }
+
     /// <summary>A DEFAULT-usage constant buffer, filled with UpdateSubresource (CreateBuffer, 3).</summary>
     public static nint CreateConstantBuffer(nint device, uint byteWidth, out int hr)
     {
@@ -201,9 +224,17 @@ internal static unsafe class D3D11
     public static void Draw(nint ctx, uint vertexCount, uint startVertex) =>
         ((delegate* unmanaged<nint, uint, uint, void>)Vtbl(ctx)[13])(ctx, vertexCount, startVertex);
 
+    /// <summary>ID3D11DeviceContext::DrawInstancedIndirect (40).</summary>
+    public static void DrawInstancedIndirect(nint ctx, nint args, uint offset) =>
+        ((delegate* unmanaged<nint, nint, uint, void>)Vtbl(ctx)[40])(ctx, args, offset);
+
     /// <summary>ID3D11DeviceContext::Dispatch (41).</summary>
     public static void Dispatch(nint ctx, uint x, uint y, uint z) =>
         ((delegate* unmanaged<nint, uint, uint, uint, void>)Vtbl(ctx)[41])(ctx, x, y, z);
+
+    /// <summary>ID3D11DeviceContext::DispatchIndirect (42).</summary>
+    public static void DispatchIndirect(nint ctx, nint args, uint offset) =>
+        ((delegate* unmanaged<nint, nint, uint, void>)Vtbl(ctx)[42])(ctx, args, offset);
 
     /// <summary>ID3D11DeviceContext::CopySubresourceRegion (46): the top-left width × height of subresource 0 of
     /// <paramref name="source"/> to (0, 0) of subresource 0 of <paramref name="destination"/> (same format family).

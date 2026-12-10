@@ -388,9 +388,10 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         if (head == null || write == null || chunks <= 0 || chunks > 4096)
             return;
 
-        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var toneMapped = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ToneMapped);
-        var scratch = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UpscaleInput);
+        var rt = FrameTargets.Current;
+        var scene = rt.SceneColor;
+        var toneMapped = rt.ToneMapped;
+        var scratch = rt.UpscaleInput;
 
         // Collect all AA commands between Copy(SceneColor <- ToneMapped) and the DLSS evaluate callback
         var aaCmds = stackalloc nint[16];

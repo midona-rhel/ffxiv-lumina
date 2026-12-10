@@ -97,8 +97,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private (uint, uint, uint, uint, BlurMode) stateShown;
     private uint displayFormat;
     private bool displayHasSrv;
-    private nint imageRtv, imageRtvTexture;
-    private uint imageRtvFormat;
+    private CachedRtv imageRtv;
     private double cameraDelta;
     private Vector2 jitter, prevJitter, velocityUnscale;
     private CameraMatrix[]? lastMatrices; // formatted only when the bridge asks
@@ -204,7 +203,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
     protected override void OnDisable()
     {
         Retire(ref targets, offset: TargetsHeader);
-        RetireImageRtv();
+        imageRtv.Retire(this);
     }
 
     // ---- main thread: recording ----
@@ -288,13 +287,13 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var pem = PostEffectManager.Instance();
         gameMotionBlur = pem != null && pem->Flags.HasFlag(PostEffectFlags.CameraMotionBlur);
 
-        if (!EnsureImageRtv(displayTex, displayDesc.Format))
+        if (!imageRtv.Ensure(this, displayTex, displayDesc.Format))
         {
             state = "could not create a render target view of the display image: not drawing";
             return;
         }
         var prep = new Arg { Pipeline = pipeline, Targets = targets, A = velocity, B = depth, C = g3, Constants = constants };
-        var blur = new Arg { Pipeline = pipeline, Targets = targets, A = display, ImageRtv = imageRtv, ImageTexture = displayTex, Constants = constants };
+        var blur = new Arg { Pipeline = pipeline, Targets = targets, A = display, ImageRtv = imageRtv.View, ImageTexture = displayTex, Constants = constants };
         var ok = Host.Params.PushBindCompute(context, PrepParamsBindKey)
                  && RenderHook.PushCallback(context, PrepKey, &RunPrep, prep);
         Host.Params.PushUnbindCompute(context, PrepParamsUnbindKey);
@@ -412,20 +411,20 @@ internal sealed unsafe class MotionBlurFeature : Feature
             var srv = stackalloc nint[4];
             var uav = stackalloc nint[3];
             uav[0] = t->ArgsUav;
-            Dispatch(ctx, p->Reset, srv, 0, uav, 1, 1, 1);
+            D3D11State.DispatchCompute(ctx, p->Reset, srv, 0, uav, 1, 1, 1);
             srv[0] = velocity; srv[1] = depth; srv[2] = g3;
             uav[0] = t->TileMaxUav; uav[1] = t->PackedUav;   // moving tiles pack their own pixels
-            Dispatch(ctx, p->TileMax, srv, 3, uav, 2, c->TilesX, c->TilesY);
+            D3D11State.DispatchCompute(ctx, p->TileMax, srv, 3, uav, 2, c->TilesX, c->TilesY);
             srv[0] = t->TileMaxSrv;
             uav[0] = t->NeighborMaxUav; uav[1] = t->ArgsUav; uav[2] = t->ListsUav;
-            Dispatch(ctx, p->Neighbor, srv, 1, uav, 3, (c->TilesX + 7) / 8, (c->TilesY + 7) / 8);
+            D3D11State.DispatchCompute(ctx, p->Neighbor, srv, 1, uav, 3, (c->TilesX + 7) / 8, (c->TilesY + 7) / 8);
             uav[0] = t->ArgsUav;
-            Dispatch(ctx, p->Args, srv, 0, uav, 1, 1, 1);
-            // the arguments buffer is read as such only when no longer bound as a UAV (Bind replaces every UAV)
+            D3D11State.DispatchCompute(ctx, p->Args, srv, 0, uav, 1, 1, 1);
+            // the arguments buffer is read as such only when no longer bound as a UAV (BindCompute replaces every UAV)
             srv[0] = velocity; srv[1] = depth; srv[2] = g3; srv[3] = t->ListsSrv;
             uav[0] = t->PackedUav;
-            Bind(ctx, p->Pack, srv, 4, uav, 1);
-            DispatchIndirect(ctx, t->Args, ArgPack);
+            D3D11State.BindCompute(ctx, p->Pack, srv, 4, uav, 1);
+            D3D11.DispatchIndirect(ctx, t->Args, ArgPack);
         }
         finally
         {
@@ -477,9 +476,9 @@ internal sealed unsafe class MotionBlurFeature : Feature
             srv[0] = color; srv[1] = t->PackedSrv; srv[2] = t->NeighborMaxSrv; srv[3] = t->ListsSrv;
             uav[0] = t->OutputUav;
             D3D11Views.CsSetSampler(ctx, 0, p->Sampler); // restored with the rest of the CS state
-            Bind(ctx, p->Blur, srv, 4, uav, 1);
-            DispatchIndirect(ctx, t->Args, ArgBlur);
-            Bind(ctx, 0, srv, 0, uav, 0);
+            D3D11State.BindCompute(ctx, p->Blur, srv, 4, uav, 1);
+            D3D11.DispatchIndirect(ctx, t->Args, ArgBlur);
+            D3D11State.BindCompute(ctx, 0, srv, 0, uav, 0);
 
             // Copy the blurred tiles back over UiComposite; unblurred tiles are discarded by PSCopy
             D3D11State.SetRenderTarget(ctx, colorRtv);
@@ -487,40 +486,12 @@ internal sealed unsafe class MotionBlurFeature : Feature
             D3D11State.SetGraphicsShaders(ctx, p->CopyVs, p->CopyPs);
             srv[0] = t->OutputSrv; srv[1] = t->NeighborMaxSrv;
             D3D11State.PsSetShaderResources(ctx, 2, srv);
-            DrawInstancedIndirect(ctx, t->Args, ArgDraw);
+            D3D11.DrawInstancedIndirect(ctx, t->Args, ArgDraw);
         }
         finally
         {
             D3D11State.Restore(&saved, ctx);
         }
-    }
-
-    private static void DispatchIndirect(nint ctx, nint args, uint offset) =>
-        ((delegate* unmanaged<nint, nint, uint, void>)(*(void***)ctx)[42])(ctx, args, offset);
-
-    private static void DrawInstancedIndirect(nint ctx, nint args, uint offset) =>
-        ((delegate* unmanaged<nint, nint, uint, void>)(*(void***)ctx)[40])(ctx, args, offset);
-
-    /// <summary>All CS inputs and outputs off first (the game may leave its velocity UAV bound; an SRV of a resource
-    /// bound as a UAV is dropped by D3D), then outputs, inputs, shader, dispatch.</summary>
-    private static void Dispatch(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount, uint gx, uint gy)
-    {
-        Bind(ctx, shader, srv, srvCount, uav, uavCount);
-        D3D11.Dispatch(ctx, gx, gy, 1);
-    }
-
-    private static void Bind(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount)
-    {
-        var s = stackalloc nint[D3D11State.Slots];
-        var u = stackalloc nint[D3D11State.Slots];
-        D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-        for (var i = 0; i < uavCount; i++)
-            u[i] = uav[i];
-        D3D11State.CsSetUnorderedAccessViews(ctx, D3D11State.Slots, u);
-        for (var i = 0; i < srvCount; i++)
-            s[i] = srv[i];
-        D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-        D3D11State.CsSetShader(ctx, shader);
     }
 
     // ---- main thread: creating and releasing ----
@@ -555,12 +526,8 @@ internal sealed unsafe class MotionBlurFeature : Feature
             (t->TileMax, t->TileMaxSrv, t->TileMaxUav) = Gpu.Texture(t->TilesX, t->TilesY, DxgiR16G16Float);
             (t->NeighborMax, t->NeighborMaxSrv, t->NeighborMaxUav) = Gpu.Texture(t->TilesX, t->TilesY, DxgiR16G16Float);
             (t->Output, t->OutputSrv, t->OutputUav) = Gpu.Texture(width, height, D3D11.FormatR16G16B16A16Float);
-            t->Args = RawBuffer(device, 16 * 4, D3D11.BindUnorderedAccess, MiscDrawIndirectArgs | MiscBufferAllowRawViews);
-            t->ArgsUav = Gpu.Check(D3D11Views.CreateUav(device, t->Args, FormatR32Typeless, UavBuffer, 0, 16, BufferRaw), -1, "args UAV");
-            var listWords = 2 * t->Capacity;
-            t->Lists = RawBuffer(device, listWords * 4, D3D11.BindShaderResource | D3D11.BindUnorderedAccess, MiscBufferAllowRawViews);
-            t->ListsSrv = Gpu.Check(D3D11Views.CreateSrv(device, t->Lists, FormatR32Typeless, SrvBufferEx, 0, listWords, BufferRaw), -1, "lists SRV");
-            t->ListsUav = Gpu.Check(D3D11Views.CreateUav(device, t->Lists, FormatR32Typeless, UavBuffer, 0, listWords, BufferRaw), -1, "lists UAV");
+            (t->Args, t->ArgsUav) = Gpu.IndirectArgsBuffer(16);
+            (t->Lists, t->ListsSrv, t->ListsUav) = Gpu.RawBuffer(2 * t->Capacity);
             if (copyFormat != 0)
             {
                 t->ColorCopy = Gpu.Check(D3D11.CreateTexture2D(device, width, height, copyFormat, D3D11.BindShaderResource, out var hr), hr, "color copy");
@@ -573,53 +540,5 @@ internal sealed unsafe class MotionBlurFeature : Feature
             GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Targets>(TargetsHeader), TargetsHeader);
             throw;
         }
-    }
-
-    // D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, _BUFFER_ALLOW_RAW_VIEWS; DXGI_FORMAT_R32_TYPELESS; D3D11_UAV_DIMENSION_BUFFER,
-    // D3D11_SRV_DIMENSION_BUFFEREX, their RAW flag
-    private const uint MiscDrawIndirectArgs = 0x10, MiscBufferAllowRawViews = 0x20, FormatR32Typeless = 39;
-    private const uint UavBuffer = 1, SrvBufferEx = 11, BufferRaw = 1;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BufferDesc
-    {
-        public uint ByteWidth, Usage, BindFlags, CpuAccessFlags, MiscFlags, StructureByteStride;
-    }
-
-    /// <summary>A DEFAULT-usage buffer (ID3D11Device::CreateBuffer, vtable 3).</summary>
-    private static nint RawBuffer(nint device, uint bytes, uint bindFlags, uint miscFlags)
-    {
-        var desc = new BufferDesc { ByteWidth = bytes, BindFlags = bindFlags, MiscFlags = miscFlags };
-        nint buffer = 0;
-        var hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)(*(void***)device)[3])(device, &desc, null, &buffer);
-        return Gpu.Check(hr < 0 ? 0 : buffer, hr, $"CreateBuffer ({bytes} bytes)");
-    }
-
-    /// <summary>Main thread: Lumina's own RTV (mip 0) of UiComposite's D3D texture, re-created whenever the game
-    /// re-creates the texture or changes its format.</summary>
-    private bool EnsureImageRtv(nint texture, uint format)
-    {
-        if (texture == 0)
-            return false;
-        if (imageRtv != 0 && texture == imageRtvTexture && format == imageRtvFormat)
-            return true;
-        RetireImageRtv();
-        var desc = stackalloc uint[5] { format, 4, 0, 0, 0 };   // D3D11_RTV_DIMENSION_TEXTURE2D, mip 0
-        nint rtv = 0;
-        var device = Gpu.Device();
-        var hr = ((delegate* unmanaged<nint, nint, uint*, nint*, int>)(*(void***)device)[9])(device, texture, desc, &rtv);
-        if (hr < 0 || rtv == 0)
-            return false;
-        imageRtv = rtv;
-        imageRtvTexture = texture;
-        imageRtvFormat = format;
-        return true;
-    }
-
-    private void RetireImageRtv()
-    {
-        RetireObject(imageRtv);
-        imageRtv = imageRtvTexture = 0;
-        imageRtvFormat = 0;
     }
 }
