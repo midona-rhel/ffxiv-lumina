@@ -20,6 +20,16 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
 {
     private string message = "";
     private bool details;       // the GPU details window open
+#if DEBUG
+    private bool frametimeGraph;
+    private const int FrameHistoryCapacity = 1500; // 5 s at up to 300 fps
+    private const double FrameHistorySeconds = 5.0;
+    private readonly float[] frameMs = new float[FrameHistoryCapacity];
+    private readonly long[] frameTicks = new long[FrameHistoryCapacity];
+    private readonly float[] scratchSort = new float[FrameHistoryCapacity];
+    private int frameHead, frameCount;
+    private long lastFrameTick;
+#endif
 
     // a draw over SlowDrawMs is logged with the time of each part (begin, header, list, feature, details), like the
     // feature manager's slow-call log
@@ -45,6 +55,11 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
 
     public void Draw()
     {
+#if DEBUG
+        RecordFrameTime();
+        if (frametimeGraph)
+            DrawFrametimeGraph();
+#endif
         if (!IsOpen)
             return;
         Array.Clear(marks);
@@ -82,6 +97,12 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         var timing = features.Profiler.Enabled;
         if (ImGui.Checkbox("GPU time", ref timing))
             features.Profiler.Enabled = timing;
+#if DEBUG
+        ImGui.SameLine();
+        ImGui.Checkbox("Frametime", ref frametimeGraph);
+        if (ImGui.IsItemHovered())
+            Tooltip("Opens a 5-second frametime graph overlay to spot CPU/GPU spikes (no GPU query overhead).");
+#endif
         ImGui.SameLine();
         if (ImGui.Button("Reload shader files"))
             message = features.Reload();
@@ -335,4 +356,119 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         if (ImGui.IsItemHovered() && t.Help.Length > 0)
             Tooltip(t.Help);
     }
+
+#if DEBUG
+    private void RecordFrameTime()
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (lastFrameTick != 0 && now > lastFrameTick)
+        {
+            var ms = (float)((now - lastFrameTick) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            frameMs[frameHead] = ms;
+            frameTicks[frameHead] = now;
+            frameHead = (frameHead + 1) % FrameHistoryCapacity;
+            if (frameCount < FrameHistoryCapacity)
+                frameCount++;
+        }
+        lastFrameTick = now;
+    }
+
+    private void DrawFrametimeGraph()
+    {
+        ImGui.SetNextWindowSize(new Vector2(420, 170), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowBgAlpha(0.82f);
+        try
+        {
+            if (!ImGui.Begin("Lumina Frametime (5 s)", ref frametimeGraph, ImGuiWindowFlags.NoCollapse))
+                return;
+
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            var windowTicks = (long)(FrameHistorySeconds * System.Diagnostics.Stopwatch.Frequency);
+            var cutoff = now - windowTicks;
+
+            // Gather samples from the last 5 seconds
+            int n = 0;
+            double sum = 0;
+            float maxMs = 0;
+            for (var i = 0; i < frameCount; i++)
+            {
+                var idx = (frameHead - 1 - i + FrameHistoryCapacity) % FrameHistoryCapacity;
+                if (frameTicks[idx] < cutoff)
+                    break;
+                var ms = frameMs[idx];
+                scratchSort[n++] = ms;
+                sum += ms;
+                if (ms > maxMs)
+                    maxMs = ms;
+            }
+
+            if (n < 2)
+            {
+                ImGui.TextDisabled("Collecting samples...");
+                return;
+            }
+
+            var avgMs = (float)(sum / n);
+            var fps = avgMs > 0 ? 1000f / avgMs : 0f;
+            Array.Sort(scratchSort, 0, n);
+            var p99Ms = scratchSort[Math.Clamp((int)(n * 0.99f), 0, n - 1)];
+            var p99Fps = p99Ms > 0 ? 1000f / p99Ms : 0f;
+            var mode = features.LuminaOn ? "ON" : "OFF";
+            ImGui.TextUnformatted($"Lumina {mode} | {fps:0.0} fps ({avgMs:0.00} ms) | 1% low {p99Fps:0.0} ({p99Ms:0.00} ms) | max {maxMs:0.00} ms");
+
+            var avail = ImGui.GetContentRegionAvail();
+            var size = new Vector2(MathF.Max(avail.X, 120f), MathF.Max(avail.Y, 64f));
+            var p0 = ImGui.GetCursorScreenPos();
+            var p1 = p0 + size;
+            var dl = ImGui.GetWindowDrawList();
+
+            dl.AddRectFilled(p0, p1, 0xCC121418);
+            dl.AddRect(p0, p1, 0xFF3A404D);
+
+            // Auto-scale Y ceiling cleanly (minimum 20 ms, snapping up for large spikes)
+            var scaleMax = MathF.Max(20f, MathF.Ceiling(maxMs / 5f) * 5f);
+            float YFor(float ms) => p1.Y - Math.Clamp(ms / scaleMax, 0f, 1f) * size.Y;
+
+            // Reference lines: 8.33 ms (120 fps), 16.67 ms (60 fps), and 33.33 ms (30 fps) if in range
+            DrawRefLine(dl, p0.X, p1.X, YFor(8.333f), "8.3ms (120)", 0x5544CC66);
+            DrawRefLine(dl, p0.X, p1.X, YFor(16.667f), "16.7ms (60)", 0x5544AADD);
+            if (scaleMax >= 35f)
+                DrawRefLine(dl, p0.X, p1.X, YFor(33.333f), "33.3ms (30)", 0x554455DD);
+
+            // Plot chronological polyline over the 5-second X axis
+            var invWindow = 1.0 / windowTicks;
+            Vector2 prev = default;
+            var hasPrev = false;
+            for (var i = n - 1; i >= 0; i--)
+            {
+                var idx = (frameHead - 1 - i + FrameHistoryCapacity) % FrameHistoryCapacity;
+                var ms = frameMs[idx];
+                var t = (float)Math.Clamp((frameTicks[idx] - cutoff) * invWindow, 0.0, 1.0);
+                var pt = new Vector2(p0.X + t * size.X, YFor(ms));
+                if (hasPrev)
+                {
+                    // Green normally, amber on >1.5x avg spike, red on >2x avg or >20 ms spike
+                    uint col = ms > MathF.Max(avgMs * 2f, 20f) ? 0xFF4444FFu
+                             : ms > MathF.Max(avgMs * 1.5f, 14f) ? 0xFF33BBFFu
+                             : 0xFF66EE88u;
+                    dl.AddLine(prev, pt, col, 1.5f);
+                }
+                prev = pt;
+                hasPrev = true;
+            }
+
+            ImGui.Dummy(size);
+        }
+        finally
+        {
+            ImGui.End();
+        }
+    }
+
+    private static void DrawRefLine(ImDrawListPtr dl, float x0, float x1, float y, string label, uint color)
+    {
+        dl.AddLine(new Vector2(x0, y), new Vector2(x1, y), color, 1f);
+        dl.AddText(new Vector2(x0 + 4, y - 13), color | 0xAA000000u, label);
+    }
+#endif
 }
