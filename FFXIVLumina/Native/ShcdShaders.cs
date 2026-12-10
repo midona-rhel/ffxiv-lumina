@@ -50,6 +50,7 @@ internal static unsafe class ShcdShaders
             {
                 handleCount = count;
                 Walk();
+                generation++;
             }
             foreach (var (name, path, shader) in Cache)
                 foreach (var n in names)
