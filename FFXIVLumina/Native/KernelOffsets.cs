@@ -83,7 +83,7 @@ internal static class KernelOffsets
     // Render::Camera fields beyond ClientStructs
     public static class Camera
     {
-        public const int FillConstantsSlot = 6, PreUpdate = 0x202;
+        public const int PreUpdate = 0x202;
         public const int PreviousView = 0xA0, PreviousProjection = 0xE0;
         // Which earlier frame the camera builds on, and whether it jitters.
         // - ReferenceView, ReferenceSubView: whose history temporal anti-aliasing (TAA) and motion vectors reuse.
@@ -197,5 +197,8 @@ internal static class KernelOffsets
             "48 83 EC 28 80 B9 B2 17 00 00 00 74 ?? 45 33 D2 44 8B CA 41 83 E1 14";
         // Dlss UpdateSettings: mov qword ptr [rdi+0C4h], <preset>; mov [rdi+0C0h], ebp
         public const string DlssPreset = "48 C7 87 C4 00 00 00 ?? 00 00 00 89 AF C0 00 00 00";
+        // Render::Camera::FillConstants (vtable slot 6): applies camera projection jitter into g_CameraParameter
+        public const string FillCameraConstants =
+            "40 55 57 48 8D AC 24 68 FE FF FF 48 81 EC 98 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 D0 00 00 00 48 8B 01 48 8B F9 48 89 9C 24 B8 02 00 00 FF 50 38";
     }
 }

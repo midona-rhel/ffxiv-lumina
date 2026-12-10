@@ -344,6 +344,41 @@ ByteAddressBuffer tLists : register(t3);
 RWTexture2D<float4> uOut : register(u0);        // copied back over the image (PASS_COPY)
 SamplerState sLinear : register(s0);            // linear, clamped: colour taps at their exact offsets
 
+// Post-upscale UiComposite is gamma-encoded sRGB LDR. Linearizing and applying a reversible inverse-Reinhard boost
+// before gathering preserves linear-light mixing and bright highlight streaks, and round-trips identically on
+// unblurred pixels.
+static const float MB_HDR_BOOST = 0.85;
+
+float3 SrgbToLinear(float3 c)
+{
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+    return c <= 0.04045 ? lo : hi;
+}
+
+float3 LinearToSrgb(float3 c)
+{
+    c = max(c, 0.0);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return c <= 0.0031308 ? lo : hi;
+}
+
+float4 ToBlurSpace(float4 c)
+{
+    float3 lin = SrgbToLinear(saturate(c.rgb));
+    float peak = max(lin.r, max(lin.g, lin.b));
+    return float4(lin / (1.0 - MB_HDR_BOOST * peak), c.a);
+}
+
+float4 FromBlurSpace(float4 c)
+{
+    float3 hdr = max(c.rgb, 0.0);
+    float peak = max(hdr.r, max(hdr.g, hdr.b));
+    float3 lin = hdr / (1.0 + MB_HDR_BOOST * peak);
+    return float4(LinearToSrgb(lin), c.a);
+}
+
 // Jimenez 2014: (x) the sample is behind the centre and the centre's blur covers it; (y) the sample is in front and its
 // own blur covers the centre. Extents in pixels, the offset in sample units.
 float SampleWeight(float centerDepth, float sampleDepth, float offset, float centerExtent, float sampleExtent,
@@ -399,8 +434,8 @@ float4 Gather(int2 px, int2 size, float2 colorSize, float4 center, float2 dir, f
         w1 = all(mirror) ? w2 : w1;
         w2 = any(mirror) ? w2 : w1;
         // colour bilinear at the exact tap, depth and spread from the nearest pixel
-        float4 c1 = tColor.SampleLevel(sLinear, clamp(origin + step, lo, hi) / colorSize, 0);
-        float4 c2 = tColor.SampleLevel(sLinear, clamp(origin - step, lo, hi) / colorSize, 0);
+        float4 c1 = ToBlurSpace(tColor.SampleLevel(sLinear, clamp(origin + step, lo, hi) / colorSize, 0));
+        float4 c2 = ToBlurSpace(tColor.SampleLevel(sLinear, clamp(origin - step, lo, hi) / colorSize, 0));
         sum += w1 * c1 + w2 * c2;
         weight += w1 + w2;
     }
@@ -457,6 +492,7 @@ void CSBlur(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     float weight;
     float4 result;
+    float4 centerColor = ToBlurSpace(color);
     // Moving across the neighbour max (a pixel beside a spinning wheel, the wheel's own rim): half the pairs along
     // this pixel's own motion over its own length, both SampleWeight terms (its own blur); half along the neighbour max,
     // nearer pixels only (a faster object's smear over it). Same tap count as one direction.
@@ -465,16 +501,16 @@ void CSBlur(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         int ownPairs = pairs / 2, nmPairs = pairs - ownPairs;
         float4 s = Gather(px, size, colorSize, center, dirC, centerSpread, ownPairs, false, dither, depthScale, weight);
-        float4 own = s / (2.0 * ownPairs) + (1.0 - weight / (2.0 * ownPairs)) * color;
+        float4 own = s / (2.0 * ownPairs) + (1.0 - weight / (2.0 * ownPairs)) * centerColor;
         s = Gather(px, size, colorSize, center, dirN, nmLength, nmPairs, true, dither, depthScale, weight);
         result = s / (2.0 * nmPairs) + (1.0 - weight / (2.0 * nmPairs)) * own;
     }
     else
     {
         float4 s = Gather(px, size, colorSize, center, dirN, nmLength, pairs, false, dither, depthScale, weight);
-        result = s / (2.0 * pairs) + (1.0 - weight / (2.0 * pairs)) * color;
+        result = s / (2.0 * pairs) + (1.0 - weight / (2.0 * pairs)) * centerColor;
     }
-    uOut[px] = result;
+    uOut[px] = FromBlurSpace(result);
 }
 
 #elif MB_PASS == PASS_COPY

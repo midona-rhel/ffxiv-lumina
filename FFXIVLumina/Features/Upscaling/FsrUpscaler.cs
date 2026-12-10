@@ -87,7 +87,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     private enum State
     {
         Off, WaitingForRenderer, CompilingPack, PackFailed, RenderSizeMismatch, DisplayFormat, DisplayTooSmall, Loading,
-        BuildFailed, Stopped, Starting, NoUpscalePass, NoCommandMemory, On,
+        BuildFailed, Stopped, CameraHookFailed, Starting, NoJitter, NoUpscalePass, NoCommandMemory, On,
     }
 
     private State state;
@@ -96,6 +96,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     private bool active;
     private double cpuMicroseconds;
     private Hook<FillCameraConstants>? cameraHook;
+    private bool cameraHookAttempted;
+    private int startingFrames;
     private long lastRecordTimestamp;
     private bool jitterApplied, reset = true;
     private (uint W, uint H) render;
@@ -129,7 +131,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         State.Stopped when block != null => $"stopped: 0x{block->Pass->Failed:X8}" + ((block->Pass->Failed & 0x7F000000) == 0x7F000000
             ? $" (FSR dispatch: {Native.FidelityFx.ReturnCode(block->Pass->Failed & 0xFFFF)})" : ""),
         State.Stopped => "stopped",
+        State.CameraHookFailed => "camera jitter hook signature not found",
         State.Starting => "starting",
+        State.NoJitter => "camera jitter hook did not fire for the main camera",
         State.NoUpscalePass => "the game's upscale pass was not found in this frame",
         State.NoCommandMemory => "could not record (command memory)",
         _ => $"on: FSR {Native.FidelityFx.Version}, {seen.RenderW}x{seen.RenderH} → {seen.DisplayW}x{seen.DisplayH}",
@@ -160,6 +164,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     {
         active = Running = false;
         jitterApplied = false;
+        startingFrames = 0;
         build.Cancel();
         pending = failed = null;
         Retire();
@@ -325,18 +330,33 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             render = (renderW, renderH);
             reset = true;
         }
+        if (cameraHook == null && !cameraHookAttempted)
+        {
+            cameraHookAttempted = true;
+            try
+            {
+                var fill = Plugin.SigScanner.ScanText(KernelOffsets.Signatures.FillCameraConstants);
+                cameraHook = Plugin.Interop.HookFromAddress<FillCameraConstants>(fill, FillCamera);
+                cameraHook.Enable();
+            }
+            catch (Exception e)
+            {
+                log.Warning($"[upscaling] FSR camera jitter hook not found: {e.Message}");
+            }
+        }
         if (cameraHook == null)
         {
-            var fill = (*(nint**)camera)[KernelOffsets.Camera.FillConstantsSlot];
-            cameraHook = Plugin.Interop.HookFromAddress<FillCameraConstants>(fill, FillCamera);
-            cameraHook.Enable();
+            state = State.CameraHookFailed;
+            return;
         }
         if (!jitterWasApplied)
         {
             reset = true;
-            state = State.Starting;
+            startingFrames++;
+            state = startingFrames > 30 ? State.NoJitter : State.Starting;
             return;
         }
+        startingFrames = 0;
 
         // Package dispatch parameters and push our render-thread callback into the main-view command list
         jitter = (proj[8] / proj[11] * renderW * 0.5f, -proj[9] / proj[11] * renderH * 0.5f);

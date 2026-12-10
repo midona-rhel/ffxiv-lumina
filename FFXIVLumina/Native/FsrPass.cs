@@ -205,22 +205,21 @@ internal static unsafe class FsrPass
 
     /// <summary>
     /// Synchronizes the queues around the recorded D3D12 upscale:
-    /// D3D11 Signal + Flush -> D3D12 Wait -> ExecuteCommandLists -> D3D12 Signal -> D3D11 Wait.
+    /// D3D11 Signal -> D3D12 Wait -> ExecuteCommandLists -> D3D12 Signal -> D3D11 Wait.
     /// </summary>
     public static bool Submit(Pass* p, int slot)
     {
         if (p->Failed != 0 || slot < 0)
             return false;
         var l = p->List;
-        var c4 = D3D12.Vtbl(p->Context11); // ID3D11DeviceContext4: 111 Flush, 147 Signal, 148 Wait
+        var c4 = D3D12.Vtbl(p->Context11); // ID3D11DeviceContext4: 147 Signal, 148 Wait
         var qv = D3D12.Vtbl(p->Queue);     // ID3D12CommandQueue: 10 ExecuteCommandLists, 14 Signal, 15 Wait
         ulong toD3D12 = p->Value + 1, toD3D11 = p->Value + 2;
 
-        // Hand off packed D3D11 inputs to D3D12 and flush so the Signal reaches the GPU immediately
+        // No Flush: the D3D11 Wait below is queued after this Signal in the same context, so D3D11 submits them in order
         var hr = ((delegate* unmanaged<nint, nint, ulong, int>)c4[147])(p->Context11, p->Fence11, toD3D12);
         if (hr < 0)
             return Fail(p, hr);
-        ((delegate* unmanaged<nint, void>)c4[111])(p->Context11);
         p->Value = toD3D12;
 
         // Wait on D3D12, execute FSR, and signal back to D3D11

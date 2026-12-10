@@ -123,7 +123,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     private nint presetPatch;
     private uint presetOriginal;
     private Version? dlssVersion;
-    private bool dlssVersionFromLoadedModule;
+    private bool dlssVersionFromLoadedModule, dlssDiskChecked;
     private string? reason = "off";
     private bool dlssActive;
     private bool dlssRejected; // prevents retrying DLSS every frame if NGX bounces the game back to FSR
@@ -395,6 +395,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         // Collect all AA commands between Copy(SceneColor <- ToneMapped) and the DLSS evaluate callback
         var aaCmds = stackalloc nint[16];
         var aaCount = 0;
+        var overflow = false;
         var inAa = false;
         var foundDlss = false;
         var chunk = head;
@@ -417,16 +418,22 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                     {
                         inAa = true;
                         aaCount = 0;
+                        overflow = false;
                     }
-                    else if (inAa && scratch != null && dst == scratch && src == scene && aaCount < 16)
+                    else if (inAa && scratch != null && dst == scratch && src == scene)
                     {
-                        aaCmds[aaCount++] = (nint)cmd;
+                        if (aaCount < 16)
+                            aaCmds[aaCount++] = (nint)cmd;
+                        else
+                            overflow = true;
                     }
                 }
                 else if (inAa && *cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect or RenderCommandType.Draw)
                 {
                     if (aaCount < 16)
                         aaCmds[aaCount++] = (nint)cmd;
+                    else
+                        overflow = true;
                 }
                 else if (*cmd == RenderCommandType.Callback)
                 {
@@ -443,7 +450,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
         }
 
-        if (!foundDlss)
+        if (!foundDlss || overflow)
             return;
         for (var i = 0; i < aaCount; i++)
             *(RenderCommandType*)aaCmds[i] = RenderCommandType.None;
@@ -507,23 +514,31 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             return dlssVersion;
         try
         {
-            // Prefer the loaded module so NVIDIA App OTA overrides are detected accurately
-            foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
+            // Prefer the loaded module so NVIDIA App OTA overrides are detected without enumerating all modules
+            var handle = GetModuleHandleW("nvngx_dlss.dll");
+            if (handle != 0)
             {
-                if (!m.ModuleName.Equals("nvngx_dlss.dll", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                var info = m.FileVersionInfo;
-                dlssVersion = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart);
-                dlssVersionFromLoadedModule = true;
-                return dlssVersion;
-            }
-            if (dlssVersion == null && Environment.ProcessPath is { } exe)
-            {
-                var path = Path.Combine(Path.GetDirectoryName(exe)!, "nvngx_dlss.dll");
-                if (File.Exists(path))
+                var buffer = stackalloc char[512];
+                var len = GetModuleFileNameW(handle, buffer, 512);
+                if (len > 0 && len < 512)
                 {
-                    var info = FileVersionInfo.GetVersionInfo(path);
+                    var info = FileVersionInfo.GetVersionInfo(new string(buffer, 0, (int)len));
                     dlssVersion = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart);
+                    dlssVersionFromLoadedModule = true;
+                    return dlssVersion;
+                }
+            }
+            if (!dlssDiskChecked && dlssVersion == null)
+            {
+                dlssDiskChecked = true;
+                if (Environment.ProcessPath is { } exe)
+                {
+                    var path = Path.Combine(Path.GetDirectoryName(exe)!, "nvngx_dlss.dll");
+                    if (File.Exists(path))
+                    {
+                        var info = FileVersionInfo.GetVersionInfo(path);
+                        dlssVersion = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart);
+                    }
                 }
             }
         }
@@ -620,6 +635,12 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
     [LibraryImport("kernel32.dll")]
     private static partial nint GetCurrentProcess();
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint GetModuleHandleW(string moduleName);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetModuleFileNameW(nint module, char* filename, uint size);
 
     // ---- settings and UI ----
 
