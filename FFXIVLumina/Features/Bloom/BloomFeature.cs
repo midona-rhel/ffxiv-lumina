@@ -280,16 +280,18 @@ internal sealed unsafe class BloomFeature : Feature
         }
         if (hdrMode)
         {
+            if (arg.Run == 0 || arg.Targets == null)
+                return;
             var ok = Host.Params.PushBindCompute(context, HdrBloomKey)
                      && RenderHook.PushCallback(context, HdrBloomKey, &RunBloom, arg);
             Host.Params.PushUnbindCompute(context, HdrBloomKey);
-            if (ok && arg.Run != 0 && arg.Targets != null)
+            if (ok)
             {
                 var top = (nint)arg.Targets->Objects[UpIndex(1, arg.ActiveLevels) + 1];
                 var glareTop = (nint)arg.Targets->Objects[UpIndex(1, arg.ActiveLevels, glare: true) + 1];
                 Host.HdrPost.SetBloom(top, glareTop, Isolate);
             }
-            else if (!ok)
+            else
                 state = "could not record (tunables buffer or command memory)";
             return;
         }

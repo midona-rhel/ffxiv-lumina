@@ -560,7 +560,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
 
         // Record fallback commands and rotate our callback to the front of the captured range
         var arg = (Arg*)capture->Argument;
-        arg->Color = input;
+        if (arg->HdrOutput == 0)
+            arg->Color = input;
         arg->NativeAaCopy = (nint)aaCopy;
         arg->NativeInputCopy = (nint)inputCopy;
         arg->NativeOutput = (nint)output;

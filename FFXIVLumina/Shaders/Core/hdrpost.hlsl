@@ -29,7 +29,7 @@ void CSDecode(uint2 id : SV_DispatchThreadID)
         s = tScene.Load(int3(id, 0)).rgb;
     else
     {
-        float2 uv = ((float2(id) + 0.5) / float2(DstSize)) * SrcRegion;
+        float2 uv = (clamp((float2(id) + 0.5) / float2(DstSize) * float2(SrcSize), 0.5, float2(SrcSize) - 0.5) / float2(SrcSize)) * SrcRegion;
         s = tScene.SampleLevel(sLinear, uv, 0).rgb;
     }
     float3 x = max(s, 0.0) * InvScale;
