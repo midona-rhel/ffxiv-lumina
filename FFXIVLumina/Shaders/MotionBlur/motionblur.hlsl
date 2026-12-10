@@ -363,7 +363,7 @@ float3 LinearToSrgb(float3 c)
 
 float4 ToBlurSpace(float4 c)
 {
-    return g_Size.w != 0 ? c : float4(SrgbToLinear(saturate(c.rgb)), c.a);
+    return g_Size.w != 0 ? float4(max(c.rgb, 0.0), c.a) : float4(SrgbToLinear(saturate(c.rgb)), c.a);
 }
 
 float4 FromBlurSpace(float4 c)
