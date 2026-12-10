@@ -9,9 +9,11 @@
 //                 1 / (1 + luma) (Karis average) so a single very bright texel cannot flicker the glow; quads are shared
 //                 through group memory.
 //   BLOOM_PASS 2  D(i-1) -> D(i): the same 13-tap filter with bilinear taps.
-//   BLOOM_PASS 3  U(i) = lerp(D(i), tent3x3(U(i+1)), BLOOM_RADIUS), from level 5 up to 1 (U6 = D6).
+//                 Alongside, the game's emissive material glare (GlareSource), in its sqrt encoding, gets its own pyramid.
+//   BLOOM_PASS 3  U(i) = lerp(D(i), tent3x3(U(i+1)), radius) for both pyramids, from level 5 up to 1 (U6 = D6);
+//                 the glare's uses levels 2..5 only, as the game's blur spans about 1/4 to 1/8 size.
 // No threshold: the whole image is convolved; composite.hlsli takes BLOOM_STRENGTH of the light out of the image and
-// puts it back spread, so energy is kept.
+// puts it back spread, so energy is kept. The glare is added on top, in the sqrt encoding, as the game's is.
 
 #include "composite.hlsli"
 
@@ -21,19 +23,25 @@ cbuffer BloomPass : register(b0)
     float2 SrcRegion;   // its valid (render) region in texels
     uint2 DstSize;      // pixels to write
     uint2 HereMax;      // pass 3: last valid pixel of this level's D
-    uint SplitX;        // pass 3, top level, diagnostic: pixels left of this get .a = 0 (no bloom there); 0 = off
-    uint3 Pad;
+    uint SplitX;         // pass 3, top level, diagnostic: pixels left of this get .a = 0 (no bloom there); 0 = off
+    uint Level;          // pass 3: the level written (1 = top)
+    float LevelShift;    // pass 3: log2(renderHeight / 1440) so blur radii match across render resolutions
+    float MaxLevelFloat; // pass 3: continuous pyramid depth (6.0 at 1440p) for smooth fractional coarsest fade
 };
 
 Texture2D<float4> Src : register(t0);   // pass 1: scene; 2: D(i-1); 3: D(i)
-Texture2D<float4> Low : register(t1);   // pass 3: U(i+1)
+Texture2D<float4> Low : register(t1);   // pass 1: material glare; pass 3: U(i+1)
+Texture2D<float4> GlareSrc : register(t2);  // pass 2: glare D(i-1); 3: glare D(i)
+Texture2D<float4> GlareLow : register(t3);  // pass 3: glare U(i+1)
 RWTexture2D<float4> Dst : register(u0);
+RWTexture2D<float4> GlareDst : register(u1);   // the glare pyramid: sqrt(linear) * k
 SamplerState Linear : register(s0);     // linear, clamp
 
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
 #if BLOOM_PASS == 1
 
+groupshared float3 MaterialGlare[100];
 groupshared float4 Quads[100];          // 10 x 10 quads of the tile: (Karis-weighted linear mean, weight)
 
 [numthreads(8, 8, 1)]
@@ -51,7 +59,17 @@ void CSMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint index : S
         float4 g = max(Src.GatherGreen(Linear, uv), 0.0);
         float4 b = max(Src.GatherBlue(Linear, uv), 0.0);
         float3 mean = float3(dot(r, r), dot(g, g), dot(b, b)) * 0.25;   // mean of the squares = linear * k²
+        // The game's glare texture: .rgb the scene (half size), .a the material's glare share (higher on emissives,
+        // small but not zero elsewhere). Like the game's bright pass, the share scales the sqrt-encoded colour (not
+        // the linear one: that would weight the small shares of ordinary surfaces by sqrt(share), many times more),
+        // and the glare is cut and blurred in the sqrt encoding (sqrt compresses peaks: a wide halo, and a lone texel
+        // cannot flicker); the small cut, on luma so the hue is kept, keeps what is left of ordinary surfaces out.
+        int2 glareMax = max(int2(SrcRegion * 0.5) - 1, 0);
+        float4 glare = Low.Load(int3(min(int2(corner * 0.5), glareMax), 0));
+        float3 material = sqrt(min(mean, max(glare.rgb, 0.0))) * saturate(glare.a);
+        float level = Luma(material);
         float w = 1.0 / (1.0 + Luma(mean));
+        MaterialGlare[q] = material * (max(level - BLOOM_GLARE_THRESHOLD, 0.0) / max(level, 1e-6));
         Quads[q] = float4(mean * w, w);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -59,17 +77,37 @@ void CSMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint index : S
     if (any(p >= DstSize))
         return;
     float4 s = 0;
+    float3 material = 0;
     [unroll] for (int y = 0; y < 3; y++)
-        [unroll] for (int x = 0; x < 3; x++)
-            s += ((x == 1 ? 2.0 : 1.0) * (y == 1 ? 2.0 : 1.0)) * Quads[(tid.y + y) * 10 + tid.x + x];
+    [unroll] for (int x = 0; x < 3; x++)
+    {
+        float weight = (x == 1 ? 2.0 : 1.0) * (y == 1 ? 2.0 : 1.0);
+        uint q = (tid.y + y) * 10 + tid.x + x;
+        material += weight * MaterialGlare[q];
+        s += weight * Quads[q];
+    }
     Dst[p] = float4(s.rgb / s.w, 1.0);
+    GlareDst[p] = float4(material / 16.0, 1.0);
 }
 
 #elif BLOOM_PASS == 2
 
-float3 Tap(float2 c, float2 o)
+float3 Tap(Texture2D<float4> image, float2 c, float2 o)
 {
-    return Src.SampleLevel(Linear, clamp(c + o, 0.5, SrcRegion - 0.5) * SrcTexel, 0).rgb;
+    return image.SampleLevel(Linear, clamp(c + o, 0.5, SrcRegion - 0.5) * SrcTexel, 0).rgb;
+}
+
+float3 Downsample(Texture2D<float4> image, uint2 pixel)
+{
+    float2 c = float2(pixel) * 2.0 + 1.0;
+    float3 inner = Tap(image, c, float2(-1, -1)) + Tap(image, c, float2(1, -1))
+                 + Tap(image, c, float2(-1, 1)) + Tap(image, c, float2(1, 1));
+    float3 corners = Tap(image, c, float2(-2, -2)) + Tap(image, c, float2(2, -2))
+                   + Tap(image, c, float2(-2, 2)) + Tap(image, c, float2(2, 2));
+    float3 edges = Tap(image, c, float2(0, -2)) + Tap(image, c, float2(-2, 0))
+                 + Tap(image, c, float2(2, 0)) + Tap(image, c, float2(0, 2));
+    float3 centre = Tap(image, c, float2(0, 0));
+    return inner * 0.125 + corners * 0.03125 + edges * 0.0625 + centre * 0.125;
 }
 
 [numthreads(8, 8, 1)]
@@ -77,32 +115,53 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= DstSize))
         return;
-    float2 c = float2(id.xy) * 2.0 + 1.0;   // source position of this pixel's centre, in texels
-    float3 inner = Tap(c, float2(-1, -1)) + Tap(c, float2(1, -1)) + Tap(c, float2(-1, 1)) + Tap(c, float2(1, 1));
-    float3 corners = Tap(c, float2(-2, -2)) + Tap(c, float2(2, -2)) + Tap(c, float2(-2, 2)) + Tap(c, float2(2, 2));
-    float3 edges = Tap(c, float2(0, -2)) + Tap(c, float2(-2, 0)) + Tap(c, float2(2, 0)) + Tap(c, float2(0, 2));
-    float3 centre = Tap(c, float2(0, 0));
-    Dst[id.xy] = float4(inner * 0.125 + corners * 0.03125 + edges * 0.0625 + centre * 0.125, 1.0);
+    Dst[id.xy] = float4(Downsample(Src, id.xy), 1.0);
+    GlareDst[id.xy] = float4(Downsample(GlareSrc, id.xy), 1.0);
 }
 
 #elif BLOOM_PASS == 3
 
-float3 TapLow(float2 c, float2 o)
+float3 Upsample(Texture2D<float4> fine, Texture2D<float4> coarse, uint2 pixel, float radius,
+                float2 lo, float2 hi, float2 upperWeight)
 {
-    return Low.SampleLevel(Linear, clamp(c + o, 0.5, SrcRegion - 0.5) * SrcTexel, 0).rgb;
+    float3 lowerRow = lerp(coarse.SampleLevel(Linear, lo, 0).rgb,
+                           coarse.SampleLevel(Linear, float2(hi.x, lo.y), 0).rgb, upperWeight.x);
+    float3 upperRow = lerp(coarse.SampleLevel(Linear, float2(lo.x, hi.y), 0).rgb,
+                           coarse.SampleLevel(Linear, hi, 0).rgb, upperWeight.x);
+    float3 low = lerp(lowerRow, upperRow, upperWeight.y);
+    float3 here = fine.Load(int3(min(pixel, HereMax), 0)).rgb;
+    return lerp(here, low, radius);
 }
+
 
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= DstSize))
         return;
-    float2 c = (float2(id.xy) + 0.5) * 0.5;   // this pixel's centre in the lower level's texels
-    float3 low = (TapLow(c, float2(-1, -1)) + TapLow(c, float2(1, -1)) + TapLow(c, float2(-1, 1)) + TapLow(c, float2(1, 1))
-                  + 2.0 * (TapLow(c, float2(0, -1)) + TapLow(c, float2(-1, 0)) + TapLow(c, float2(1, 0)) + TapLow(c, float2(0, 1)))
-                  + 4.0 * TapLow(c, float2(0, 0))) / 16.0;
-    float3 here = Src.Load(int3(min(id.xy, HereMax), 0)).rgb;
-    Dst[id.xy] = float4(lerp(here, low, BLOOM_RADIUS), id.x < SplitX ? 0.0 : 1.0);
+
+    // At 2× upsampling, centres alternate between quarter and three-quarter texels.
+    // Pair their tent weights so four bilinear reads reproduce the nine-tap filter.
+    float2 odd = float2(id.xy & 1u);
+    float2 centre = (float2(id.xy) + 0.5) * 0.5;
+    float2 lo = clamp(centre - lerp(11.0 / 12.0, 11.0 / 20.0, odd), 0.5, SrcRegion - 0.5) * SrcTexel;
+    float2 hi = clamp(centre + lerp(11.0 / 20.0, 11.0 / 12.0, odd), 0.5, SrcRegion - 0.5) * SrcTexel;
+    float2 upperWeight = lerp(0.625, 0.375, odd);
+    // Scale both the lens pyramid and the glare band by LevelShift = log2(renderHeight / 1440) so the glow covers
+    // the same screen fraction at any render resolution (exact match to levels 1..6 and glare 2..5 at 1440p).
+    float levelF = float(Level);
+    float bloomExp = Level == 1 ? max(1.0 - LevelShift, 0.0) : saturate(levelF - LevelShift);
+    float bloomRadius = (bloomExp <= 0.0 ? 1.0 : (BLOOM_RADIUS <= 0.0 ? 0.0 : pow(BLOOM_RADIUS, bloomExp)))
+                      * saturate(MaxLevelFloat - levelF);
+    Dst[id.xy] = float4(Upsample(Src, Low, id.xy, bloomRadius, lo, hi, upperWeight), id.x < SplitX ? 0.0 : 1.0);
+
+    float glareStart = 2.0 + LevelShift;
+    float glareEnd = 5.0 + LevelShift;
+    float glareExp = Level == 1 ? max(2.0 - glareStart, 0.0) : saturate(levelF + 1.0 - glareStart);
+    float glareRadius = (glareExp <= 0.0 ? 1.0 : (BLOOM_GLARE_RADIUS <= 0.0 ? 0.0 : pow(BLOOM_GLARE_RADIUS, glareExp)))
+                      * saturate(glareEnd - levelF);
+    GlareDst[id.xy] = float4(Upsample(GlareSrc, GlareLow, id.xy, glareRadius, lo, hi, upperWeight), 1.0);
 }
+
 
 #endif

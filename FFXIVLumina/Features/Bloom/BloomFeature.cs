@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using Dalamud.Bindings.ImGui;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
@@ -18,7 +19,7 @@ namespace FFXIVLumina.Features.Bloom;
 /// history), then in stage D BrightPassFilterUpdate (back to sqrt, x glare share x a depth/geometry factor, a hard
 /// cut at mean >= 0.0098), GaussBlur5x5 at 1/4, DownScale2x2 + GaussBlur5x5 + 2 x BloomBlur (7 taps, gain ~3 each)
 /// at 1/8, GlareMerge (greys the dim glow), MergeTextures1 into the godrays target, GlareComposite onto the scene.
-/// Here: GameBloomSwitch zeroes the bloom-only passes; at 0xCDFFFFF8 (after VFX layer 0, before the game's stage-D
+/// GameBloomSwitch keeps the material glare source and zeroes the later bloom-only passes. At 0xCDFFFFF8 (after VFX layer 0, before the game's stage-D
 /// post) compute passes build a 6-level pyramid of the whole image (no threshold) and bind its top at PS SLOT_BLOOM;
 /// the ToneMapping.shcd replacement mixes it in linear (composite.hlsli). That swap is the tonemap feature's: with
 /// tonemap on, Lumina's curve; with tonemap off and bloom on, the game's exact curve. LuminaParams (PS b13) is bound
@@ -28,7 +29,11 @@ internal sealed unsafe class BloomFeature : Feature
 {
     private const string ShaderFile = "Bloom/bloom.hlsl";
     private const string TunableFile = "Bloom/composite.hlsli";
-    private const int Levels = 6;
+    private const int ReferenceLevels = 6;
+    private const float ReferenceHeight = 1440f;
+    private const int MaxLevels = 8;
+    private const int PyramidTargets = 2 * MaxLevels - 1;
+    private const uint GlareDrawKey = 0xC7000002;
 
     private const uint ParamsBindKey = 0xCDFFFFF7, BloomKey = 0xCDFFFFF8, ParamsUnbindKey = 0xCDFFFFF9;
     // PS LuminaParams (BLOOM_STRENGTH in the tone map's composite): the tonemap feature binds it only while it is on
@@ -41,12 +46,12 @@ internal sealed unsafe class BloomFeature : Feature
         public nint DownFirst, Down, Up, Constants, Sampler;
     }
 
-    /// <summary>D1..D6 and U1..U5 (U6 = D6): texture, SRV, UAV each.</summary>
+    /// <summary>Two pyramids of downsample and upsample textures. The last upsample combines them.</summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct Targets
     {
         public uint Width, Height, Pad0, Pad1;
-        public fixed long Objects[(Levels + Levels - 1) * 3];
+        public fixed long Objects[2 * PyramidTargets * 3];
     }
 
     private const int TargetHeader = 16;
@@ -56,7 +61,8 @@ internal sealed unsafe class BloomFeature : Feature
     {
         public float SrcTexelX, SrcTexelY, SrcRegionX, SrcRegionY;
         public uint DstW, DstH, HereMaxX, HereMaxY;
-        public uint SplitX, Pad0, Pad1, Pad2;
+        public uint SplitX, Level;
+        public float LevelShift, MaxLevelFloat;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -65,8 +71,18 @@ internal sealed unsafe class BloomFeature : Feature
         public Pipeline* Pipeline;
         public Targets* Targets;
         public KernelTexture* Color;
+        public nint* Glare;
         public uint Width, Height;   // render region
+        public int ActiveLevels;
+        public float LevelShift, MaxLevelFloat;
         public int Run, Isolate, Split;
+    }
+
+    private struct GlareCapture
+    {
+        public KernelTexture* A;
+        public KernelTexture* B;
+        public nint* Source;
     }
 
     private GameBloomSwitch gameSwitch = null!;
@@ -75,6 +91,7 @@ internal sealed unsafe class BloomFeature : Feature
     private string state = "";
     private long frame;
     private bool tonemapOn;
+    private static volatile bool materialGlareBound;
     private long diagnosticUntil;
     private const long DiagnosticMilliseconds = 60_000;
 
@@ -85,15 +102,22 @@ internal sealed unsafe class BloomFeature : Feature
         Host.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
     }
 
+    public enum BloomPreset { Vanilla, Cinematic, Custom }
+
+    public BloomPreset Preset { get; private set; } = BloomPreset.Cinematic;
     public bool Isolate { get; private set; }
     public bool Split { get; private set; }
     public GameBloomSwitch.Probe Probe { get; private set; } = GameBloomSwitch.Probe.Off;
 
+    public override bool TunablesEditable => Preset == BloomPreset.Custom;
+
+    public override void OnReset() => Preset = BloomPreset.Cinematic;
+
     public override string Id => "bloom";
     public override string Title => "Bloom";
     // Replaces the game's bloom (a hard-cut, sqrt-space glow of selected pixels, amplified and added after encoding)
-    // with a lens glow of the whole linear HDR image: a 6-level pyramid with a firefly-safe first step, mixed in
-    // before the tone map so total light is kept.
+    // with a lens glow of the whole linear HDR image (a 6-level pyramid with a firefly-safe first step, mixed in
+    // before the tone map so its light is kept) plus the emissive glare as added light, filtered on its own.
     public override string Summary => "Adds a soft glow around bright lights.";
     public override IReadOnlyList<string> TunableFiles => [TunableFile];
     public override bool DefaultOn => true;
@@ -118,10 +142,12 @@ internal sealed unsafe class BloomFeature : Feature
     public override object? DebugState => new
     {
         state,
+        preset = Preset.ToString(),
         isolate = Isolate,
         split = Split,
         probe = Probe.ToString(),
         tonemapOn,
+        materialGlareBound,
         game = gameSwitch.State,
         compileError = program.Error,
         targets = targets == null ? null : $"{targets->Width}×{targets->Height}",
@@ -130,10 +156,13 @@ internal sealed unsafe class BloomFeature : Feature
         gamePasses = GamePasses(),
     };
 
-    // ---- settings (diagnostics) ----
+    // ---- settings & presets ----
+
+    private const string PresetSetting = "preset";
 
     public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string>
     {
+        [PresetSetting] = Preset.ToString(),
         ["isolate"] = Isolate ? "1" : "0",
         ["split"] = Split ? "1" : "0",
         ["probe"] = Probe.ToString(),
@@ -141,10 +170,47 @@ internal sealed unsafe class BloomFeature : Feature
 
     public override bool IsDebugSetting(string name) => name is "isolate" or "split" or "probe";
 
+    private static (string Name, float Value)[] PresetValues(BloomPreset preset) =>
+    [
+        ("BLOOM_STRENGTH", preset == BloomPreset.Cinematic ? 0.15f : 0f),
+        ("BLOOM_RADIUS", 0.6f),
+        ("BLOOM_GLARE_STRENGTH", 15f),
+        ("BLOOM_GLARE_RADIUS", 0.9f),
+        ("BLOOM_GLARE_THRESHOLD", 0.015f),
+    ];
+
+    private void ApplyPreset(BloomPreset preset)
+    {
+        if (preset == BloomPreset.Custom)
+            return;
+        if (Host.SetValues(PresetValues(preset), $"{preset} preset") is { Count: > 0 } unknown)
+            Log.Warning($"bloom: {preset} preset names unknown tunables: {string.Join(", ", unknown)}");
+    }
+
+    public override void DrawSettings(Action<string, string> set)
+    {
+        ImGui.SetNextItemWidth(220);
+        if (ImGui.BeginCombo("Preset", Preset.ToString()))
+        {
+            foreach (var p in Enum.GetValues<BloomPreset>())
+                if (ImGui.Selectable(p.ToString(), p == Preset))
+                    set(PresetSetting, p.ToString());
+            ImGui.EndCombo();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Vanilla matches the game's emissive glare; Cinematic adds soft lens glow; Custom unlocks the sliders below.");
+    }
+
     public override string? SetSetting(string name, string value)
     {
         switch (name)
         {
+            case PresetSetting:
+                if (!Enum.TryParse<BloomPreset>(value, true, out var preset) || !Enum.IsDefined(preset))
+                    return $"preset: {string.Join(", ", Enum.GetNames<BloomPreset>())}";
+                Preset = preset;
+                ApplyPreset(preset);
+                return null;
             // diagnostics: never restored from the saved config (applied before the first frame), off after a minute
             case "isolate":
                 Isolate = frame > 0 && value is "1" or "on" or "true";
@@ -169,6 +235,7 @@ internal sealed unsafe class BloomFeature : Feature
     protected override string? OnEnable()
     {
         state = "waiting for the first frame";
+        ApplyPreset(Preset);
         return null;
     }
 
@@ -200,7 +267,10 @@ internal sealed unsafe class BloomFeature : Feature
             return;
         var arg = new Arg { Pipeline = pipeline, Isolate = Isolate ? 1 : 0, Split = Split ? 1 : 0 };
         if (Prepare(ref arg))
+        {
             arg.Run = 1;
+            arg.Glare = RecordGlareSource(context);
+        }
         // always recorded: binds the pyramid (or null) at SLOT_BLOOM, so the tone map never reads a stale one
         var ok = Host.Params.PushBindCompute(context, ParamsBindKey)
                  && RenderHook.PushCallback(context, BloomKey, &RunBloom, arg);
@@ -252,24 +322,82 @@ internal sealed unsafe class BloomFeature : Feature
                 return false;
             }
         }
+        // Scale the pyramid depth and band boundaries with log2(renderHeight / 1440) so bloom and emissive glare
+        // cover the same fraction of the screen at every render resolution (480p through 4K).
+        var levelShift = MathF.Log2(h / ReferenceHeight);
+        var maxLevelFloat = Math.Clamp(ReferenceLevels + levelShift, 2f, MaxLevels);
+        var activeLevels = Math.Clamp((int)MathF.Ceiling(maxLevelFloat - 1e-4f), 2, MaxLevels);
         arg.Targets = targets;
         arg.Color = color;
         arg.Width = w;
         arg.Height = h;
-        state = $"{w}×{h}, {Levels} levels from {(w + 1) / 2}×{(h + 1) / 2}";
+        arg.ActiveLevels = activeLevels;
+        arg.LevelShift = levelShift;
+        arg.MaxLevelFloat = maxLevelFloat;
+        state = $"{w}×{h}, {activeLevels} levels ({maxLevelFloat.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}) from {(w + 1) / 2}×{(h + 1) / 2}";
         return true;
+    }
+
+    private static nint* RecordGlareSource(nint context)
+    {
+        var rtm = (byte*)RenderTargetManager.Instance();
+        var a = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.GlareSourceA);
+        var b = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.GlareSourceB);
+        var kernel = (Context*)context;
+        kernel->SortKey = GlareDrawKey;
+        var source = (nint*)kernel->AllocateCommand((ulong)sizeof(nint));
+        if (source == null)
+            return null;
+        *source = 0;
+        // The native glare draw is already recorded at this key. Read its current target before the game changes it.
+        return RenderHook.PushCallback(context, GlareDrawKey, &CaptureGlare,
+            new GlareCapture { A = a, B = b, Source = source }) ? source : null;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CaptureGlare(void* argument)
+    {
+        try
+        {
+            var ctx = RenderHook.D3DContext();
+            if (ctx == 0)
+                return;
+            var draw = (GlareCapture*)argument;
+            var v = *(void***)ctx;
+            nint view = 0;
+            ((delegate* unmanaged<nint, uint, nint*, nint*, void>)v[89])(ctx, 1, &view, null);
+            if (view == 0)
+                return;
+            nint resource = 0;
+            try
+            {
+                ((delegate* unmanaged<nint, nint*, void>)(*(void***)view)[7])(view, &resource);
+                if (resource != 0 && draw->A != null && resource == (nint)draw->A->D3D11Texture2D)
+                    *draw->Source = (nint)draw->A->D3D11ShaderResourceView;
+                else if (resource != 0 && draw->B != null && resource == (nint)draw->B->D3D11Texture2D)
+                    *draw->Source = (nint)draw->B->D3D11ShaderResourceView;
+            }
+            finally
+            {
+                D3DCompiler.Release(resource);
+                D3DCompiler.Release(view);
+            }
+        }
+        catch (Exception e)
+        {
+            NativeGuard.Fault("bloom", nameof(CaptureGlare), e);
+        }
     }
 
     // ---- render thread ----
 
     private static uint Half(uint v) => (v + 1) / 2;
 
-    // object indices in Targets.Objects: D level i (1..6) at (i-1)*3, U level i (1..5) at (Levels + i-1)*3; +0 texture,
-    // +1 SRV, +2 UAV
-    private static nint DSrv(Targets* t, int i) => (nint)t->Objects[(i - 1) * 3 + 1];
-    private static nint DUav(Targets* t, int i) => (nint)t->Objects[(i - 1) * 3 + 2];
-    private static nint USrv(Targets* t, int i) => i == Levels ? DSrv(t, i) : (nint)t->Objects[(Levels + i - 1) * 3 + 1];
-    private static nint UUav(Targets* t, int i) => (nint)t->Objects[(Levels + i - 1) * 3 + 2];
+    // Each level stores a texture, SRV and UAV. The coarsest active upsample reads that level's downsample directly.
+    private static int DownIndex(int level, bool glare = false) => (level - 1 + (glare ? PyramidTargets : 0)) * 3;
+    private static int UpIndex(int level, int activeLevels, bool glare = false) => level >= activeLevels
+        ? DownIndex(level, glare) : DownIndex(MaxLevels + level, glare);
+
 
     [UnmanagedCallersOnly]
     private static void RunBloom(void* argument)
@@ -290,32 +418,37 @@ internal sealed unsafe class BloomFeature : Feature
         var ctx = RenderHook.D3DContext();
         if (ctx == 0)
             return;
-        nint top = 0;
+        nint top = 0, glareTop = 0;
+        var glare = a->Glare == null ? 0 : *a->Glare;
+        materialGlareBound = glare != 0;
         if (a->Run != 0)
         {
             var color = (nint)a->Color->D3D11ShaderResourceView;
             if (color != 0)
             {
-                Pyramid(ctx, a, color);
-                top = USrv(a->Targets, 1);
+                Pyramid(ctx, a, color, glare);
+                top = (nint)a->Targets->Objects[UpIndex(1, a->ActiveLevels) + 1];
+                glareTop = (nint)a->Targets->Objects[UpIndex(1, a->ActiveLevels, glare: true) + 1];
             }
         }
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.Bloom, top);
+        D3D11Views.PsSetShaderResource(ctx, TextureSlots.BloomGlare, glareTop);
         D3D11Views.PsSetSampler(ctx, TextureSlots.BloomSampler, a->Pipeline->Sampler);
         if (a->Isolate != 0)
             ClearBoundTarget(ctx);
     }
 
-    private static void Pyramid(nint ctx, Arg* a, nint color)
+    private static void Pyramid(nint ctx, Arg* a, nint color, nint glare)
     {
         var p = a->Pipeline;
         var t = a->Targets;
-        var regionW = stackalloc uint[Levels + 1];
-        var regionH = stackalloc uint[Levels + 1];
-        var allocW = stackalloc uint[Levels + 1];
-        var allocH = stackalloc uint[Levels + 1];
+        var levels = a->ActiveLevels;
+        var regionW = stackalloc uint[MaxLevels + 1];
+        var regionH = stackalloc uint[MaxLevels + 1];
+        var allocW = stackalloc uint[MaxLevels + 1];
+        var allocH = stackalloc uint[MaxLevels + 1];
         regionW[0] = a->Width; regionH[0] = a->Height; allocW[0] = t->Width; allocH[0] = t->Height;
-        for (var i = 1; i <= Levels; i++)
+        for (var i = 1; i <= levels; i++)
         {
             regionW[i] = Half(regionW[i - 1]); regionH[i] = Half(regionH[i - 1]);
             allocW[i] = Half(allocW[i - 1]); allocH[i] = Half(allocH[i - 1]);
@@ -328,8 +461,11 @@ internal sealed unsafe class BloomFeature : Feature
             D3D11State.SetRenderTarget(ctx, 0);
             D3D11State.CsSetConstantBuffer(ctx, p->Constants);
             D3D11Views.CsSetSampler(ctx, 0, p->Sampler);
+            var inputs = stackalloc nint[4];
+            var outputs = stackalloc nint[2];
+            var empty = stackalloc nint[4] { 0, 0, 0, 0 };
             PassConstants c;
-            for (var i = 1; i <= Levels; i++)
+            for (var i = 1; i <= levels; i++)
             {
                 c = new PassConstants
                 {
@@ -337,10 +473,15 @@ internal sealed unsafe class BloomFeature : Feature
                     SrcRegionX = regionW[i - 1], SrcRegionY = regionH[i - 1],
                     DstW = regionW[i], DstH = regionH[i],
                 };
-                Dispatch(ctx, i == 1 ? p->DownFirst : p->Down, &c, p->Constants,
-                         i == 1 ? color : DSrv(t, i - 1), 0, DUav(t, i), regionW[i], regionH[i]);
+                inputs[0] = i == 1 ? color : (nint)t->Objects[DownIndex(i - 1) + 1];
+                inputs[1] = i == 1 ? glare : 0;
+                inputs[2] = i == 1 ? 0 : (nint)t->Objects[DownIndex(i - 1, glare: true) + 1];
+                inputs[3] = 0;
+                outputs[0] = (nint)t->Objects[DownIndex(i) + 2];
+                outputs[1] = (nint)t->Objects[DownIndex(i, glare: true) + 2];
+                Dispatch(ctx, i == 1 ? p->DownFirst : p->Down, &c, p->Constants, inputs, outputs, empty);
             }
-            for (var i = Levels - 1; i >= 1; i--)
+            for (var i = levels - 1; i >= 1; i--)
             {
                 // the top level also writes one pixel past the region (bilinear reads at the image's last pixels)
                 uint dw = i == 1 ? Math.Min(regionW[i] + 1, allocW[i]) : regionW[i];
@@ -352,12 +493,19 @@ internal sealed unsafe class BloomFeature : Feature
                     DstW = dw, DstH = dh, HereMaxX = regionW[i] - 1, HereMaxY = regionH[i] - 1,
                     // diagnostic split: the left half of the image without bloom
                     SplitX = i == 1 && a->Split != 0 ? regionW[1] / 2 : 0,
+                    Level = (uint)i,
+                    LevelShift = a->LevelShift,
+                    MaxLevelFloat = a->MaxLevelFloat,
                 };
-                Dispatch(ctx, p->Up, &c, p->Constants, DSrv(t, i), USrv(t, i + 1), UUav(t, i), dw, dh);
+                inputs[0] = (nint)t->Objects[DownIndex(i) + 1];
+                inputs[1] = (nint)t->Objects[UpIndex(i + 1, levels) + 1];
+                inputs[2] = (nint)t->Objects[DownIndex(i, glare: true) + 1];
+                inputs[3] = (nint)t->Objects[UpIndex(i + 1, levels, glare: true) + 1];
+                outputs[0] = (nint)t->Objects[UpIndex(i, levels) + 2];
+                outputs[1] = (nint)t->Objects[UpIndex(i, levels, glare: true) + 2];
+                Dispatch(ctx, p->Up, &c, p->Constants, inputs, outputs, empty);
             }
-            D3D11Views.CsSetUnorderedAccessView(ctx, 0, 0);
-            D3D11Views.CsSetShaderResource(ctx, 0, 0);
-            D3D11Views.CsSetShaderResource(ctx, 1, 0);
+            D3D11State.CsSetShaderResources(ctx, 4, empty);
         }
         finally
         {
@@ -365,20 +513,17 @@ internal sealed unsafe class BloomFeature : Feature
         }
     }
 
-    private static void Dispatch(nint ctx, nint shader, PassConstants* c, nint constants, nint src, nint low, nint dst,
-                                 uint w, uint h)
+    private static void Dispatch(nint ctx, nint shader, PassConstants* c, nint constants, nint* inputs, nint* outputs, nint* empty)
     {
         D3D11.UpdateSubresource(ctx, constants, c);
-        // outputs off first (the previous pass's output is this one's input), then outputs, then inputs
-        D3D11Views.CsSetShaderResource(ctx, 0, 0);
-        D3D11Views.CsSetShaderResource(ctx, 1, 0);
-        D3D11Views.CsSetUnorderedAccessView(ctx, 0, dst);
-        D3D11Views.CsSetShaderResource(ctx, 0, src);
-        D3D11Views.CsSetShaderResource(ctx, 1, low);
+        D3D11State.CsSetShaderResources(ctx, 4, empty);
+        D3D11State.CsSetUnorderedAccessViews(ctx, 2, outputs);
+        D3D11State.CsSetShaderResources(ctx, 4, inputs);
         D3D11State.CsSetShader(ctx, shader);
-        D3D11.Dispatch(ctx, (w + 7) / 8, (h + 7) / 8, 1);
-        D3D11Views.CsSetUnorderedAccessView(ctx, 0, 0);
+        D3D11.Dispatch(ctx, (c->DstW + 7) / 8, (c->DstH + 7) / 8, 1);
+        D3D11State.CsSetUnorderedAccessViews(ctx, 2, empty);
     }
+
 
     /// <summary>Diagnostic: clears render target 0 (the stage-D image) to black after the pyramid, so only the bloom
     /// added after this point (ours in the tone map, or the game's GlareComposite) is seen.
@@ -416,6 +561,7 @@ internal sealed unsafe class BloomFeature : Feature
         if (ctx == 0)
             return;
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.Bloom, 0);
+        D3D11Views.PsSetShaderResource(ctx, TextureSlots.BloomGlare, 0);
         D3D11Views.PsSetSampler(ctx, TextureSlots.BloomSampler, 0);
         D3D11Views.PsSetConstantBuffer(ctx, TextureSlots.Params, 0);
     }
@@ -498,14 +644,18 @@ internal sealed unsafe class BloomFeature : Feature
         try
         {
             uint w = width, h = height;
-            for (var i = 1; i <= Levels; i++)
+            for (var i = 1; i <= MaxLevels; i++)
             {
                 w = Half(w);
                 h = Half(h);
-                Make(t, (i - 1) * 3, w, h, D3D11.FormatR11G11B10Float);
-                if (i < Levels)
+                Make(t, DownIndex(i), w, h, D3D11.FormatR11G11B10Float);
+                Make(t, DownIndex(i, glare: true), w, h, D3D11.FormatR11G11B10Float);
+                if (i < MaxLevels)
+                {
                     // U1 is what the tone map reads: RGBA16F, .a = 1 where written
-                    Make(t, (Levels + i - 1) * 3, w, h, i == 1 ? D3D11.FormatR16G16B16A16Float : D3D11.FormatR11G11B10Float);
+                    Make(t, UpIndex(i, MaxLevels), w, h, i == 1 ? D3D11.FormatR16G16B16A16Float : D3D11.FormatR11G11B10Float);
+                    Make(t, UpIndex(i, MaxLevels, glare: true), w, h, D3D11.FormatR11G11B10Float);
+                }
             }
             return t;
         }

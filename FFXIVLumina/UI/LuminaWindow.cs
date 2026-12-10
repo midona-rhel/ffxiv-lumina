@@ -187,16 +187,25 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
 
     private void DrawFeature(Feature f)
     {
+        var tunables = features.Tunables(f);
         ImGui.TextUnformatted(f.Title);
-        ImGui.SameLine();
+        if (tunables.Count > 0)
+        {
+            const string resetLabel = "Reset to defaults";
+            var buttonWidth = ImGui.CalcTextSize(resetLabel).X + ImGui.GetStyle().FramePadding.X * 2;
+            var rightX = ImGui.GetWindowContentRegionMax().X - buttonWidth;
+            if (rightX > ImGui.GetItemRectMax().X - ImGui.GetWindowPos().X + ImGui.GetStyle().ItemSpacing.X)
+                ImGui.SameLine(rightX);
+            else
+                ImGui.SameLine();
+            if (ImGui.Button(resetLabel))
+                features.Reset(f);
+        }
         ImGui.TextDisabled(f.Status);
         ImGui.TextWrapped(f.Summary);
         Action<string, string> set = (name, value) =>
             message = features.ApplySetting(f, name, value) ?? $"{f.Id}: {name} = {value}";
         f.DrawSettings(set);
-        var tunables = features.Tunables(f);
-        if (tunables.Count > 0 && ImGui.Button("Reset to defaults"))
-            features.Reset(f);
         ImGui.Separator();
 
         if (features.LoadError(f) is { } error)
@@ -205,6 +214,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         {
             if (!ImGui.CollapsingHeader(section.Key.Length > 0 ? section.Key : "Other", ImGuiTreeNodeFlags.DefaultOpen))
                 continue;
+            using var disabled = ImRaii.Disabled(!f.TunablesEditable);
             foreach (var t in section)
                 DrawTunable(f, t);
         }

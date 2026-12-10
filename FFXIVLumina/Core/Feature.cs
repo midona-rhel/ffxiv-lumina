@@ -166,6 +166,12 @@ internal abstract unsafe class Feature : IDisposable
     /// </summary>
     public virtual void DrawSettings(Action<string, string> set) { }
 
+    /// <summary>True when the window's non-debug tunable controls can be edited (false while locked by a preset).</summary>
+    public virtual bool TunablesEditable => true;
+
+    /// <summary>Called when the user clicks Reset to defaults for this feature, so non-tunable settings (like presets) reset too.</summary>
+    public virtual void OnReset() { }
+
     /// <summary>True when <see cref="DrawDebug"/> draws anything, so the window shows the Debug section.</summary>
     public virtual bool HasDebugControls => false;
 

@@ -6,8 +6,8 @@ namespace FFXIVLumina.Features.Bloom;
 /// <summary>
 /// Takes the game's bloom out while Lumina's replaces it, by the mechanism of DepthOfField/GameDofSwitch.cs: the
 /// Kernel::PixelShader (+0x60) of a .shcd points at our shader; the game's draws, targets and states stay.
-/// Zeroed (bloom-only shaders, by name and by a frame dump): GlareSource (C/7/2, the half-size glare
-/// source with its history), BrightPassFilter(Update) and GlareMerge (stage D). Every later bloom pass then blurs
+/// BrightPassFilter(Update) and GlareMerge are zeroed. GlareSource still writes the material glare
+/// used by Lumina. The game's later blur passes then process
 /// zeros and MergeTextures1 adds zero to the godrays target; the shared shaders (GaussBlur5x5_Linear,
 /// DownScale2x2_Linear, BloomBlur_Linear, MergeTextures1, GlareComposite) are left alone, so godrays, lens flare and
 /// the luminance adaptation keep working.
@@ -18,7 +18,7 @@ internal sealed unsafe class GameBloomSwitch(Feature owner)
     private const int ScanFrames = 30;
 
     public static readonly string[] ZeroNames =
-        ["GlareSource.shcd", "BrightPassFilterUpdate.shcd", "BrightPassFilter.shcd", "GlareMerge.shcd"];
+        ["BrightPassFilterUpdate.shcd", "BrightPassFilter.shcd", "GlareMerge.shcd"];
 
     private const string CompositeName = "GlareComposite.shcd";
     private static readonly string[] AllNames = [.. ZeroNames, CompositeName];

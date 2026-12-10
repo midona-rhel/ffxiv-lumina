@@ -77,6 +77,7 @@ internal static class KernelOffsets
         public const int CurrentHeight = 0x700; // 16-bit, kept equal to RenderHeight (+0x702) by the resize callbacks
         public const int VelocityScalePrev = 0x728; // float2: previous frame's (Actual / Allocated) multiplied into RTM+0x650
         public const int RoofMask = 0x140;       // the roof pass's 256² mask (ClientStructs: Unk140)
+        public const int GlareSourceA = 0x658, GlareSourceB = 0x660;
         public const int AmbientOcclusion = 0x5F0;   // the AO target, also the game's AO history (ClientStructs: Unk5F0)
     }
 
