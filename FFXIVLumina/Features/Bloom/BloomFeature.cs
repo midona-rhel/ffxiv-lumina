@@ -158,8 +158,6 @@ internal sealed unsafe class BloomFeature : Feature
 
     private static readonly (string Name, string Help, (string Name, float Value)[] Values)[] Presets =
     [
-        // the glare matched to the game's bloom by A/B screenshots of an emissive weapon, ring by ring out to 150 px
-        // (within ~4 levels of 255; unchanged elsewhere); the game also greys the faint outer halo, which this keeps
         ("Vanilla", "Looks like the game's own bloom: no lens glow, a bright glare around glowing materials.",
             [("BLOOM_STRENGTH", 0f), ("BLOOM_RADIUS", 0.75f), ("BLOOM_GLARE_STRENGTH", 14f),
              ("BLOOM_GLARE_RADIUS", 0.85f), ("BLOOM_GLARE_THRESHOLD", 0.015f)]),
