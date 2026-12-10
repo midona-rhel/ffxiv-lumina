@@ -10,13 +10,16 @@ internal struct CachedRtv
 
     public nint View => rtv;
 
-    public bool Ensure(Feature owner, nint targetTexture, uint targetFormat)
+    public bool Ensure(Feature owner, nint targetTexture, uint targetFormat) =>
+        Ensure(owner.Host, targetTexture, targetFormat);
+
+    public bool Ensure(FeatureManager host, nint targetTexture, uint targetFormat)
     {
         if (targetTexture == 0)
             return false;
         if (rtv != 0 && targetTexture == texture && targetFormat == format)
             return true;
-        Retire(owner);
+        Retire(host);
         var created = D3D11.CreateRenderTargetView(Gpu.Device(), targetTexture, targetFormat, out _);
         if (created == 0)
             return false;
@@ -26,9 +29,11 @@ internal struct CachedRtv
         return true;
     }
 
-    public void Retire(Feature owner)
+    public void Retire(Feature owner) => Retire(owner.Host);
+
+    public void Retire(FeatureManager host)
     {
-        owner.RetireObject(rtv);
+        host.Retirement.AddObject(rtv, host.Frame);
         rtv = texture = 0;
         format = 0;
     }

@@ -33,6 +33,7 @@ internal sealed class FeatureManager : IDisposable
         this.log = log;
         Profiler.Warn = message => log.Warning(message);
         ShaderDirectory = shaderDirectory;
+        HdrPost = new HdrPostPipeline(this, log);
         Plugin.GameConfig.SystemChanged += OnSystemConfigChanged;
         Plugin.ClientState.TerritoryChanged += OnTerritoryChanged;
     }
@@ -73,6 +74,9 @@ internal sealed class FeatureManager : IDisposable
 
     /// <summary>Typed accessors for the game's shared render targets.</summary>
     public FrameTargets Targets => FrameTargets.Current;
+
+    /// <summary>Unified display-resolution linear HDR post-processing pipeline (#67 + #70).</summary>
+    public HdrPostPipeline HdrPost { get; }
 
     /// <summary>GPU time per stage and per feature range (debug bridge /perf, the window).</summary>
     public GpuProfiler Profiler { get; } = new();
@@ -489,6 +493,7 @@ internal sealed class FeatureManager : IDisposable
     {
         shaderFailed.Clear();   // the next retry tries them again
         LoadTunables();
+        HdrPost.ReloadShaders();
         ShadersChanged();
         var errors = features.Where(f => loadErrors.ContainsKey(f)).Select(f => loadErrors[f]).ToList();
         return errors.Count == 0 ? "shader files re-read; recompiling" : "re-read with errors:\n" + string.Join("\n", errors);
@@ -550,6 +555,7 @@ internal sealed class FeatureManager : IDisposable
         var timing = Profiler.Enabled;   // CPU ms per feature, listed with the GPU ranges (/perf, the window)
         if (timing)
             Profiler.CpuFrame();
+        HdrPost.Update();
         foreach (var f in features)
         {
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -667,6 +673,7 @@ internal sealed class FeatureManager : IDisposable
         hasCamera = null;
         try
         {
+            HdrPost.Prepare(context);
             foreach (var f in features)
             {
                 if (!f.Enabled)
@@ -685,6 +692,7 @@ internal sealed class FeatureManager : IDisposable
                     NativeGuard.Fault(f.Id, nameof(Record), e);
                 }
             }
+            HdrPost.Finish(context);
         }
         finally
         {
@@ -710,6 +718,7 @@ internal sealed class FeatureManager : IDisposable
                 log.Error(e, $"{features[i].Id}: dispose failed");
             }
         }
+        HdrPost.Dispose();
         Retirement.Drain();   // one wait for all features, then everything they retired is released
         // Params is released by the plugin after the render hook has waited out recorded commands
     }

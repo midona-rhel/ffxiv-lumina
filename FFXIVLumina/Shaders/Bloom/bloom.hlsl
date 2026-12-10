@@ -25,8 +25,11 @@ cbuffer BloomPass : register(b0)
     uint2 HereMax;      // pass 3: last valid pixel of this level's D
     uint SplitX;         // pass 3, top level, diagnostic: pixels left of this get .a = 0 (no bloom there); 0 = off
     uint Level;          // pass 3: the level written (1 = top)
-    float LevelShift;    // pass 3: log2(renderHeight / 1440) so blur radii match across render resolutions
+    float LevelShift;    // pass 3: log2(height / 1440) so blur radii match across resolutions
     float MaxLevelFloat; // pass 3: continuous pyramid depth (6.0 at 1440p) for smooth fractional coarsest fade
+    float2 GlareRegion;  // pass 1 (HDR mode): (renderW * 0.5 / glareAllocW, renderH * 0.5 / glareAllocH)
+    float InvScale;      // pass 1: > 0 when Src is linear HDR (1 / k); 0 when Src is sqrt(linear) * k
+    uint Pad0;
 };
 
 Texture2D<float4> Src : register(t0);   // pass 1: scene; 2: D(i-1); 3: D(i)
@@ -58,15 +61,26 @@ void CSMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint index : S
         float4 r = max(Src.GatherRed(Linear, uv), 0.0);
         float4 g = max(Src.GatherGreen(Linear, uv), 0.0);
         float4 b = max(Src.GatherBlue(Linear, uv), 0.0);
-        float3 mean = float3(dot(r, r), dot(g, g), dot(b, b)) * 0.25;   // mean of the squares = linear * k²
-        // The game's glare texture: .rgb the scene (half size), .a the material's glare share (higher on emissives,
-        // small but not zero elsewhere). Like the game's bright pass, the share scales the sqrt-encoded colour (not
-        // the linear one: that would weight the small shares of ordinary surfaces by sqrt(share), many times more),
-        // and the glare is cut and blurred in the sqrt encoding (sqrt compresses peaks: a wide halo, and a lone texel
-        // cannot flicker); the small cut, on luma so the hue is kept, keeps what is left of ordinary surfaces out.
-        int2 glareMax = max(int2(SrcRegion * 0.5) - 1, 0);
-        float4 glare = Low.Load(int3(min(int2(corner * 0.5), glareMax), 0));
-        float3 material = sqrt(min(mean, max(glare.rgb, 0.0))) * saturate(glare.a);
+        float3 mean;
+        float4 glare;
+        float3 material;
+        if (InvScale > 0.0)
+        {
+            // Display-res linear HDR mode (post-upscale, post-MotionBlur): Src is already linear HDR.
+            mean = float3(dot(r, 1.0), dot(g, 1.0), dot(b, 1.0)) * 0.25;
+            float2 glareUv = (corner / SrcRegion) * GlareRegion;
+            glare = Low.SampleLevel(Linear, glareUv, 0);
+            // Convert linear mean into the game's linear * k^2 scale so glare.rgb and BLOOM_GLARE_THRESHOLD match 1:1.
+            float k2 = 1.0 / (InvScale * InvScale);
+            material = sqrt(min(mean * k2, max(glare.rgb, 0.0))) * saturate(glare.a);
+        }
+        else
+        {
+            mean = float3(dot(r, r), dot(g, g), dot(b, b)) * 0.25;   // mean of the squares = linear * k²
+            int2 glareMax = max(int2(SrcRegion * 0.5) - 1, 0);
+            glare = Low.Load(int3(min(int2(corner * 0.5), glareMax), 0));
+            material = sqrt(min(mean, max(glare.rgb, 0.0))) * saturate(glare.a);
+        }
         float level = Luma(material);
         float w = 1.0 / (1.0 + Luma(mean));
         MaterialGlare[q] = material * (max(level - BLOOM_GLARE_THRESHOLD, 0.0) / max(level, 1e-6));

@@ -38,6 +38,8 @@ internal sealed unsafe class BloomFeature : Feature
     private const uint ParamsBindKey = 0xCDFFFFF7, BloomKey = 0xCDFFFFF8, ParamsUnbindKey = 0xCDFFFFF9;
     // PS LuminaParams (BLOOM_STRENGTH in the tone map's composite): the tonemap feature binds it only while it is on
     private const uint PsParamsBindKey = 0xCDFFFFFA, SlotUnbindKey = 0xCE000001;
+    // Display-res HDR mode (#70): runs at 0xCE000001 after MotionBlur and before HdrPostPipeline.RunFinal
+    private const uint HdrBloomKey = 0xCE000001;
 
 
     [StructLayout(LayoutKind.Sequential)]
@@ -63,6 +65,8 @@ internal sealed unsafe class BloomFeature : Feature
         public uint DstW, DstH, HereMaxX, HereMaxY;
         public uint SplitX, Level;
         public float LevelShift, MaxLevelFloat;
+        public float GlareRegionX, GlareRegionY, InvScale;
+        public uint Pad0;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -71,10 +75,12 @@ internal sealed unsafe class BloomFeature : Feature
         public Pipeline* Pipeline;
         public Targets* Targets;
         public KernelTexture* Color;
+        public nint HdrSrv;          // non-zero in display-res linear HDR mode (Host.HdrPost)
         public nint* Glare;
-        public uint Width, Height;   // render region
+        public uint Width, Height;   // active region (display size in HDR mode, render size in fallback)
         public int ActiveLevels;
         public float LevelShift, MaxLevelFloat;
+        public float GlareRegionX, GlareRegionY, InvScale;
         public int Run, Isolate, Split;
     }
 
@@ -266,22 +272,38 @@ internal sealed unsafe class BloomFeature : Feature
         if (pipeline == null)
             return;
         var arg = new Arg { Pipeline = pipeline, Isolate = Isolate ? 1 : 0, Split = Split ? 1 : 0 };
-        if (Prepare(ref arg))
+        var hdrMode = Host.HdrPost.Active && Host.HdrPost.HdrSrv != 0;
+        if (Prepare(ref arg, hdrMode))
         {
             arg.Run = 1;
             arg.Glare = RecordGlareSource(context);
         }
-        // always recorded: binds the pyramid (or null) at SLOT_BLOOM, so the tone map never reads a stale one
-        var ok = Host.Params.PushBindCompute(context, ParamsBindKey)
-                 && RenderHook.PushCallback(context, BloomKey, &RunBloom, arg);
+        if (hdrMode)
+        {
+            var ok = Host.Params.PushBindCompute(context, HdrBloomKey)
+                     && RenderHook.PushCallback(context, HdrBloomKey, &RunBloom, arg);
+            Host.Params.PushUnbindCompute(context, HdrBloomKey);
+            if (ok && arg.Run != 0 && arg.Targets != null)
+            {
+                var top = (nint)arg.Targets->Objects[UpIndex(1, arg.ActiveLevels) + 1];
+                var glareTop = (nint)arg.Targets->Objects[UpIndex(1, arg.ActiveLevels, glare: true) + 1];
+                Host.HdrPost.SetBloom(top, glareTop, Isolate);
+            }
+            else if (!ok)
+                state = "could not record (tunables buffer or command memory)";
+            return;
+        }
+        // Fallback (when HdrPost is inactive): binds the pyramid at SLOT_BLOOM for Stage D ToneMapping.shcd
+        var legacyOk = Host.Params.PushBindCompute(context, ParamsBindKey)
+                       && RenderHook.PushCallback(context, BloomKey, &RunBloom, arg);
         Host.Params.PushUnbindCompute(context, ParamsUnbindKey);
         Host.Params.PushBind(context, PsParamsBindKey);
         RenderHook.PushCallback(context, SlotUnbindKey, &UnbindSlot, 0);
-        if (!ok)
+        if (!legacyOk)
             state = "could not record (tunables buffer or command memory)";
     }
 
-    private bool Prepare(ref Arg arg)
+    private bool Prepare(ref Arg arg, bool hdrMode)
     {
         var rt = Host.Targets;
         if (!rt.Ready)
@@ -289,20 +311,37 @@ internal sealed unsafe class BloomFeature : Feature
             state = "waiting for the render targets";
             return false;
         }
-        var color = rt.StageDOrSceneColor;
-        if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
+        uint allocW, allocH, w, h;
+        KernelTexture* color = null;
+        if (hdrMode)
         {
-            state = "waiting for the render targets";
-            return false;
+            w = allocW = Host.HdrPost.Width;
+            h = allocH = Host.HdrPost.Height;
+            var (rw, rh) = Host.Geometry.RenderSize;
+            var glareRef = rt.GlareSourceA != null ? rt.GlareSourceA : rt.GlareSourceB;
+            arg.HdrSrv = Host.HdrPost.HdrSrv;
+            arg.InvScale = Host.HdrPost.InvScale;
+            arg.GlareRegionX = glareRef != null && glareRef->AllocatedWidth > 0 ? (rw * 0.5f) / glareRef->AllocatedWidth : 1f;
+            arg.GlareRegionY = glareRef != null && glareRef->AllocatedHeight > 0 ? (rh * 0.5f) / glareRef->AllocatedHeight : 1f;
         }
-        var format = color->TextureFormat;
-        if (format != TextureFormat.R16G16B16A16_FLOAT)
+        else
         {
-            state = $"scene colour format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
-            return false;
+            color = rt.StageDOrSceneColor;
+            if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
+            {
+                state = "waiting for the render targets";
+                return false;
+            }
+            var format = color->TextureFormat;
+            if (format != TextureFormat.R16G16B16A16_FLOAT)
+            {
+                state = $"scene colour format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
+                return false;
+            }
+            allocW = color->AllocatedWidth;
+            allocH = color->AllocatedHeight;
+            (w, h) = Host.Geometry.RenderSizeFor(color);
         }
-        uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
-        var (w, h) = Host.Geometry.RenderSizeFor(color);
         if (w < 64 || h < 64)
             return false;
         if (targets == null || targets->Width != allocW || targets->Height != allocH)
@@ -419,7 +458,7 @@ internal sealed unsafe class BloomFeature : Feature
         materialGlareBound = glare != 0;
         if (a->Run != 0)
         {
-            var color = (nint)a->Color->D3D11ShaderResourceView;
+            var color = a->HdrSrv != 0 ? a->HdrSrv : (a->Color == null ? 0 : (nint)a->Color->D3D11ShaderResourceView);
             if (color != 0)
             {
                 Pyramid(ctx, a, color, glare);
@@ -427,6 +466,8 @@ internal sealed unsafe class BloomFeature : Feature
                 glareTop = (nint)a->Targets->Objects[UpIndex(1, a->ActiveLevels, glare: true) + 1];
             }
         }
+        if (a->HdrSrv != 0)
+            return;
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.Bloom, top);
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.BloomGlare, glareTop);
         D3D11Views.PsSetSampler(ctx, TextureSlots.BloomSampler, a->Pipeline->Sampler);
@@ -468,6 +509,8 @@ internal sealed unsafe class BloomFeature : Feature
                     SrcTexelX = 1f / allocW[i - 1], SrcTexelY = 1f / allocH[i - 1],
                     SrcRegionX = regionW[i - 1], SrcRegionY = regionH[i - 1],
                     DstW = regionW[i], DstH = regionH[i],
+                    GlareRegionX = a->GlareRegionX, GlareRegionY = a->GlareRegionY,
+                    InvScale = a->InvScale,
                 };
                 inputs[0] = i == 1 ? color : (nint)t->Objects[DownIndex(i - 1) + 1];
                 inputs[1] = i == 1 ? glare : 0;
