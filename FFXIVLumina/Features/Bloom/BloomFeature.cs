@@ -358,6 +358,7 @@ internal sealed unsafe class BloomFeature : Feature
             }
             catch (Exception e)
             {
+                stateKey = default;
                 state = $"could not create the targets: {e.Message}";
                 return false;
             }

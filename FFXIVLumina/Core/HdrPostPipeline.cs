@@ -131,11 +131,13 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private nint lastUiTex;
     private uint lastUiFormat;
 
-    // Render-thread CPU timings (Stopwatch ticks, written on RT, read on main thread for /perf)
+    // Render-thread CPU timings (Stopwatch ticks, written on RT when /perf is enabled, consumed on main thread)
+    private static volatile bool rtProfiling;
     private static long rtDecodeTicks, rtDlssNgxTicks, rtFinalTicks;
-    public double RtDecodeMs => System.Threading.Volatile.Read(ref rtDecodeTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-    public double RtDlssNgxMs => System.Threading.Volatile.Read(ref rtDlssNgxTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-    public double RtFinalMs => System.Threading.Volatile.Read(ref rtFinalTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    public static void SetProfiling(bool enabled) => rtProfiling = enabled;
+    public double TakeRtDecodeMs() => System.Threading.Interlocked.Exchange(ref rtDecodeTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    public double TakeRtDlssNgxMs() => System.Threading.Interlocked.Exchange(ref rtDlssNgxTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    public double TakeRtFinalMs() => System.Threading.Interlocked.Exchange(ref rtFinalTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
     // Render-thread-only state armed by ArmDlssEval (at 0xCDFFFFFE) and consumed/cleared by OnNgxEvalDlss (at 0xCDFFFFFF).
     // Eliminates all cross-thread races between main-thread recording and render-thread DLSS execution.
     [ThreadStatic] private static DlssArmArg armedDlss;
@@ -267,7 +269,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
 
         // Resolve Stage D shader pointers only on startup or after ShcdShaders invalidation (zero per-frame cache/lock cost)
         var shaderGen = ShcdShaders.Generation;
-        if (shaderGen != cachedShaderGen || cachedTmPs == 0)
+        if (shaderGen != cachedShaderGen || cachedTmPs == 0 || cachedSatPs == 0 || cachedCfPs == 0)
         {
             cachedTmPs = cachedSatPs = cachedCfPs = 0;
             foreach (var (path, shader) in ShcdShaders.Find(StageDShaders))
@@ -276,7 +278,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
                 else if (path.EndsWith("Saturate.shcd", StringComparison.OrdinalIgnoreCase)) cachedSatPs = shader;
                 else if (path.EndsWith("ColorFilter_DarkBlend.shcd", StringComparison.OrdinalIgnoreCase)) cachedCfPs = shader;
             }
-            cachedShaderGen = shaderGen;
+            cachedShaderGen = ShcdShaders.Generation;
         }
         if (cachedTmPs == 0)
         {
@@ -435,15 +437,18 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         if (head == null || write == null || chunks <= 0 || chunks > 4096)
             return false;
 
-        // Stage D (0xCDFFFFFF) is recorded at the end of the main view. Collect chunk pointers once and scan only
-        // the last 3 chunks first (falling back to earlier chunks if ToneMapping isn't there).
-        var chunkPtrs = stackalloc byte*[64];
+        // Stage D (0xCDFFFFFF) is recorded at the end of the main view. Track a 3-chunk sliding window to the tail
+        // so we handle up to 4096 chunks with zero fixed-cap truncation; scan the last 3 chunks first, and if
+        // ToneMapping wasn't there, reset and scan the full list from head so a straddling Stage D is never split.
+        byte* tail0 = null, tail1 = null, tail2 = null;
         var totalChunks = 0;
         var chunk = head;
         for (var c = 0; c < chunks && chunk != null; c++)
         {
-            if (totalChunks < 64)
-                chunkPtrs[totalChunks++] = chunk;
+            tail0 = tail1;
+            tail1 = tail2;
+            tail2 = chunk;
+            totalChunks++;
             if (write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes)
                 break;
             chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
@@ -455,15 +460,43 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         var dlss = pem == null ? null : pem->Dlss;
         var foundTm = false;
         var afterColorFilter = false;
-        var startChunk = Math.Max(0, totalChunks - 3);
 
+        // Pass 0: last <= 3 chunks. Pass 1 (rare fallback): full walk from head if ToneMapping wasn't in the tail.
+        var tail = stackalloc byte*[3] { tail0, tail1, tail2 };
         for (var pass = 0; pass < 2; pass++)
         {
-            var cFrom = pass == 0 ? startChunk : 0;
-            var cTo = pass == 0 ? totalChunks : startChunk;
-            for (var c = cFrom; c < cTo; c++)
+            if (pass == 1)
             {
-                var cur = chunkPtrs[c];
+                if (foundTm || totalChunks <= 3)
+                    break;
+                foundDlss = false;
+                afterColorFilter = false;
+                nopCount = 0;
+                postToneMapNopCount = 0;
+                invScale = 0;
+                tmLut = null;
+                cfLut = null;
+                fp = default;
+            }
+
+            var walkChunk = head;
+            var limit = pass == 0 ? 3 : totalChunks;
+            for (var c = 0; c < limit; c++)
+            {
+                byte* cur;
+                if (pass == 0)
+                {
+                    cur = tail[c];
+                    if (cur == null)
+                        continue;
+                }
+                else
+                {
+                    cur = walkChunk;
+                    if (cur == null)
+                        break;
+                }
+
                 var last = write >= cur && write < cur + KernelOffsets.ViewCommands.ChunkBytes;
                 var end = last ? (int)((write - cur) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
                 for (var i = 0; i < end; i++)
@@ -533,9 +566,14 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
                             foundDlss = true;
                     }
                 }
+
+                if (pass == 1)
+                {
+                    if (last)
+                        break;
+                    walkChunk = *(byte**)(cur + KernelOffsets.ViewCommands.NextChunk);
+                }
             }
-            if (foundTm || startChunk == 0)
-                break;
         }
 
         return foundTm && invScale > 0 && float.IsFinite(invScale) && Gpu.HasShaderView(tmLut);
@@ -723,6 +761,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
 
     private int OnNgxEvalDlss(nint ctx, nint handle, nint parameters, nint evalParams)
     {
+        var timing = rtProfiling;
         if (hasArmedDlss)
         {
             hasArmedDlss = false;
@@ -731,9 +770,10 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             {
                 try
                 {
-                    var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    var t0 = timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     RunDecodeOnContext(ctx, f.Pipeline, f.Scene, f.LinearUav, &f.Params);
-                    System.Threading.Volatile.Write(ref rtDecodeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+                    if (timing)
+                        System.Threading.Volatile.Write(ref rtDecodeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
                     *(nint*)evalParams = f.LinearTexture;
                     *(nint*)(evalParams + 8) = f.HdrTexture;
                 }
@@ -743,9 +783,10 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
                 }
             }
         }
-        var tNgx = System.Diagnostics.Stopwatch.GetTimestamp();
+        var tNgx = timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         var hr = dlssEvalHook!.OriginalDisposeSafe(ctx, handle, parameters, evalParams);
-        System.Threading.Volatile.Write(ref rtDlssNgxTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tNgx);
+        if (timing)
+            System.Threading.Volatile.Write(ref rtDlssNgxTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tNgx);
         return hr;
     }
 
@@ -774,7 +815,11 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             var ctx = RenderHook.D3DContext();
             if (ctx == 0 || a->Pipeline == null || a->Scene == null || a->DstUav == 0)
                 return;
+            var timing = rtProfiling;
+            var t0 = timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             RunDecodeOnContext(ctx, a->Pipeline, a->Scene, a->DstUav, &a->Params);
+            if (timing)
+                System.Threading.Volatile.Write(ref rtDecodeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
         }
         catch (Exception e)
         {
@@ -818,7 +863,8 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             if (tmLutSrv == 0)
                 return;
             var cfLutSrv = a->ColorFilterLut != null ? (nint)a->ColorFilterLut->D3D11ShaderResourceView : 0;
-            var tFinal = System.Diagnostics.Stopwatch.GetTimestamp();
+            var timing = rtProfiling;
+            var tFinal = timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             D3D11State saved;
             D3D11State.Capture(&saved, ctx);
             try
@@ -836,7 +882,8 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             finally
             {
                 D3D11State.Restore(&saved, ctx);
-                System.Threading.Volatile.Write(ref rtFinalTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tFinal);
+                if (timing)
+                    System.Threading.Volatile.Write(ref rtFinalTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tFinal);
             }
         }
         catch (Exception e)

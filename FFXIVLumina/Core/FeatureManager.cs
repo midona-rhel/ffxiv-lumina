@@ -553,12 +553,13 @@ internal sealed class FeatureManager : IDisposable
         Params.Set(ParamBuffer.SwitchIndex, Find("fog")?.Enabled == true ? 1 : 0);
         Params.Set(ParamBuffer.SwitchIndex + 1, Find("sky")?.Enabled == true ? 1 : 0);
         var timing = Profiler.Enabled;   // CPU ms per feature, listed with the GPU ranges (/perf, the window)
+        HdrPostPipeline.SetProfiling(timing);
         if (timing)
         {
             Profiler.CpuFrame();
-            Profiler.CpuAdd("CPU RT hdrpost decode", HdrPost.RtDecodeMs);
-            Profiler.CpuAdd("CPU RT DLSS NGX eval", HdrPost.RtDlssNgxMs);
-            Profiler.CpuAdd("CPU RT hdrpost final", HdrPost.RtFinalMs);
+            Profiler.CpuAdd("CPU RT hdrpost decode", HdrPost.TakeRtDecodeMs());
+            Profiler.CpuAdd("CPU RT DLSS NGX eval", HdrPost.TakeRtDlssNgxMs());
+            Profiler.CpuAdd("CPU RT hdrpost final", HdrPost.TakeRtFinalMs());
         }
         var tHdrUpd = System.Diagnostics.Stopwatch.GetTimestamp();
         HdrPost.Update();
