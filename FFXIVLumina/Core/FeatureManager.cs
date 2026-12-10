@@ -671,6 +671,7 @@ internal sealed class FeatureManager : IDisposable
     {
         recordGeometry = null;
         hasCamera = null;
+        Native.ModuleInfo.BeginReadScope();
         try
         {
             HdrPost.Prepare(context);
@@ -696,6 +697,7 @@ internal sealed class FeatureManager : IDisposable
         }
         finally
         {
+            Native.ModuleInfo.EndReadScope();
             recordGeometry = null;
             hasCamera = null;
         }

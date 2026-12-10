@@ -126,6 +126,8 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private long dlssRetryFrame;
     private Feature? tonemapFeature, bloomFeature;
     private (uint W, uint H, int Mode) statusKey;
+    private int cachedShaderGen = -1;
+    private nint cachedTmPs, cachedSatPs, cachedCfPs;
 
     // Render-thread-only state armed by ArmDlssEval (at 0xCDFFFFFE) and consumed/cleared by OnNgxEvalDlss (at 0xCDFFFFFF).
     // Eliminates all cross-thread races between main-thread recording and render-thread DLSS execution.
@@ -256,22 +258,27 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             return;
         }
 
-        // Resolve Stage D shader pointers (cached by ShcdShaders)
-        nint tmPs = 0, satPs = 0, cfPs = 0;
-        foreach (var (path, shader) in ShcdShaders.Find(StageDShaders))
+        // Resolve Stage D shader pointers only on startup or after ShcdShaders invalidation (zero per-frame cache/lock cost)
+        var shaderGen = ShcdShaders.Generation;
+        if (shaderGen != cachedShaderGen || cachedTmPs == 0)
         {
-            if (path.EndsWith("ToneMapping.shcd", StringComparison.OrdinalIgnoreCase)) tmPs = shader;
-            else if (path.EndsWith("Saturate.shcd", StringComparison.OrdinalIgnoreCase)) satPs = shader;
-            else if (path.EndsWith("ColorFilter_DarkBlend.shcd", StringComparison.OrdinalIgnoreCase)) cfPs = shader;
+            cachedTmPs = cachedSatPs = cachedCfPs = 0;
+            foreach (var (path, shader) in ShcdShaders.Find(StageDShaders))
+            {
+                if (path.EndsWith("ToneMapping.shcd", StringComparison.OrdinalIgnoreCase)) cachedTmPs = shader;
+                else if (path.EndsWith("Saturate.shcd", StringComparison.OrdinalIgnoreCase)) cachedSatPs = shader;
+                else if (path.EndsWith("ColorFilter_DarkBlend.shcd", StringComparison.OrdinalIgnoreCase)) cachedCfPs = shader;
+            }
+            cachedShaderGen = shaderGen;
         }
-        if (tmPs == 0)
+        if (cachedTmPs == 0)
         {
             Status = "waiting for ToneMapping.shcd";
             return;
         }
 
         // Walk 0xCDFFFFFF to capture ToneMapping / ColorFilter constants + LUTs and identify commands to suppress
-        if (!InspectStageD((Context*)context, tmPs, satPs, cfPs, scene, toneMapped, upscaleInput, uiComposite,
+        if (!InspectStageD((Context*)context, cachedTmPs, cachedSatPs, cachedCfPs, scene, toneMapped, upscaleInput, uiComposite,
                 out var invScale, out var tmLut, out var cfLut, out var finalParams, out var foundDlss))
         {
             Status = "Stage D ToneMapping not in frame";
@@ -752,7 +759,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         if (srv == 0)
             return;
         D3D11State saved;
-        D3D11State.Capture(&saved, ctx);
+        D3D11State.CaptureCompute(&saved, ctx);
         try
         {
             D3D11.UpdateSubresource(ctx, p->DecodeCb, dp);
@@ -763,7 +770,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         }
         finally
         {
-            D3D11State.Restore(&saved, ctx);
+            D3D11State.RestoreCompute(&saved, ctx);
         }
     }
 

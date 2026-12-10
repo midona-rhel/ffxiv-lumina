@@ -95,6 +95,8 @@ internal sealed unsafe class BloomFeature : Feature
     private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
     private string state = "";
+    private (uint W, uint H, int Levels) stateKey;
+    private Feature? tonemapFeature;
     private long frame;
     private bool tonemapOn;
     private static volatile bool materialGlareBound;
@@ -254,7 +256,8 @@ internal sealed unsafe class BloomFeature : Feature
     public override void Update()
     {
         frame++;
-        tonemapOn = Host.Find("tonemap")?.Enabled == true;
+        tonemapFeature ??= Host.Find("tonemap");
+        tonemapOn = tonemapFeature?.Enabled == true;
         if ((Isolate || Split || Probe != GameBloomSwitch.Probe.Off) && Environment.TickCount64 > diagnosticUntil)
         {
             Isolate = Split = false;
@@ -371,7 +374,12 @@ internal sealed unsafe class BloomFeature : Feature
         arg.ActiveLevels = activeLevels;
         arg.LevelShift = levelShift;
         arg.MaxLevelFloat = maxLevelFloat;
-        state = $"{w}×{h}, {activeLevels} levels ({maxLevelFloat.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}) from {(w + 1) / 2}×{(h + 1) / 2}";
+        var nextState = (w, h, activeLevels);
+        if (nextState != stateKey)
+        {
+            stateKey = nextState;
+            state = $"{w}×{h}, {activeLevels} levels ({maxLevelFloat.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}) from {(w + 1) / 2}×{(h + 1) / 2}";
+        }
         return true;
     }
 
@@ -493,7 +501,7 @@ internal sealed unsafe class BloomFeature : Feature
             allocW[i] = Half(allocW[i - 1]); allocH[i] = Half(allocH[i - 1]);
         }
         D3D11State saved;
-        D3D11State.Capture(&saved, ctx);
+        D3D11State.CaptureCompute(&saved, ctx);
         try
         {
             // stage D binds the image as the render target; D3D would null it as a CS input
@@ -550,7 +558,7 @@ internal sealed unsafe class BloomFeature : Feature
         }
         finally
         {
-            D3D11State.Restore(&saved, ctx);
+            D3D11State.RestoreCompute(&saved, ctx);
         }
     }
 
