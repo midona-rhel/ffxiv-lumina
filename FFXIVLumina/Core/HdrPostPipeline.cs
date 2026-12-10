@@ -128,7 +128,14 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private (uint W, uint H, int Mode) statusKey;
     private int cachedShaderGen = -1;
     private nint cachedTmPs, cachedSatPs, cachedCfPs;
+    private nint lastUiTex;
+    private uint lastUiFormat;
 
+    // Render-thread CPU timings (Stopwatch ticks, written on RT, read on main thread for /perf)
+    private static long rtDecodeTicks, rtDlssNgxTicks, rtFinalTicks;
+    public double RtDecodeMs => System.Threading.Volatile.Read(ref rtDecodeTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    public double RtDlssNgxMs => System.Threading.Volatile.Read(ref rtDlssNgxTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    public double RtFinalMs => System.Threading.Volatile.Read(ref rtFinalTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
     // Render-thread-only state armed by ArmDlssEval (at 0xCDFFFFFE) and consumed/cleared by OnNgxEvalDlss (at 0xCDFFFFFF).
     // Eliminates all cross-thread races between main-thread recording and render-thread DLSS execution.
     [ThreadStatic] private static DlssArmArg armedDlss;
@@ -294,8 +301,12 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         if (!EnsureTargets(displayW, displayH, renderW, renderH, foundDlss))
             return;
         var uiTex = (nint)uiComposite->D3D11Texture2D;
-        var uiDesc = D3D11.GetDesc(uiTex);
-        if (!uiRtv.Ensure(manager, uiTex, uiDesc.Format))
+        if (uiTex != lastUiTex)
+        {
+            lastUiTex = uiTex;
+            lastUiFormat = D3D11.GetDesc(uiTex).Format;
+        }
+        if (!uiRtv.Ensure(manager, uiTex, lastUiFormat))
         {
             Status = "UiComposite RTV unavailable";
             return;
@@ -417,93 +428,114 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         fp = default;
         foundDlss = false;
 
-        const int first = KernelOffsets.ViewCommands.First, size = KernelOffsets.ViewCommands.ChunkCount + 4 - first;
-        var header = stackalloc byte[size];
-        if (!ModuleInfo.TryRead((nint)ctx + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride + first, size, header))
-            return false;
-        byte* head = *(byte**)header, write = *(byte**)(header + KernelOffsets.ViewCommands.Write - first);
-        var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount - first);
+        var viewHeader = (byte*)ctx + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride;
+        byte* head = *(byte**)(viewHeader + KernelOffsets.ViewCommands.First);
+        byte* write = *(byte**)(viewHeader + KernelOffsets.ViewCommands.Write);
+        var chunks = *(int*)(viewHeader + KernelOffsets.ViewCommands.ChunkCount);
         if (head == null || write == null || chunks <= 0 || chunks > 4096)
+            return false;
+
+        // Stage D (0xCDFFFFFF) is recorded at the end of the main view. Collect chunk pointers once and scan only
+        // the last 3 chunks first (falling back to earlier chunks if ToneMapping isn't there).
+        var chunkPtrs = stackalloc byte*[64];
+        var totalChunks = 0;
+        var chunk = head;
+        for (var c = 0; c < chunks && chunk != null; c++)
+        {
+            if (totalChunks < 64)
+                chunkPtrs[totalChunks++] = chunk;
+            if (write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes)
+                break;
+            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
+        }
+        if (totalChunks == 0)
             return false;
 
         var pem = PostEffectManager.Instance();
         var dlss = pem == null ? null : pem->Dlss;
         var foundTm = false;
         var afterColorFilter = false;
-        var chunk = head;
+        var startChunk = Math.Max(0, totalChunks - 3);
 
-        for (var c = 0; c < chunks && chunk != null; c++)
+        for (var pass = 0; pass < 2; pass++)
         {
-            var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
-            var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
-            for (var i = 0; i < end; i++)
+            var cFrom = pass == 0 ? startChunk : 0;
+            var cTo = pass == 0 ? totalChunks : startChunk;
+            for (var c = cFrom; c < cTo; c++)
             {
-                var e = chunk + i * KernelOffsets.ViewCommands.EntrySize;
-                var cmd = *(RenderCommandType**)(e + 8);
-                if (*(uint*)e != PostKey || cmd == null)
-                    continue;
+                var cur = chunkPtrs[c];
+                var last = write >= cur && write < cur + KernelOffsets.ViewCommands.ChunkBytes;
+                var end = last ? (int)((write - cur) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
+                for (var i = 0; i < end; i++)
+                {
+                    var e = cur + i * KernelOffsets.ViewCommands.EntrySize;
+                    if (*(uint*)e != PostKey)
+                        continue;
+                    var cmd = *(RenderCommandType**)(e + 8);
+                    if (cmd == null)
+                        continue;
 
-                var type = *cmd;
-                if (type == RenderCommandType.Draw)
-                {
-                    var state = CommandLists.DrawState((nint)cmd);
-                    if (state != null)
+                    var type = *cmd;
+                    if (type == RenderCommandType.Draw)
                     {
-                        var ps = *(nint*)(state + KernelOffsets.DrawStatePs);
-                        if (ps == tmPs)
+                        var state = CommandLists.DrawState((nint)cmd);
+                        if (state != null)
                         {
-                            if (!ReadToneMapState(state, out invScale, out fp.ToneMap0, out fp.ToneMap1, out tmLut))
-                                return false;
-                            foundTm = true;
-                            AddNop((nint)cmd);
-                            continue;
+                            var ps = *(nint*)(state + KernelOffsets.DrawStatePs);
+                            if (ps == tmPs)
+                            {
+                                if (!ReadToneMapState(state, out invScale, out fp.ToneMap0, out fp.ToneMap1, out tmLut))
+                                    return false;
+                                foundTm = true;
+                                AddNop((nint)cmd);
+                                continue;
+                            }
+                            if (foundTm && satPs != 0 && ps == satPs)
+                            {
+                                AddNop((nint)cmd);
+                                afterColorFilter = true;
+                                continue;
+                            }
+                            if (foundTm && cfPs != 0 && ps == cfPs)
+                            {
+                                if (ReadColorFilterState(state, ref fp, out cfLut))
+                                    fp.HasColorFilter = 1;
+                                AddNop((nint)cmd);
+                                afterColorFilter = true;
+                                continue;
+                            }
                         }
-                        if (foundTm && satPs != 0 && ps == satPs)
+                        if (afterColorFilter)
+                            AddPostNop((nint)cmd);
+                    }
+                    else if (foundTm && type == RenderCommandType.CopySubresourceRegion)
+                    {
+                        var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
+                        var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
+                        if (dst == scene && src == toneMapped)
                         {
                             AddNop((nint)cmd);
                             afterColorFilter = true;
-                            continue;
                         }
-                        if (foundTm && cfPs != 0 && ps == cfPs)
+                        else if (afterColorFilter && ((upscaleInput != null && dst == upscaleInput) || dst == uiComposite))
                         {
-                            if (ReadColorFilterState(state, ref fp, out cfLut))
-                                fp.HasColorFilter = 1;
-                            AddNop((nint)cmd);
-                            afterColorFilter = true;
-                            continue;
+                            AddPostNop((nint)cmd);
                         }
                     }
-                    if (afterColorFilter)
-                        AddPostNop((nint)cmd);
-                }
-                else if (foundTm && type == RenderCommandType.CopySubresourceRegion)
-                {
-                    var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
-                    var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
-                    if (dst == scene && src == toneMapped)
-                    {
-                        AddNop((nint)cmd);
-                        afterColorFilter = true;
-                    }
-                    else if (afterColorFilter && ((upscaleInput != null && dst == upscaleInput) || dst == uiComposite))
+                    else if (afterColorFilter && type is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect)
                     {
                         AddPostNop((nint)cmd);
                     }
-                }
-                else if (afterColorFilter && type is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect)
-                {
-                    AddPostNop((nint)cmd);
-                }
-                else if (type == RenderCommandType.Callback && dlss != null)
-                {
-                    var cb = (RenderCommandCallback*)cmd;
-                    if (cb->Argument != null && *(nint*)((byte*)cb->Argument + KernelOffsets.DlssArgOwner) == (nint)dlss)
-                        foundDlss = true;
+                    else if (type == RenderCommandType.Callback && dlss != null)
+                    {
+                        var cb = (RenderCommandCallback*)cmd;
+                        if (cb->Argument != null && *(nint*)((byte*)cb->Argument + KernelOffsets.DlssArgOwner) == (nint)dlss)
+                            foundDlss = true;
+                    }
                 }
             }
-            if (last)
+            if (foundTm || startChunk == 0)
                 break;
-            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
         }
 
         return foundTm && invScale > 0 && float.IsFinite(invScale) && Gpu.HasShaderView(tmLut);
@@ -533,15 +565,11 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         // ToneMapping.shcd: cb0 = cCommonTexParam (1 vec4), cb1 = cToneMapParam (2 vec4), t1 = ToneMapLut
         var cb0Src = *(nint*)cbList;
         var cb1Src = *(nint*)(cbList + 16);
-        if (cb0Src == 0 || cb1Src == 0)
+        if (cb0Src < 0x10000 || cb1Src < 0x10000)
             return false;
-        Vector4 common;
-        var tmParams = stackalloc Vector4[2];
-        if (!ModuleInfo.TryRead(cb0Src, 16, &common) || !ModuleInfo.TryRead(cb1Src, 32, tmParams))
-            return false;
-        invScale = common.Y;
-        p0 = tmParams[0];
-        p1 = tmParams[1];
+        invScale = ((Vector4*)cb0Src)->Y;
+        p0 = *(Vector4*)cb1Src;
+        p1 = *((Vector4*)cb1Src + 1);
         var t0 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntryTexture);
         var t1 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntrySize + KernelOffsets.ResourceEntryTexture);
         lut = t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1;
@@ -560,18 +588,14 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         var cb1 = *(nint*)(cbList + 16);
         var cb2 = *(nint*)(cbList + 32);
         var cb3 = *(nint*)(cbList + 48);
-        if (cb0 == 0 || cb1 == 0 || cb2 == 0 || cb3 == 0)
+        if (cb0 < 0x10000 || cb1 < 0x10000 || cb2 < 0x10000 || cb3 < 0x10000)
             return false;
-        var m0 = stackalloc Vector4[3];
-        var m1 = stackalloc Vector4[3];
-        Vector4 lp, dp;
-        if (!ModuleInfo.TryRead(cb0, 48, m0) || !ModuleInfo.TryRead(cb1, 48, m1)
-            || !ModuleInfo.TryRead(cb2, 16, &lp) || !ModuleInfo.TryRead(cb3, 16, &dp))
-            return false;
+        var m0 = (Vector4*)cb0;
+        var m1 = (Vector4*)cb1;
         fp.Filter0 = m0[0]; fp.Filter1 = m0[1]; fp.Filter2 = m0[2];
         fp.DarkFilter0 = m1[0]; fp.DarkFilter1 = m1[1]; fp.DarkFilter2 = m1[2];
-        fp.LutParam = lp;
-        fp.DarkParam = dp;
+        fp.LutParam = *(Vector4*)cb2;
+        fp.DarkParam = *(Vector4*)cb3;
         var t0 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntryTexture);
         var t1 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntrySize + KernelOffsets.ResourceEntryTexture);
         lut = t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1;
@@ -707,7 +731,9 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             {
                 try
                 {
+                    var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     RunDecodeOnContext(ctx, f.Pipeline, f.Scene, f.LinearUav, &f.Params);
+                    System.Threading.Volatile.Write(ref rtDecodeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
                     *(nint*)evalParams = f.LinearTexture;
                     *(nint*)(evalParams + 8) = f.HdrTexture;
                 }
@@ -717,7 +743,10 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
                 }
             }
         }
-        return dlssEvalHook!.OriginalDisposeSafe(ctx, handle, parameters, evalParams);
+        var tNgx = System.Diagnostics.Stopwatch.GetTimestamp();
+        var hr = dlssEvalHook!.OriginalDisposeSafe(ctx, handle, parameters, evalParams);
+        System.Threading.Volatile.Write(ref rtDlssNgxTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tNgx);
+        return hr;
     }
 
     private static void TriggerDlssRecreate()
@@ -789,6 +818,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             if (tmLutSrv == 0)
                 return;
             var cfLutSrv = a->ColorFilterLut != null ? (nint)a->ColorFilterLut->D3D11ShaderResourceView : 0;
+            var tFinal = System.Diagnostics.Stopwatch.GetTimestamp();
             D3D11State saved;
             D3D11State.Capture(&saved, ctx);
             try
@@ -806,6 +836,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             finally
             {
                 D3D11State.Restore(&saved, ctx);
+                System.Threading.Volatile.Write(ref rtFinalTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tFinal);
             }
         }
         catch (Exception e)
