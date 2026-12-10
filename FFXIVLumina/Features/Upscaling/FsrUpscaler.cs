@@ -408,7 +408,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         var dispatches = stackalloc nint[MaxNativeDispatches];
         var count = 0;
         RenderCommandType* aaCopy = null, inputCopy = null, output = null;
-        KernelTexture* input = null;
+        KernelTexture* input = null, lastColor = null;
         var writingDisplay = false;
         var nativeUpscaleDispatches = 0;
         RenderCommandCallback* capture = null;
@@ -430,7 +430,15 @@ internal sealed unsafe class FsrUpscaler : IDisposable
                         moved.Add((nint)e);
                         break;
                     }
-                    if (*cmd == RenderCommandType.CopySubresourceRegion)
+                    if (*cmd == RenderCommandType.SetTarget)
+                    {
+                        var target = (RenderCommandSetTarget*)cmd;
+                        var rt = target->RenderTargetCount == 1 ? target->RenderTargets[0].Value : null;
+                        writingDisplay = rt == display;
+                        if (aaCopy == null && inputCopy == null && (rt == toneMapped || rt == scene))
+                            lastColor = rt;
+                    }
+                    else if (*cmd == RenderCommandType.CopySubresourceRegion)
                     {
                         var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
                         var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
@@ -468,26 +476,22 @@ internal sealed unsafe class FsrUpscaler : IDisposable
                                 input = src;
                         }
                     }
-                    if ((aaCopy != null || inputCopy != null) && output == null)
+                    else if (*cmd == RenderCommandType.Draw && writingDisplay && !upscaling && output == null)
                     {
-                        if (*cmd == RenderCommandType.SetTarget)
-                        {
-                            var target = (RenderCommandSetTarget*)cmd;
-                            writingDisplay = target->RenderTargetCount == 1 && target->RenderTargets[0].Value == display;
-                        }
-                        else if (*cmd == RenderCommandType.Draw && writingDisplay && !upscaling)
-                        {
-                            output = cmd;
-                        }
-                        else if (*cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect
-                            || (*cmd == RenderCommandType.Draw && !writingDisplay))
-                        {
-                            if (count < MaxNativeDispatches)
-                                dispatches[count] = (nint)cmd;
-                            count++;
-                            if (inputCopy != null && *cmd != RenderCommandType.Draw)
-                                nativeUpscaleDispatches++;
-                        }
+                        // At 1.0x (Native AA) with AA off or FXAA, the game draws directly to display instead of copying
+                        output = cmd;
+                        if (aaCopy == null && inputCopy == null)
+                            input = lastColor != null ? lastColor : toneMapped;
+                    }
+                    else if ((aaCopy != null || inputCopy != null) && output == null
+                        && (*cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect
+                            || (*cmd == RenderCommandType.Draw && !writingDisplay)))
+                    {
+                        if (count < MaxNativeDispatches)
+                            dispatches[count] = (nint)cmd;
+                        count++;
+                        if (inputCopy != null && *cmd != RenderCommandType.Draw)
+                            nativeUpscaleDispatches++;
                     }
                 }
                 if (aaCopy != null || inputCopy != null || output != null)
