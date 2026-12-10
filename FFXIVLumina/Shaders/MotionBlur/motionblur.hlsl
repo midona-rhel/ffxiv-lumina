@@ -82,7 +82,7 @@ cbuffer MotionBlurFrame : register(b0)
     float4 g_InvProjZ;     // columns 2 and 3 of inverse(Projection): view z and w of float4(ndc, depth, 1)
     float4 g_InvProjW;
     float4 g_Jitter;       // xy: (jitter − previous jitter) in UV, as g_CameraParameter[58].zw
-    uint4 g_Size;             // xy: display size; z: mode (0 both, 1 camera, 2 objects)
+    uint4 g_Size;             // xy: display size; z: mode (0 both, 1 camera, 2 objects); w: 1 when tColor is already linear HDR
     uint4 g_Tiles;            // xy: tile count; z: capacity of each tile list
     uint4 g_RenderSize;       // xy: active render size (RTM+0x428)
     float4 g_VelocityUnscale; // xy: 1 / RTM+0x728 (undoes ScreenSpaceVelocity's prev Actual/Allocated scale)
@@ -363,12 +363,12 @@ float3 LinearToSrgb(float3 c)
 
 float4 ToBlurSpace(float4 c)
 {
-    return float4(SrgbToLinear(saturate(c.rgb)), c.a);
+    return g_Size.w != 0 ? c : float4(SrgbToLinear(saturate(c.rgb)), c.a);
 }
 
 float4 FromBlurSpace(float4 c)
 {
-    return float4(LinearToSrgb(c.rgb), c.a);
+    return g_Size.w != 0 ? float4(max(c.rgb, 0.0), c.a) : float4(LinearToSrgb(c.rgb), c.a);
 }
 
 // Jimenez 2014: (x) the sample is behind the centre and the centre's blur covers it; (y) the sample is in front and its

@@ -1,0 +1,818 @@
+using System;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Dalamud.Hooking;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
+using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
+using FFXIVLumina.Native;
+using FFXIVLumina.Shaders;
+using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
+
+namespace FFXIVLumina.Core;
+
+/// <summary>
+/// Unified display-resolution linear HDR post-processing pipeline (#67 + #70).
+/// Owns a display-resolution RGBA16F linear HDR surface and runs:
+///   Scene HDR (RTM+0x68) -> Upscaling (FSR 3.1/4 or DLSS IsHDR=1) or Decode -> Motion Blur (HDR) -> Bloom/Glare (HDR) -> Tone Map + Saturate + ColorFilter -> UiComposite (RTM+0x4E0).
+/// When Lumina's master switch is off, all hooks and Stage D intercepts step out so the game runs vanilla.
+/// </summary>
+internal sealed unsafe class HdrPostPipeline : IDisposable
+{
+    private const string ShaderFile = "Core/hdrpost.hlsl";
+    private const uint PostKey = 0xCDFFFFFF;
+    private const uint DecodeKey = 0xCE000000;
+    private const uint FinalKey = 0xCE000001;
+    private const uint DlssFlagIsHdr = 1;
+    private const uint DlssFlagAutoExposure = 32;
+    private const uint UpscalerDirtyMask = 0x0A;
+    private const int DlssEvalCallOffset = 0x168;
+
+    private static readonly string[] StageDShaders = ["ToneMapping.shcd", "Saturate.shcd", "ColorFilter_DarkBlend.shcd"];
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Pipeline
+    {
+        public nint DecodeCs, FinalVs, FinalPs, DecodeCb, FinalCb, Sampler;
+    }
+
+    private const int PipelineObjects = 6;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HdrTarget
+    {
+        public nint Texture, Srv, Uav, Rtv;
+        public uint Width, Height;
+    }
+
+    private const int HdrTargetObjects = 4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DecodeTarget
+    {
+        public nint Texture, Srv, Uav;
+        public uint Width, Height;
+    }
+
+    private const int DecodeTargetObjects = 3;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DecodeParams
+    {
+        public uint DstW, DstH, SrcW, SrcH;
+        public float SrcRegionX, SrcRegionY, InvScale;
+        public uint ExactLoad;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FinalParams
+    {
+        public Vector4 ToneMap0, ToneMap1;
+        public Vector4 Filter0, Filter1, Filter2;
+        public Vector4 DarkFilter0, DarkFilter1, DarkFilter2;
+        public Vector4 LutParam, DarkParam;
+        public float ExposureEv;
+        public uint TonemapOn, TonemapDebug, HasColorFilter;
+        public float BloomStrength, GlareStrength, InvScale;
+        public uint BloomFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DecodeArg
+    {
+        public Pipeline* Pipeline;
+        public KernelTexture* Scene;
+        public nint DstUav;
+        public DecodeParams Params;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FinalArg
+    {
+        public Pipeline* Pipeline;
+        public nint HdrSrv, ToneMapLutSrv, ColorFilterLutSrv, BloomSrv, GlareSrv, UiRtv;
+        public uint Width, Height;
+        public FinalParams Params;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DlssEvalFrame
+    {
+        public Pipeline* Pipeline;
+        public KernelTexture* Scene;
+        public nint LinearTexture, LinearUav, HdrTexture;
+        public DecodeParams Params;
+        public int Active;
+    }
+
+    private delegate byte DlssCreateDelegate(nint arg);
+    private delegate int NgxEvalDlssDelegate(nint ctx, nint handle, nint parameters, nint evalParams);
+
+    private readonly FeatureManager manager;
+    private readonly IPluginLog log;
+    private readonly PipelineBuild build = new();
+    private Pipeline* pipeline;
+    private HdrTarget* hdr;
+    private DecodeTarget* linearInput;
+    private CachedRtv uiRtv;
+    private Hook<DlssCreateDelegate>? dlssCreateHook;
+    private Hook<NgxEvalDlssDelegate>? dlssEvalHook;
+    private bool dlssHdrEnabled;
+    private volatile bool dlssFeatureIsHdr;
+    private bool dlssHooked;
+
+    // Shared with the render-thread DLSS evaluate hook; written on main thread before commands execute
+    private static DlssEvalFrame dlssEval;
+
+    // Per-frame state populated in Prepare() and consumed by Upscaling, MotionBlur, Bloom, Tonemap, Finish()
+    public bool Active { get; private set; }
+    public nint HdrTexture => hdr == null ? 0 : hdr->Texture;
+    public nint HdrSrv => hdr == null ? 0 : hdr->Srv;
+    public nint HdrUav => hdr == null ? 0 : hdr->Uav;
+    public nint HdrRtv => hdr == null ? 0 : hdr->Rtv;
+    public uint Width => hdr == null ? 0 : hdr->Width;
+    public uint Height => hdr == null ? 0 : hdr->Height;
+    public float InvScale { get; private set; } = 1f;
+    public bool UpscalerWroteHdr { get; private set; }
+    public bool DlssInFrame { get; private set; }
+    public string Status { get; private set; } = "starting";
+
+    // Captured Stage D state for Finish()
+    private KernelTexture* frameScene;
+    private KernelTexture* frameToneMapLut;
+    private KernelTexture* frameColorFilterLut;
+    private FinalParams frameFinal;
+    private uint frameRenderW, frameRenderH, frameDisplayW, frameDisplayH;
+    private nint frameBloomSrv, frameGlareSrv;
+    private bool frameBloomIsolate;
+    private nint[] nopList = new nint[32];
+    private int nopCount;
+    private nint[] postToneMapNops = new nint[32];
+    private int postToneMapNopCount;
+
+    public HdrPostPipeline(FeatureManager manager, IPluginLog log)
+    {
+        this.manager = manager;
+        this.log = log;
+        InstallDlssHooks();
+        StartBuild();
+    }
+
+    public void MarkUpscalerWroteHdr() => UpscalerWroteHdr = true;
+
+    public void SetBloom(nint bloomSrv, nint glareSrv, bool isolate)
+    {
+        frameBloomSrv = bloomSrv;
+        frameGlareSrv = glareSrv;
+        frameBloomIsolate = isolate;
+    }
+
+    public void ReloadShaders() => StartBuild();
+
+    public void Update()
+    {
+        if (build.TryTake(out var built, out var error))
+        {
+            if (built != 0)
+            {
+                manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);
+                pipeline = (Pipeline*)built;
+            }
+            else if (error != null)
+            {
+                Status = $"shader failed: {error}";
+                log.Error($"hdrpost: {error}");
+            }
+        }
+
+        var wantDlssHdr = manager.LuminaOn && pipeline != null && dlssHooked;
+        if (wantDlssHdr != dlssHdrEnabled)
+        {
+            dlssHdrEnabled = wantDlssHdr;
+            TriggerDlssRecreate();
+        }
+    }
+
+    /// <summary>Called at the start of main-view recording before features record.</summary>
+    public void Prepare(nint context)
+    {
+        Active = false;
+        UpscalerWroteHdr = false;
+        DlssInFrame = false;
+        frameBloomSrv = frameGlareSrv = 0;
+        frameBloomIsolate = false;
+        nopCount = 0;
+        postToneMapNopCount = 0;
+        dlssEval.Active = 0;
+
+        if (!manager.LuminaOn || pipeline == null)
+        {
+            Status = !manager.LuminaOn ? "off (master switch)" : "compiling shaders";
+            return;
+        }
+
+        var rt = manager.Targets;
+        var device = Device.Instance();
+        if (!rt.Ready || device == null || !Gpu.Ready)
+        {
+            Status = "waiting for renderer";
+            return;
+        }
+
+        uint displayW = device->Width, displayH = device->Height;
+        var (renderW, renderH) = manager.Geometry.RenderSize;
+        var scene = rt.StageDOrSceneColor;
+        var toneMapped = rt.ToneMapped;
+        var upscaleInput = rt.UpscaleInput;
+        var uiComposite = rt.UiComposite;
+        if (displayW == 0 || displayH == 0 || renderW == 0 || renderH == 0
+            || !Gpu.HasShaderView(scene) || uiComposite == null || uiComposite->D3D11Texture2D == null)
+        {
+            Status = "waiting for render targets";
+            return;
+        }
+
+        // Resolve Stage D shader pointers (cached by ShcdShaders)
+        nint tmPs = 0, satPs = 0, cfPs = 0;
+        foreach (var (path, shader) in ShcdShaders.Find(StageDShaders))
+        {
+            if (path.EndsWith("ToneMapping.shcd", StringComparison.OrdinalIgnoreCase)) tmPs = shader;
+            else if (path.EndsWith("Saturate.shcd", StringComparison.OrdinalIgnoreCase)) satPs = shader;
+            else if (path.EndsWith("ColorFilter_DarkBlend.shcd", StringComparison.OrdinalIgnoreCase)) cfPs = shader;
+        }
+        if (tmPs == 0)
+        {
+            Status = "waiting for ToneMapping.shcd";
+            return;
+        }
+
+        // Walk 0xCDFFFFFF to capture ToneMapping / ColorFilter constants + LUTs and identify commands to suppress
+        if (!InspectStageD((Context*)context, tmPs, satPs, cfPs, scene, toneMapped, upscaleInput, uiComposite,
+                out var invScale, out var tmLut, out var cfLut, out var finalParams, out var foundDlss))
+        {
+            Status = "Stage D ToneMapping not in frame";
+            return;
+        }
+
+        if (foundDlss && dlssHooked && !dlssFeatureIsHdr)
+        {
+            Status = "recreating DLSS for HDR";
+            return;
+        }
+
+        if (!EnsureTargets(displayW, displayH, renderW, renderH, foundDlss))
+            return;
+        var uiTex = (nint)uiComposite->D3D11Texture2D;
+        var uiDesc = D3D11.GetDesc(uiTex);
+        if (!uiRtv.Ensure(manager, uiTex, uiDesc.Format))
+        {
+            Status = "UiComposite RTV unavailable";
+            return;
+        }
+
+        InvScale = invScale;
+        frameScene = scene;
+        frameToneMapLut = tmLut;
+        frameColorFilterLut = cfLut;
+        frameFinal = finalParams;
+        frameRenderW = renderW;
+        frameRenderH = renderH;
+        frameDisplayW = displayW;
+        frameDisplayH = displayH;
+        DlssInFrame = foundDlss && dlssHooked && dlssFeatureIsHdr && linearInput != null;
+
+        if (DlssInFrame)
+        {
+            dlssEval = new DlssEvalFrame
+            {
+                Pipeline = pipeline,
+                Scene = scene,
+                LinearTexture = linearInput->Texture,
+                LinearUav = linearInput->Uav,
+                HdrTexture = hdr->Texture,
+                Params = MakeDecodeParams(renderW, renderH, renderW, renderH, scene, invScale),
+                Active = 1,
+            };
+            UpscalerWroteHdr = true;
+        }
+
+        Active = true;
+        Status = $"on; {displayW}x{displayH} RGBA16F" + (DlssInFrame ? " (DLSS HDR)" : "");
+    }
+
+    /// <summary>Called at the end of main-view recording after all features have recorded.</summary>
+    public void Finish(nint context)
+    {
+        if (!Active || pipeline == null || hdr == null || frameToneMapLut == null)
+            return;
+
+        // Suppress Stage D ToneMapping, Saturate, ColorFilter_DarkBlend, and SceneColor <- ToneMapped copy.
+        // Deferred to Finish() so FsrUpscaler.PlaceCapture can still locate the game's post chain during Record().
+        for (var i = 0; i < nopCount; i++)
+            *(RenderCommandType*)nopList[i] = RenderCommandType.None;
+
+        // For DLSS HDR or direct decode, also suppress pre-upscale AA / FSR1 / UiComposite <- ToneMapped copy.
+        // (When Lumina FSR runs, FsrUpscaler skips those commands on the render thread once FSR succeeds.)
+        if (DlssInFrame || !UpscalerWroteHdr)
+        {
+            for (var i = 0; i < postToneMapNopCount; i++)
+                *(RenderCommandType*)postToneMapNops[i] = RenderCommandType.None;
+        }
+
+        if (!UpscalerWroteHdr)
+        {
+            RenderHook.PushCallback(context, DecodeKey, &RunDecode, new DecodeArg
+            {
+                Pipeline = pipeline,
+                Scene = frameScene,
+                DstUav = hdr->Uav,
+                Params = MakeDecodeParams(frameDisplayW, frameDisplayH, frameRenderW, frameRenderH, frameScene, InvScale),
+            });
+            Status = $"on; {frameDisplayW}x{frameDisplayH} RGBA16F (direct decode)";
+        }
+        else if (!DlssInFrame)
+        {
+            Status = $"on; {frameDisplayW}x{frameDisplayH} RGBA16F (FSR HDR)";
+        }
+
+        // Fill Tonemap and Bloom feature settings
+        var tonemap = manager.Find("tonemap");
+        var bloom = manager.Find("bloom");
+        var p = frameFinal;
+        p.TonemapOn = tonemap is { Enabled: true } ? 1u : 0u;
+        p.ExposureEv = TunableValue(tonemap, "TM_EXPOSURE_EV", 0f);
+        p.TonemapDebug = tonemap is { Enabled: true } ? (uint)manager.DebugMode(tonemap, "TM_DEBUG") : 0u;
+        p.BloomStrength = TunableValue(bloom, "BLOOM_STRENGTH", 0.15f);
+        p.GlareStrength = TunableValue(bloom, "BLOOM_GLARE_STRENGTH", 15f);
+        p.InvScale = InvScale;
+        uint bloomFlags = frameBloomSrv != 0 ? 1u : 0u;
+        if (frameBloomIsolate)
+            bloomFlags |= 2u;
+        if (bloom is { Enabled: true })
+            bloomFlags |= ((uint)manager.DebugMode(bloom, "BLOOM_DEBUG") & 3u) << 2;
+        p.BloomFlags = bloomFlags;
+
+        RenderHook.PushCallback(context, FinalKey, &RunFinal, new FinalArg
+        {
+            Pipeline = pipeline,
+            HdrSrv = hdr->Srv,
+            ToneMapLutSrv = (nint)frameToneMapLut->D3D11ShaderResourceView,
+            ColorFilterLutSrv = frameColorFilterLut != null ? (nint)frameColorFilterLut->D3D11ShaderResourceView : 0,
+            BloomSrv = frameBloomSrv,
+            GlareSrv = frameGlareSrv,
+            UiRtv = uiRtv.View,
+            Width = frameDisplayW,
+            Height = frameDisplayH,
+            Params = p,
+        });
+    }
+
+    private bool InspectStageD(Context* ctx, nint tmPs, nint satPs, nint cfPs,
+        KernelTexture* scene, KernelTexture* toneMapped, KernelTexture* upscaleInput, KernelTexture* uiComposite,
+        out float invScale, out KernelTexture* tmLut, out KernelTexture* cfLut, out FinalParams fp, out bool foundDlss)
+    {
+        invScale = 0;
+        tmLut = null;
+        cfLut = null;
+        fp = default;
+        foundDlss = false;
+
+        const int first = KernelOffsets.ViewCommands.First, size = KernelOffsets.ViewCommands.ChunkCount + 4 - first;
+        var header = stackalloc byte[size];
+        if (!ModuleInfo.TryRead((nint)ctx + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride + first, size, header))
+            return false;
+        byte* head = *(byte**)header, write = *(byte**)(header + KernelOffsets.ViewCommands.Write - first);
+        var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount - first);
+        if (head == null || write == null || chunks <= 0 || chunks > 4096)
+            return false;
+
+        var pem = PostEffectManager.Instance();
+        var dlss = pem == null ? null : pem->Dlss;
+        var foundTm = false;
+        var afterColorFilter = false;
+        var chunk = head;
+
+        for (var c = 0; c < chunks && chunk != null; c++)
+        {
+            var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
+            var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
+            for (var i = 0; i < end; i++)
+            {
+                var e = chunk + i * KernelOffsets.ViewCommands.EntrySize;
+                var cmd = *(RenderCommandType**)(e + 8);
+                if (*(uint*)e != PostKey || cmd == null)
+                    continue;
+
+                var type = *cmd;
+                if (type == RenderCommandType.Draw)
+                {
+                    var state = CommandLists.DrawState((nint)cmd);
+                    if (state != null)
+                    {
+                        var ps = *(nint*)(state + KernelOffsets.DrawStatePs);
+                        if (ps == tmPs)
+                        {
+                            if (!ReadToneMapState(state, out invScale, out fp.ToneMap0, out fp.ToneMap1, out tmLut))
+                                return false;
+                            foundTm = true;
+                            AddNop((nint)cmd);
+                            continue;
+                        }
+                        if (foundTm && satPs != 0 && ps == satPs)
+                        {
+                            AddNop((nint)cmd);
+                            continue;
+                        }
+                        if (foundTm && cfPs != 0 && ps == cfPs)
+                        {
+                            if (ReadColorFilterState(state, ref fp, out cfLut))
+                                fp.HasColorFilter = 1;
+                            AddNop((nint)cmd);
+                            afterColorFilter = true;
+                            continue;
+                        }
+                    }
+                    if (afterColorFilter)
+                        AddPostNop((nint)cmd);
+                }
+                else if (foundTm && type == RenderCommandType.CopySubresourceRegion)
+                {
+                    var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
+                    var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
+                    if (dst == scene && src == toneMapped)
+                    {
+                        AddNop((nint)cmd);
+                        afterColorFilter = true;
+                    }
+                    else if (afterColorFilter && ((upscaleInput != null && dst == upscaleInput) || dst == uiComposite))
+                    {
+                        AddPostNop((nint)cmd);
+                    }
+                }
+                else if (afterColorFilter && type is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect)
+                {
+                    AddPostNop((nint)cmd);
+                }
+                else if (type == RenderCommandType.Callback && dlss != null)
+                {
+                    var cb = (RenderCommandCallback*)cmd;
+                    if (cb->Argument != null && *(nint*)((byte*)cb->Argument + KernelOffsets.DlssArgOwner) == (nint)dlss)
+                        foundDlss = true;
+                }
+            }
+            if (last)
+                break;
+            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
+        }
+
+        return foundTm && invScale > 0 && float.IsFinite(invScale) && Gpu.HasShaderView(tmLut);
+    }
+
+    private void AddNop(nint cmd)
+    {
+        if (nopCount < nopList.Length)
+            nopList[nopCount++] = cmd;
+    }
+
+    private void AddPostNop(nint cmd)
+    {
+        if (postToneMapNopCount < postToneMapNops.Length)
+            postToneMapNops[postToneMapNopCount++] = cmd;
+    }
+
+    private static bool ReadToneMapState(byte* state, out float invScale, out Vector4 p0, out Vector4 p1, out KernelTexture* lut)
+    {
+        invScale = 0;
+        p0 = p1 = default;
+        lut = null;
+        var cbList = *(nint*)(state + KernelOffsets.DrawStatePsConstants);
+        var resList = *(nint*)(state + KernelOffsets.DrawStatePsResources);
+        if (cbList == 0 || resList == 0)
+            return false;
+        // ToneMapping.shcd: cb0 = cCommonTexParam (1 vec4), cb1 = cToneMapParam (2 vec4), t1 = ToneMapLut
+        var cb0Src = *(nint*)cbList;
+        var cb1Src = *(nint*)(cbList + 16);
+        if (cb0Src == 0 || cb1Src == 0)
+            return false;
+        Vector4 common;
+        var tmParams = stackalloc Vector4[2];
+        if (!ModuleInfo.TryRead(cb0Src, 16, &common) || !ModuleInfo.TryRead(cb1Src, 32, tmParams))
+            return false;
+        invScale = common.Y;
+        p0 = tmParams[0];
+        p1 = tmParams[1];
+        var t0 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntryTexture);
+        var t1 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntrySize + KernelOffsets.ResourceEntryTexture);
+        lut = t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1;
+        return true;
+    }
+
+    private static bool ReadColorFilterState(byte* state, ref FinalParams fp, out KernelTexture* lut)
+    {
+        lut = null;
+        var cbList = *(nint*)(state + KernelOffsets.DrawStatePsConstants);
+        var resList = *(nint*)(state + KernelOffsets.DrawStatePsResources);
+        if (cbList == 0 || resList == 0)
+            return false;
+        // ColorFilter_DarkBlend.shcd: cb0 = cFilter (3 vec4), cb1 = cFilterForDark (3 vec4), cb2 = cLutParam (1 vec4), cb3 = cDarkFilterParam (1 vec4), t1 = sLut
+        var cb0 = *(nint*)cbList;
+        var cb1 = *(nint*)(cbList + 16);
+        var cb2 = *(nint*)(cbList + 32);
+        var cb3 = *(nint*)(cbList + 48);
+        if (cb0 == 0 || cb1 == 0 || cb2 == 0 || cb3 == 0)
+            return false;
+        var m0 = stackalloc Vector4[3];
+        var m1 = stackalloc Vector4[3];
+        Vector4 lp, dp;
+        if (!ModuleInfo.TryRead(cb0, 48, m0) || !ModuleInfo.TryRead(cb1, 48, m1)
+            || !ModuleInfo.TryRead(cb2, 16, &lp) || !ModuleInfo.TryRead(cb3, 16, &dp))
+            return false;
+        fp.Filter0 = m0[0]; fp.Filter1 = m0[1]; fp.Filter2 = m0[2];
+        fp.DarkFilter0 = m1[0]; fp.DarkFilter1 = m1[1]; fp.DarkFilter2 = m1[2];
+        fp.LutParam = lp;
+        fp.DarkParam = dp;
+        var t0 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntryTexture);
+        var t1 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntrySize + KernelOffsets.ResourceEntryTexture);
+        lut = t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1;
+        return Gpu.HasShaderView(lut);
+    }
+
+    private static DecodeParams MakeDecodeParams(uint dstW, uint dstH, uint srcW, uint srcH, KernelTexture* scene, float invScale) => new()
+    {
+        DstW = dstW,
+        DstH = dstH,
+        SrcW = srcW,
+        SrcH = srcH,
+        SrcRegionX = scene->AllocatedWidth > 0 ? (float)srcW / scene->AllocatedWidth : 1f,
+        SrcRegionY = scene->AllocatedHeight > 0 ? (float)srcH / scene->AllocatedHeight : 1f,
+        InvScale = invScale,
+        ExactLoad = dstW == srcW && dstH == srcH ? 1u : 0u,
+    };
+
+    private bool EnsureTargets(uint displayW, uint displayH, uint renderW, uint renderH, bool needLinearInput)
+    {
+        if (hdr == null || hdr->Width != displayW || hdr->Height != displayH)
+        {
+            try
+            {
+                var (tex, srv, uav, rtv) = CreateHdrTexture(displayW, displayH);
+                var next = (HdrTarget*)NativeMemory.AllocZeroed((nuint)sizeof(HdrTarget));
+                *next = new HdrTarget { Texture = tex, Srv = srv, Uav = uav, Rtv = rtv, Width = displayW, Height = displayH };
+                manager.Retirement.Add(ref hdr, HdrTargetObjects, manager.Frame);
+                hdr = next;
+            }
+            catch (Exception e)
+            {
+                Status = $"HDR target failed: {e.Message}";
+                return false;
+            }
+        }
+        if (needLinearInput && (linearInput == null || linearInput->Width != renderW || linearInput->Height != renderH))
+        {
+            try
+            {
+                var (tex, srv, uav) = Gpu.Texture(renderW, renderH, D3D11.FormatR16G16B16A16Float);
+                var next = (DecodeTarget*)NativeMemory.AllocZeroed((nuint)sizeof(DecodeTarget));
+                *next = new DecodeTarget { Texture = tex, Srv = srv, Uav = uav, Width = renderW, Height = renderH };
+                manager.Retirement.Add(ref linearInput, DecodeTargetObjects, manager.Frame);
+                linearInput = next;
+            }
+            catch (Exception e)
+            {
+                Status = $"DLSS linear input failed: {e.Message}";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private float TunableValue(Feature? feature, string name, float fallback)
+    {
+        if (feature == null)
+            return fallback;
+        foreach (var t in manager.Tunables(feature))
+            if (t.Name == name)
+                return manager.Value(feature, t);
+        return fallback;
+    }
+
+    private static (nint Texture, nint Srv, nint Uav, nint Rtv) CreateHdrTexture(uint width, uint height)
+    {
+        const uint bindRenderTarget = 0x20;
+        var device = Gpu.Device();
+        var tex = D3D11.CreateTexture2D(device, width, height, D3D11.FormatR16G16B16A16Float,
+            D3D11.BindShaderResource | D3D11.BindUnorderedAccess | bindRenderTarget, out var hr);
+        if (tex == 0)
+            throw new InvalidOperationException($"HDR texture {width}x{height} (hr 0x{hr:X8})");
+        var srv = D3D11.CreateShaderResourceView(device, tex, out hr);
+        var uav = srv == 0 ? 0 : D3D11.CreateUnorderedAccessView(device, tex, out hr);
+        var rtv = uav == 0 ? 0 : D3D11.CreateRenderTargetView(device, tex, D3D11.FormatR16G16B16A16Float, out hr);
+        if (srv == 0 || uav == 0 || rtv == 0)
+        {
+            D3DCompiler.Release(rtv);
+            D3DCompiler.Release(uav);
+            D3DCompiler.Release(srv);
+            D3DCompiler.Release(tex);
+            throw new InvalidOperationException($"HDR views {width}x{height} (hr 0x{hr:X8})");
+        }
+        return (tex, srv, uav, rtv);
+    }
+
+    // ---- DLSS HDR hooks ----
+
+    private void InstallDlssHooks()
+    {
+        try
+        {
+            if (Plugin.SigScanner.TryScanText(KernelOffsets.Signatures.DlssCreateFeatureCb, out var createAddr)
+                && Plugin.SigScanner.TryScanText(KernelOffsets.Signatures.DlssEvaluateCb, out var evalCbAddr)
+                && *(byte*)(evalCbAddr + DlssEvalCallOffset) == 0xE8)
+            {
+                var rel = *(int*)(evalCbAddr + DlssEvalCallOffset + 1);
+                var ngxEvalAddr = evalCbAddr + DlssEvalCallOffset + 5 + rel;
+                dlssCreateHook = Plugin.Interop.HookFromAddress<DlssCreateDelegate>(createAddr, OnDlssCreateFeature);
+                dlssEvalHook = Plugin.Interop.HookFromAddress<NgxEvalDlssDelegate>(ngxEvalAddr, OnNgxEvalDlss);
+                dlssCreateHook.Enable();
+                dlssEvalHook.Enable();
+                dlssHooked = true;
+            }
+        }
+        catch (Exception e)
+        {
+            log.Warning($"hdrpost: DLSS HDR hooks unavailable ({e.Message})");
+        }
+    }
+
+    private byte OnDlssCreateFeature(nint arg)
+    {
+        if (dlssHdrEnabled && arg != 0)
+        {
+            *(uint*)(arg + 0x14) |= DlssFlagIsHdr | DlssFlagAutoExposure;
+            var ok = dlssCreateHook!.OriginalDisposeSafe(arg);
+            dlssFeatureIsHdr = ok != 0;
+            return ok;
+        }
+        dlssFeatureIsHdr = false;
+        return dlssCreateHook!.OriginalDisposeSafe(arg);
+    }
+
+    private int OnNgxEvalDlss(nint ctx, nint handle, nint parameters, nint evalParams)
+    {
+        var f = dlssEval;
+        if (f.Active != 0 && f.Pipeline != null && f.Scene != null && f.LinearTexture != 0 && f.HdrTexture != 0 && evalParams != 0)
+        {
+            try
+            {
+                RunDecodeOnContext(ctx, f.Pipeline, f.Scene, f.LinearUav, &f.Params);
+                *(nint*)evalParams = f.LinearTexture;
+                *(nint*)(evalParams + 8) = f.HdrTexture;
+            }
+            catch (Exception e)
+            {
+                NativeGuard.Fault("hdrpost", nameof(OnNgxEvalDlss), e);
+            }
+        }
+        return dlssEvalHook!.OriginalDisposeSafe(ctx, handle, parameters, evalParams);
+    }
+
+    private static void TriggerDlssRecreate()
+    {
+        var gc = GraphicsConfig.Instance();
+        if (gc != null && gc->GraphicsRezoUpscaleType == 2)
+            *(uint*)((byte*)gc + KernelOffsets.GameConfigDirtyFlags) |= UpscalerDirtyMask;
+    }
+
+    // ---- render-thread callbacks ----
+
+    [UnmanagedCallersOnly]
+    private static void RunDecode(void* argument)
+    {
+        try
+        {
+            var a = (DecodeArg*)argument;
+            var ctx = RenderHook.D3DContext();
+            if (ctx == 0 || a->Pipeline == null || a->Scene == null || a->DstUav == 0)
+                return;
+            RunDecodeOnContext(ctx, a->Pipeline, a->Scene, a->DstUav, &a->Params);
+        }
+        catch (Exception e)
+        {
+            NativeGuard.Fault("hdrpost", nameof(RunDecode), e);
+        }
+    }
+
+    private static void RunDecodeOnContext(nint ctx, Pipeline* p, KernelTexture* scene, nint dstUav, DecodeParams* dp)
+    {
+        var srv = (nint)scene->D3D11ShaderResourceView;
+        if (srv == 0)
+            return;
+        D3D11State saved;
+        D3D11State.Capture(&saved, ctx);
+        try
+        {
+            D3D11.UpdateSubresource(ctx, p->DecodeCb, dp);
+            D3D11State.SetRenderTarget(ctx, 0);
+            D3D11State.CsSetConstantBuffer(ctx, p->DecodeCb);
+            D3D11Views.CsSetSampler(ctx, 0, p->Sampler);
+            D3D11State.DispatchCompute(ctx, p->DecodeCs, &srv, 1, &dstUav, 1, (dp->DstW + 7) / 8, (dp->DstH + 7) / 8);
+        }
+        finally
+        {
+            D3D11State.Restore(&saved, ctx);
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void RunFinal(void* argument)
+    {
+        try
+        {
+            var a = (FinalArg*)argument;
+            var ctx = RenderHook.D3DContext();
+            var p = a->Pipeline;
+            if (ctx == 0 || p == null || a->HdrSrv == 0 || a->ToneMapLutSrv == 0 || a->UiRtv == 0)
+                return;
+            D3D11State saved;
+            D3D11State.Capture(&saved, ctx);
+            try
+            {
+                D3D11.UpdateSubresource(ctx, p->FinalCb, &a->Params);
+                D3D11State.SetRenderTarget(ctx, a->UiRtv);
+                D3D11State.SetDrawState(ctx, 0, 0, 0, new D3D11.Viewport { Width = a->Width, Height = a->Height, MaxDepth = 1 });
+                D3D11State.SetGraphicsShaders(ctx, p->FinalVs, p->FinalPs);
+                D3D11State.PsSetConstantBuffer(ctx, p->FinalCb);
+                D3D11Views.PsSetSampler(ctx, 0, p->Sampler);
+                var srvs = stackalloc nint[5] { a->HdrSrv, a->ToneMapLutSrv, a->ColorFilterLutSrv, a->BloomSrv, a->GlareSrv };
+                D3D11State.PsSetShaderResources(ctx, 5, srvs);
+                D3D11.Draw(ctx, 3, 0);
+            }
+            finally
+            {
+                D3D11State.Restore(&saved, ctx);
+            }
+        }
+        catch (Exception e)
+        {
+            NativeGuard.Fault("hdrpost", nameof(RunFinal), e);
+        }
+    }
+
+    // ---- shader build & dispose ----
+
+    private void StartBuild()
+    {
+        if (!Gpu.Ready)
+            return;
+        var device = Gpu.Device();
+        var path = System.IO.Path.Combine(manager.ShaderDirectory, ShaderFile);
+        string source;
+        try
+        {
+            source = System.IO.File.ReadAllText(path);
+        }
+        catch (Exception e)
+        {
+            Status = $"shader read failed: {e.Message}";
+            log.Error($"hdrpost: {Status}");
+            return;
+        }
+        build.Start(device, () =>
+        {
+            var decodeStage = new ShaderBuilder(device, source, path, [("HDR_PASS", "1")], 0);
+            var finalStage = new ShaderBuilder(device, source, path, [("HDR_PASS", "2")], 0);
+            var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
+            try
+            {
+                p->DecodeCs = decodeStage.Compute("CSDecode");
+                p->FinalVs = finalStage.Vertex("VSCopy");
+                p->FinalPs = finalStage.Pixel("PSFinal");
+                p->DecodeCb = decodeStage.ConstantBuffer((uint)sizeof(DecodeParams));
+                p->FinalCb = finalStage.ConstantBuffer((uint)sizeof(FinalParams));
+                p->Sampler = finalStage.LinearClampSampler();
+                return (nint)p;
+            }
+            catch
+            {
+                GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
+                throw;
+            }
+        }, ptr => GpuRetirement.ReleaseBlock(ptr, PipelineObjects));
+    }
+
+    public void Dispose()
+    {
+        dlssEval.Active = 0;
+        var wasHdr = dlssHdrEnabled;
+        dlssHdrEnabled = false;
+        dlssCreateHook?.Dispose();
+        dlssEvalHook?.Dispose();
+        if (wasHdr)
+            TriggerDlssRecreate();
+        build.Dispose();
+        manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);
+        manager.Retirement.Add(ref hdr, HdrTargetObjects, manager.Frame);
+        manager.Retirement.Add(ref linearInput, DecodeTargetObjects, manager.Frame);
+        uiRtv.Retire(manager);
+    }
+}

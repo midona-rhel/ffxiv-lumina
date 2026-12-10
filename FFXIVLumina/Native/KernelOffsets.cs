@@ -198,6 +198,12 @@ internal static class KernelOffsets
             "48 83 EC 28 80 B9 B2 17 00 00 00 74 ?? 45 33 D2 44 8B CA 41 83 E1 14";
         // Dlss UpdateSettings: mov qword ptr [rdi+0C4h], <preset>; mov [rdi+0C0h], ebp
         public const string DlssPreset = "48 C7 87 C4 00 00 00 ?? 00 00 00 89 AF C0 00 00 00";
+        // Dlss::CreateFeatureCallback: sets NGX params (flags at arg+0x14) and calls NVSDK_NGX_D3D11_CreateFeature
+        public const string DlssCreateFeatureCb =
+            "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B 59 20 4C 8B F1 48 8B 05 ?? ?? ?? ?? 44 8B 01 48 8B BB 58 01 00 00";
+        // Dlss::EvaluateCallback: resolves NGX_D3D11_EVALUATE_DLSS_EXT via call rel32 at +0x168
+        public const string DlssEvaluateCb =
+            "40 55 53 48 8D AC 24 58 FF FF FF 48 81 EC A8 01 00 00 48 8B 05 ?? ?? ?? ?? 48 8B D9 80 78 54 02";
         // Render::Camera::FillConstants (vtable slot 6): applies camera projection jitter into g_CameraParameter
         public const string FillCameraConstants =
             "40 55 57 48 8D AC 24 68 FE FF FF 48 81 EC 98 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 D0 00 00 00 48 8B 01 48 8B F9 48 89 9C 24 B8 02 00 00 FF 50 38";

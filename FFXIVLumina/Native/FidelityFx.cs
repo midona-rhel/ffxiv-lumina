@@ -18,7 +18,8 @@ internal static unsafe partial class FidelityFx
     public const ulong DescCreateBackendDx12 = 0x2, DescCreateUpscale = 0x10000, DescDispatchUpscale = 0x10001;
 
     // FfxApiCreateContextUpscaleFlags
-    public const uint CreateDepthInverted = 8, CreateDepthInfinite = 16, CreateDynamicResolution = 64;
+    public const uint CreateHighDynamicRange = 1, CreateDepthInverted = 8, CreateDepthInfinite = 16,
+        CreateAutoExposure = 32, CreateDynamicResolution = 64;
 
     // FfxApiSurfaceFormat
     public const uint FormatRgba16F = 4, FormatRgba8Unorm = 10, FormatBgra8Unorm = 14, FormatRgb10A2Unorm = 17, FormatRg16F = 18, FormatR32F = 28;
