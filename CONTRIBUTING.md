@@ -45,8 +45,8 @@ docs/features/          what each feature is meant to do, and its status
   - optional `Update` (main thread, every frame) and `Record` (inside the main view's recording).
 - **Adding render work.** Lumina doesn't hook D3D11 calls. It inserts its work into the game's own render command lists as callbacks at chosen sort keys (`RenderHook.PushCallback`). The render thread then runs them in order with the game's draws.
 - **Replacing a game shader.** The pixel shader object inside the game's shader package is swapped (`Shaders/ShaderReplacer`), so the game's draws, targets and states stay untouched.
-- **Frame data.** During main-view recording, read camera transforms from `Host.PerspectiveCamera` and render dimensions from `Host.Geometry`. Camera uploads and auxiliary views run at different points and use their own transforms.
-- **Single pixel shaders.** Use `AddPixelShader` to register the shader and let Core own its native handle.
+- **Frame data & render targets.** During main-view recording, read camera transforms from `Host.PerspectiveCamera`, render/display dimensions and velocity scaling from `Host.Geometry`, and shared game render targets from `Host.Targets`. Camera uploads and auxiliary views run at different points and use their own transforms.
+- **Single pixel shaders & GPU retirement.** Use `AddPixelShader` / `AddShaders` to let Core own shaders, and route all released GPU objects through `Host.Retirement` (or `Feature.Retire`) rather than private release lists or `Thread.Sleep` in `Dispose`.
 - **Tunables.** They live in the shader source as `#define NAME value // [min, max] Display label | Help text` lines. `// ## Section` starts a group. Use a short sentence-case label and a tooltip describing what changes on screen. Put units in the label. The define name stays the configuration key and the source value is the default.
 - **Shader builds.** Shaders build on a background thread (`Core/PipelineBuild`). A feature draws nothing, or leaves the game's own version in place, until its shaders are ready.
 - **Reading game state.** Use `Core/GameEnvironment` (weather, wind, transitions, lights). Don't read game memory in each feature.

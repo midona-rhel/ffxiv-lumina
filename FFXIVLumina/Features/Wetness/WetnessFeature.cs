@@ -353,17 +353,18 @@ internal sealed unsafe class WetnessFeature : Feature
             return;
         }
         var rtm = RenderTargetManager.Instance();
+        var rt = Host.Targets;
         if (rtm == null)
         {
             state = "waiting for the render targets";
             return;
         }
-        var g0 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
-        var g1 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G1);
-        var g2 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G2);
-        var g3 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G3);
+        var g0 = rt.G0;
+        var g1 = rt.G1;
+        var g2 = rt.G2;
+        var g3 = rt.G3;
         var position = rtm->ViewPosition;
-        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        var scene = rt.SceneColor;
         if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g3) || !Gpu.HasShaderView(position) || Rtv(g0) == 0 || Rtv(g1) == 0
             || Rtv(g2) == 0 || D3D(g0) == 0 || D3D(g1) == 0 || D3D(g2) == 0)
         {
@@ -389,9 +390,8 @@ internal sealed unsafe class WetnessFeature : Feature
         var (w, h) = Host.Geometry.RenderSizeFor(g0);
         if (w == 0 || h == 0)
             return;
-        var manager3d = Manager.Instance();
-        var camera = manager3d == null ? null : manager3d->MainCamera;
-        if (camera == null || camera->IsOrtho)
+        var camera = Host.PerspectiveCamera;
+        if (camera == null)
         {
             state = "no perspective main camera";
             return;
@@ -423,18 +423,13 @@ internal sealed unsafe class WetnessFeature : Feature
             }
         }
 
-        var view = *(Matrix4x4*)&camera->ViewMatrix;
-        var proj = (float*)&camera->ProjectionMatrix2;
-        var m22 = MathF.Abs(proj[5]);
+        var view = camera.ViewMatrix;
+        var m22 = MathF.Abs(camera.ProjectionMatrix.M22);
         var pixelPerDepth = m22 > 1e-4f ? 2f / (m22 * h) : 0.001f;
 
         // the blob map's window: the camera's cell, snapped to MapSnap so the map moves in steps; its old cells are
         // cleared by the update pass (Origin.zw = where it was), spreading waits while it moves
-        var row0 = new Vector3(view.M11, view.M12, view.M13);
-        var row1 = new Vector3(view.M21, view.M22, view.M23);
-        var row2 = new Vector3(view.M31, view.M32, view.M33);
-        var t = new Vector3(view.M41, view.M42, view.M43);
-        float camX = -Vector3.Dot(t, row0), camZ = -Vector3.Dot(t, row2);
+        float camX = camera.Position.X, camZ = camera.Position.Z;
         int ox = FloorDiv((int)MathF.Floor(camX / MapCell), MapSnap) * MapSnap - MapSize / 2 + MapSnap / 2;
         int oz = FloorDiv((int)MathF.Floor(camZ / MapCell), MapSnap) * MapSnap - MapSize / 2 + MapSnap / 2;
         var clear = mapFresh;

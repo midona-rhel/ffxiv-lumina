@@ -250,10 +250,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         jitterApplied = false;
 
         // Validate renderer state, shaders, and required render targets
-        var rtm = RenderTargetManager.Instance();
-        var device = Device.Instance();
-        var camera = MainCamera();
-        if (rtm == null || device == null || !Gpu.Ready || camera == null)
+        var rt = host.Targets;
+        var camera = host.PerspectiveCamera;
+        if (!rt.Ready || !Gpu.Ready || camera == null)
         {
             state = State.WaitingForRenderer;
             return;
@@ -273,10 +272,10 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             return;
         }
 
-        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ToneMapped);
-        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
-        var velocity = rtm->Velocity;
-        var display = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UiComposite);
+        var color = rt.ToneMapped;
+        var depth = rt.DepthCopy;
+        var velocity = rt.Velocity;
+        var display = rt.UiComposite;
         if (!Gpu.HasShaderView(color) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(velocity) || display == null || D3D(display) == 0)
         {
             state = State.WaitingForRenderer;
@@ -304,9 +303,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         }
 
         // Build or rebuild the D3D12 FSR context whenever display size, format, depth flags, or FSR version changes
-        var proj = (float*)&camera->ProjectionMatrix2;
+        var proj = camera.ProjectionMatrix;
         var flags = Native.FidelityFx.CreateDepthInverted | Native.FidelityFx.CreateDynamicResolution
-            | (proj[10] == 0 ? Native.FidelityFx.CreateDepthInfinite : 0);
+            | (proj.M33 == 0 ? Native.FidelityFx.CreateDepthInfinite : 0);
         var fsr3 = PreferFsr3;
         var want = (W: displayW, H: displayH, Format: outputFormat, Flags: flags, Fsr3Only: fsr3);
         if (block != null && (block->Pass->DisplayWidth, block->Pass->DisplayHeight, block->OutputFormat, block->Flags, block->Fsr3Only != 0) != want)
@@ -358,11 +357,11 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         startingFrames = 0;
 
         // Package dispatch parameters and push our render-thread callback into the main-view command list
-        jitter = (proj[8] / proj[11] * renderW * 0.5f, -proj[9] / proj[11] * renderH * 0.5f);
+        jitter = (proj.M31 / proj.M34 * renderW * 0.5f, -proj.M32 / proj.M34 * renderH * 0.5f);
         var now = Stopwatch.GetTimestamp();
         var dt = lastRecordTimestamp == 0 ? 16.7f : (float)((now - lastRecordTimestamp) * 1000.0 / Stopwatch.Frequency);
         lastRecordTimestamp = now;
-        float m33 = proj[10], m34 = proj[11], m43 = proj[14];
+        float m33 = proj.M33, m34 = proj.M34, m43 = proj.M43;
         var near = MathF.Abs(m43 / (m34 - m33));
         var far = m33 == 0 ? 1e6f : MathF.Abs(m43 / m33);
 
@@ -394,7 +393,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
                 Sharpness = sharpness,
                 CameraNear = near,
                 CameraFar = far,
-                CameraFovAngleVertical = 2 * MathF.Atan(1 / proj[5]),
+                CameraFovAngleVertical = 2 * MathF.Atan(1 / proj.M22),
                 ViewSpaceToMetersFactor = 1,
             },
         };
@@ -405,8 +404,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         }
 
         // Move our callback right before native AA/upscaling and record the fallback commands to skip on success
-        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var scratch = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UpscaleInput);
+        var scene = rt.SceneColor;
+        var scratch = rt.UpscaleInput;
         if (!PlaceCapture((Context*)context, scene, color, scratch, display, renderW < displayW || renderH < displayH))
         {
             state = State.NoUpscalePass;

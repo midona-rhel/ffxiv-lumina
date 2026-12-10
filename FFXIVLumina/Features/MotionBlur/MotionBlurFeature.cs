@@ -214,17 +214,16 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var pipeline = program.Current;
         if (pipeline == null)
             return;
-        var rtm = RenderTargetManager.Instance();
-        var device = Device.Instance();
-        if (rtm == null || device == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
         }
-        var velocity = rtm->Velocity;
-        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
-        var g3 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G3);
-        var display = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UiComposite);
+        var velocity = rt.Velocity;
+        var depth = rt.DepthCopy;
+        var g3 = rt.G3;
+        var display = rt.UiComposite;
         if (!Gpu.HasShaderView(velocity) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(g3) || display == null || display->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";

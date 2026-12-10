@@ -77,7 +77,7 @@ internal sealed unsafe class WaterFeature : Feature
         gbuffer = new ShaderReplacer(manager, "water G-buffer", "shader/sm5/shpk/water.shpk", 4, "Water/water_gbuffer.hlsl",
                                      data, chat, log);
         waves = new WavesPart(manager, data, log, Tunable);
-        parts = [waves, new CausticsPart(log)];
+        parts = [waves, new CausticsPart(manager, log)];
     }
 
     public override string Id => "water";
@@ -155,7 +155,7 @@ internal sealed unsafe class WaterFeature : Feature
             if (ImGui.SliderInt("Fetch direction", ref direction, 0, ZoneMap.Directions - 1))
                 set("zonemap", (6 + direction).ToString(CultureInfo.InvariantCulture));
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Which way the open-water distance is measured, in 22.5 degree steps from east toward south.");
+                ImGui.SetTooltip("Changes which direction the open-water fetch distance is shown for.");
         }
         ImGui.TextDisabled(maps.PictureError is { } error ? $"{maps.State}; picture: {error}" : maps.State);
         if (maps.PictureWrap is { } picture)

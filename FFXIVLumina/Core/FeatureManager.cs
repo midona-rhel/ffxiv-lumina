@@ -71,6 +71,9 @@ internal sealed class FeatureManager : IDisposable
     /// <summary>Render dimensions and velocity scaling for this main-view recording.</summary>
     public FrameGeometry Geometry => recordGeometry ??= FrameGeometry.Read();
 
+    /// <summary>Typed accessors for the game's shared render targets.</summary>
+    public FrameTargets Targets => FrameTargets.Current;
+
     /// <summary>GPU time per stage and per feature range (debug bridge /perf, the window).</summary>
     public GpuProfiler Profiler { get; } = new();
 

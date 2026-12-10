@@ -504,15 +504,14 @@ internal sealed unsafe class WavesPart : WaterPart
     {
         if (pipeline == null || targets == null)
             return;
-        var renderManager = Manager.Instance();
-        var camera = renderManager == null ? null : renderManager->MainCamera;
+        var camera = manager.PerspectiveCamera;
         var rtm = RenderTargetManager.Instance();
-        if (camera == null || camera->IsOrtho || rtm == null)
+        if (camera == null || rtm == null)
         {
             drawState = "no perspective main camera";
             return;
         }
-        var proj = (float*)&camera->ProjectionMatrix2;
+        var proj = camera.ProjectionMatrix;
         var (rw, rh) = manager.Geometry.RenderSize;
         if (rh == 0)
             return;
@@ -592,8 +591,8 @@ internal sealed unsafe class WavesPart : WaterPart
             Layer0 = layer[0], Layer1 = layer[1], Layer2 = layer[2], Layer3 = layer[3],
             Spectrum0 = spectrum[0], Spectrum1 = spectrum[1], Spectrum2 = spectrum[2], Spectrum3 = spectrum[3],
             Wind = new Vector4(dir.X, dir.Y, spectrumWind, (float)time),
-            Tess = new Vector4(proj[5] * rh * 0.5f, TessPixels, MaxTessFactor, margin),
-            Frustum = new Vector4(proj[0], proj[5], 0, height),
+            Tess = new Vector4(proj.M22 * rh * 0.5f, TessPixels, MaxTessFactor, margin),
+            Frustum = new Vector4(proj.M11, proj.M22, 0, height),
             Time = new Vector4((float)(2 * Math.PI / LoopSeconds), (float)LoopSeconds, MaterialReference, 1),
             Screen = new Vector4(rw, rh, UnitsPerYard, Gravity),
             Rot0 = new Vector4(Cos(0), Sin(0), Cos(1), Sin(1)),

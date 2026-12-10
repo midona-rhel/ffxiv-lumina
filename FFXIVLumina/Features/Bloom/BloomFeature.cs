@@ -198,7 +198,7 @@ internal sealed unsafe class BloomFeature : Feature
             ImGui.EndCombo();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Vanilla matches the game's emissive glare; Cinematic adds soft lens glow; Custom unlocks the sliders below.");
+            ImGui.SetTooltip("Chooses between Vanilla glare, Cinematic lens glow, or Custom sliders.");
     }
 
     public override string? SetSetting(string name, string value)
@@ -283,15 +283,13 @@ internal sealed unsafe class BloomFeature : Feature
 
     private bool Prepare(ref Arg arg)
     {
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
-        if (color == null)
-            color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        var color = rt.StageDOrSceneColor;
         if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
@@ -336,11 +334,11 @@ internal sealed unsafe class BloomFeature : Feature
         return true;
     }
 
-    private static nint* RecordGlareSource(nint context)
+    private nint* RecordGlareSource(nint context)
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var a = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.GlareSourceA);
-        var b = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.GlareSourceB);
+        var rt = Host.Targets;
+        var a = rt.GlareSourceA;
+        var b = rt.GlareSourceB;
         var kernel = (Context*)context;
         kernel->SortKey = GlareDrawKey;
         var source = (nint*)kernel->AllocateCommand((ulong)sizeof(nint));
