@@ -24,8 +24,8 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private const uint PostKey = 0xCDFFFFFF;
     private const uint DecodeKey = 0xCE000000;
     private const uint FinalKey = 0xCE000001;
-    private const uint DlssFlagIsHdr = 1;
-    private const uint DlssFlagAutoExposure = 32;
+    private const uint DlssFlagIsHdr = 1 << 0;
+    private const uint DlssFlagAutoExposure = 1 << 6;
     private const uint UpscalerDirtyMask = 0x0A;
     private const int DlssEvalCallOffset = 0x168;
 
