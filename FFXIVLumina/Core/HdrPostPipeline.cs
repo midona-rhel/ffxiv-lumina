@@ -101,7 +101,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         public Vector4 LetterBoxViewport, LetterBox;
         public Vector2 RenderRegion;
         public uint GamePost;
-        public uint Pad;
+        public uint SceneAlpha;   // 1: the output's alpha is the scene's, as the game's tone map passes it on
     }
 
     private const uint GamePostChromaticAberration = 1, GamePostLetterBox = 2;
@@ -120,7 +120,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private struct FinalArg
     {
         public Pipeline* Pipeline;
-        public KernelTexture* ToneMapLut, ColorFilterLut, Target;
+        public KernelTexture* ToneMapLut, ColorFilterLut, Target, Scene;
         public nint HdrSrv, BloomSrv, GlareSrv, TargetRtv, TargetTexture;
         public uint Width, Height;
         public FinalParams Params;
@@ -520,8 +520,13 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         if (bloomFeature is { Enabled: true })
             bloomFlags |= ((uint)manager.DebugMode(bloomFeature, "BLOOM_DEBUG") & 3u) << 2;
         p.BloomFlags = bloomFlags;
+        // The game's tone map, saturate and colour filter pass the scene's alpha on, and its AA reads it (TSCMAA's edge
+        // detection weights edges by (1 - alpha)^2): with alpha 1 it finds no edges and the camera jitter stays.
         if (keepGamePost)
+        {
             p.GamePost = 0;
+            p.SceneAlpha = 1;
+        }
 
         *finalArg = new FinalArg
         {
@@ -529,6 +534,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             ToneMapLut = frameToneMapLut,
             ColorFilterLut = frameColorFilterLut,
             Target = target,
+            Scene = frameScene,
             HdrSrv = hdr->Srv,
             BloomSrv = frameBloomSrv,
             GlareSrv = frameGlareSrv,
@@ -1159,8 +1165,9 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
                 D3D11State.SetGraphicsShaders(ctx, p->FinalVs, p->FinalPs);
                 D3D11State.PsSetConstantBuffer(ctx, p->FinalCb);
                 D3D11Views.PsSetSampler(ctx, 0, p->Sampler);
-                var srvs = stackalloc nint[5] { a->HdrSrv, tmLutSrv, cfLutSrv, a->BloomSrv, a->GlareSrv };
-                D3D11State.PsSetShaderResources(ctx, 5, srvs);
+                var sceneSrv = a->Params.SceneAlpha != 0 ? (nint)a->Scene->D3D11ShaderResourceView : 0;
+                var srvs = stackalloc nint[6] { a->HdrSrv, tmLutSrv, cfLutSrv, a->BloomSrv, a->GlareSrv, sceneSrv };
+                D3D11State.PsSetShaderResources(ctx, 6, srvs);
                 D3D11.Draw(ctx, 3, 0);
             }
             finally

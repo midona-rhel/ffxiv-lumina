@@ -46,6 +46,7 @@ Texture2D<float4> tToneMapLut : register(t1);     // ToneMapLut.shcd 1024x1 gain
 Texture2D<float4> tColorFilterLut : register(t2); // ColorFilter_DarkBlend.shcd 1D curve LUT
 Texture2D<float4> tBloom : register(t3);          // Lumina display-res linear HDR bloom pyramid top (half size)
 Texture2D<float4> tGlare : register(t4);          // Lumina material glare pyramid top (sqrt(linear) * k, half size)
+Texture2D<float4> tSceneAlpha : register(t5);     // the game's scene colour, for its alpha (bound when SceneAlpha is set)
 SamplerState sLinear : register(s0);
 
 cbuffer FinalParams : register(b0)
@@ -71,6 +72,7 @@ cbuffer FinalParams : register(b0)
     float4 cLetterBox;         // cLetterBoxParam
     float2 RenderRegion;     // the game's texture coordinates at the far edge (render size / allocated size)
     uint GamePost;           // bit 0: chromatic aberration; bit 1: letterbox
+    uint SceneAlpha;         // 1: output the scene's alpha, as the game's tone map passes it on to its AA
 };
 
 float3 Shoulder(float3 x)
@@ -221,20 +223,22 @@ float3 LetterBox(float3 c, float2 uv)
 
 float4 PSFinal(float4 position : SV_Position) : SV_Target
 {
+    // The game's AA weights edges by (1 - alpha)^2: alpha 1 would turn it off.
+    float alpha = SceneAlpha != 0 ? saturate(tSceneAlpha.Load(int3(int2(position.xy), 0)).a) : 1.0;
     float3 x = SceneLinear(position.xy, true);
     if (TonemapDebug != 0)
     {
         // TM_DEBUG 1: the exposed image without the shoulder; 2: red where the exposed image is above 1.
         float3 exposed = x * Exposure();
         if (TonemapDebug == 1)
-            return float4(saturate(sqrt(exposed)), 1.0);
+            return float4(saturate(sqrt(exposed)), alpha);
         if (max(exposed.r, max(exposed.g, exposed.b)) > 1.0)
-            return float4(1.0, 0.0, 0.0, 1.0);
+            return float4(1.0, 0.0, 0.0, alpha);
     }
 
     float3 c = Graded(x);
     if (GamePost == 0)
-        return float4(c, 1.0);
+        return float4(c, alpha);
 
     // The game runs these at render size before upscaling; here they run on the display image, at the same place.
     float hw, hh;
@@ -244,7 +248,7 @@ float4 PSFinal(float4 position : SV_Position) : SV_Target
         c = ChromaticAberration(c, display * RenderRegion, float2(hw, hh) / RenderRegion);
     if ((GamePost & 2u) != 0)
         c = LetterBox(c, display * cLetterBoxViewport.xy);
-    return float4(c, 1.0);
+    return float4(c, alpha);
 }
 
 #endif
