@@ -16,6 +16,8 @@ namespace FFXIVLumina.Core;
 /// Unified display-resolution linear HDR post-processing pipeline (#67 + #70).
 /// Owns a display-resolution RGBA16F linear HDR surface and runs:
 ///   Scene HDR (RTM+0x68) -> Upscaling (FSR 3.1/4 or DLSS IsHDR=1) or Decode -> Motion Blur (HDR) -> Bloom/Glare (HDR) -> Tone Map + Saturate + ColorFilter -> UiComposite (RTM+0x4E0).
+/// Without an upscaler, at full render size, the tone map writes ToneMapped (RTM+0x258) instead, and the game's own
+/// passes after its colour filter (chromatic aberration, letterbox, AA, the copy to UiComposite, vignette) run after it.
 /// When Lumina's master switch is off, all hooks and Stage D intercepts step out so the game runs vanilla.
 /// </summary>
 internal sealed unsafe class HdrPostPipeline : IDisposable
@@ -24,13 +26,16 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private const uint PostKey = 0xCDFFFFFF;
     private const uint ArmDlssKey = 0xCDFFFFFE;
     private const uint DecodeKey = 0xCE000000;
-    /// <summary>Stage E: after SetTarget (0xCE000000), before the UI draws (0xCE000002).</summary>
-    public const uint StageEKey = 0xCE000001;
+    /// <summary>Stage E: after the game's stage E binder (same key, recorded first), before the UI draws (0xCE000002).</summary>
+    public const uint StageEKey = 0xCE000000;
 
     /// <summary>The owner of this pipeline's own passes in the timings (not a feature id).</summary>
     public const string ProfilerOwner = "hdrpost";
     private static readonly string[] StageEOwners = { "motionblur", "bloom" };   // by StageEPass
     private const uint FinalKey = StageEKey;
+    /// <summary>The game's passes after its colour filter, then its stage E binder, when they run after the tone map.</summary>
+    private const uint GamePostKey = 0xCE000001;
+    private const int MaxGamePost = 48, MaxGameBinder = 4;
     private const uint DlssFlagIsHdr = 1 << 0;
     private const uint DlssFlagAutoExposure = 1 << 6;
     private const uint UpscalerDirtyMask = 0x0A;
@@ -41,7 +46,8 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     /// <summary>The HDR passes that run in stage E, in the order they run.</summary>
     public enum StageEPass { MotionBlur, Bloom }
 
-    private static readonly string[] StageDShaders = ["ToneMapping.shcd", "Saturate.shcd", "ColorFilter_DarkBlend.shcd"];
+    private static readonly string[] StageDShaders = ["ToneMapping.shcd", "Saturate.shcd", "ColorFilter_DarkBlend.shcd",
+        "ChromaticAberration.shcd", "LetterBox.shcd", "Vignetting.shcd"];
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pipeline
@@ -88,7 +94,17 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         public uint TonemapOn, TonemapDebug, HasColorFilter;
         public float BloomStrength, GlareStrength, InvScale;
         public uint BloomFlags;
+        // The game's chromatic aberration (ChromaticAberration.shcd: cb0, then cb1 = a float2x3 UV transform per
+        // colour, one row a register) and letterbox (LetterBox.shcd: cDynamicViewportResolutionParam[0], cLetterBoxParam).
+        public Vector4 CaDistance, CaDonut0, CaDonut1;
+        public Vector4 CaTransform0, CaTransform1, CaTransform2, CaTransform3, CaTransform4, CaTransform5;
+        public Vector4 LetterBoxViewport, LetterBox;
+        public Vector2 RenderRegion;
+        public uint GamePost;
+        public uint Pad;
     }
+
+    private const uint GamePostChromaticAberration = 1, GamePostLetterBox = 2;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct DecodeArg
@@ -104,8 +120,8 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private struct FinalArg
     {
         public Pipeline* Pipeline;
-        public KernelTexture* ToneMapLut, ColorFilterLut, UiComposite;
-        public nint HdrSrv, BloomSrv, GlareSrv, UiRtv, UiTexture;
+        public KernelTexture* ToneMapLut, ColorFilterLut, Target;
+        public nint HdrSrv, BloomSrv, GlareSrv, TargetRtv, TargetTexture;
         public uint Width, Height;
         public FinalParams Params;
     }
@@ -128,7 +144,8 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private Pipeline* pipeline;
     private HdrTarget* hdr;
     private DecodeTarget* linearInput;
-    private CachedRtv uiRtv;
+    private CachedRtv uiRtv, toneMappedRtv;
+    private readonly DrawConstants gameConstants = new();   // the chromatic aberration and letterbox draws' constants
     private Hook<DlssCreateDelegate>? dlssCreateHook;
     private Hook<NgxEvalDlssDelegate>? dlssEvalHook;
     private volatile bool dlssHdrEnabled;
@@ -142,10 +159,10 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private Feature? tonemapFeature, bloomFeature;
     private (uint W, uint H, int Mode) statusKey;
     private int cachedShaderGen = -1;
-    private nint cachedTmPs, cachedSatPs, cachedCfPs;
+    private nint cachedTmPs, cachedSatPs, cachedCfPs, cachedCaPs, cachedLbPs, cachedVigPs;
     private int stageDMissFrames;
-    private nint lastUiTex;
-    private uint lastUiFormat;
+    private nint lastUiTex, lastToneMappedTex;
+    private uint lastUiFormat, lastToneMappedFormat;
 
     // Render-thread CPU timings (Stopwatch ticks, written on RT when /perf is enabled, consumed on main thread)
     private static volatile bool rtProfiling;
@@ -182,8 +199,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private KernelTexture* frameScene;
     private KernelTexture* frameToneMapLut;
     private KernelTexture* frameColorFilterLut;
-    private KernelTexture* frameUiComposite;
-    private nint frameUiTexture;
+    private KernelTexture* frameUiComposite, frameToneMapped;
     private FinalParams frameFinal;
     private uint frameRenderW, frameRenderH, frameDisplayW, frameDisplayH;
     private nint frameBloomSrv, frameGlareSrv;
@@ -192,6 +208,17 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private int nopCount;
     private nint[] postToneMapNops = new nint[32];
     private int postToneMapNopCount;
+    private nint sceneCopyNop;
+    // The game's commands that can move to GamePostKey, in record order: every one after the colour filter in stage D,
+    // and its stage E binder, which binds UiComposite with the scene depth that the world-space UI draws test against.
+    // Commands, not entries: the FSR upscaler moves entries between Prepare and Finish.
+    private readonly nint[] gamePost = new nint[MaxGamePost], gameBinder = new nint[MaxGameBinder];
+    private int gamePostCount, gameBinderCount, gamePostWorkEnd, vignetteFrom;
+    private bool gamePostOverflow;
+    // The entries found for them in Finish: their slots in record order, and their contents in the order they run.
+    private readonly nint[] moveSlots = new nint[MaxGamePost + MaxGameBinder];
+    private readonly Int128[] moveEntries = new Int128[MaxGamePost + MaxGameBinder];
+    private int moveCount;
 
     public HdrPostPipeline(FeatureManager manager, IPluginLog log)
     {
@@ -281,8 +308,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         DlssInFrame = false;
         frameBloomSrv = frameGlareSrv = 0;
         frameBloomIsolate = false;
-        nopCount = 0;
-        postToneMapNopCount = 0;
+        ClearStageDScan();
         Array.Clear(stageE);
 
         if (!manager.LuminaOn || pipeline == null)
@@ -316,12 +342,15 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         var shaderGen = ShcdShaders.Generation;
         if (shaderGen != cachedShaderGen || cachedTmPs == 0 || cachedSatPs == 0 || cachedCfPs == 0)
         {
-            cachedTmPs = cachedSatPs = cachedCfPs = 0;
+            cachedTmPs = cachedSatPs = cachedCfPs = cachedCaPs = cachedLbPs = cachedVigPs = 0;
             foreach (var (path, shader) in ShcdShaders.Find(StageDShaders))
             {
                 if (path.EndsWith("ToneMapping.shcd", StringComparison.OrdinalIgnoreCase)) cachedTmPs = shader;
                 else if (path.EndsWith("Saturate.shcd", StringComparison.OrdinalIgnoreCase)) cachedSatPs = shader;
                 else if (path.EndsWith("ColorFilter_DarkBlend.shcd", StringComparison.OrdinalIgnoreCase)) cachedCfPs = shader;
+                else if (path.EndsWith("ChromaticAberration.shcd", StringComparison.OrdinalIgnoreCase)) cachedCaPs = shader;
+                else if (path.EndsWith("LetterBox.shcd", StringComparison.OrdinalIgnoreCase)) cachedLbPs = shader;
+                else if (path.EndsWith("Vignetting.shcd", StringComparison.OrdinalIgnoreCase)) cachedVigPs = shader;
             }
             cachedShaderGen = ShcdShaders.Generation;
         }
@@ -332,7 +361,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         }
 
         // Walk 0xCDFFFFFF to capture ToneMapping / ColorFilter constants + LUTs and identify commands to suppress
-        if (!InspectStageD((Context*)context, cachedTmPs, cachedSatPs, cachedCfPs, scene, toneMapped, upscaleInput, uiComposite,
+        if (!InspectStageD((Context*)context, scene, toneMapped, upscaleInput, uiComposite,
                 out var invScale, out var tmLut, out var cfLut, out var finalParams, out var foundDlss))
         {
             // The game can reload its tone map shader without a change Lumina hears about: look it up again about once a second.
@@ -353,13 +382,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
 
         if (!EnsureTargets(displayW, displayH, renderW, renderH, foundDlss))
             return;
-        var uiTex = (nint)uiComposite->D3D11Texture2D;
-        if (uiTex != lastUiTex)
-        {
-            lastUiTex = uiTex;
-            lastUiFormat = D3D11.GetDesc(uiTex).Format;
-        }
-        if (!uiRtv.Ensure(manager, uiTex, lastUiFormat))
+        if (!EnsureRtv(ref uiRtv, uiComposite, ref lastUiTex, ref lastUiFormat))
         {
             SetStatus("UiComposite RTV unavailable");
             return;
@@ -370,7 +393,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         frameToneMapLut = tmLut;
         frameColorFilterLut = cfLut;
         frameUiComposite = uiComposite;
-        frameUiTexture = uiTex;
+        frameToneMapped = toneMapped;
         frameFinal = finalParams;
         frameRenderW = renderW;
         frameRenderH = renderH;
@@ -414,6 +437,18 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             SetStatus("could not record (command memory)");
             return;
         }
+
+        // The game's passes after its colour filter still belong in the frame, after the tone map:
+        // - Without an upscaler, at full render size, all of them (chromatic aberration, letterbox, AA, the copy to
+        //   UiComposite, vignette): the tone map writes where the colour filter wrote.
+        // - Otherwise the vignette, which the game draws into UiComposite after upscaling. The final pass applies the
+        //   chromatic aberration and letterbox itself, with the game's values.
+        var keepGamePost = !DlssInFrame && !UpscalerWroteHdr && frameRenderW == frameDisplayW && frameRenderH == frameDisplayH
+            && FindGamePost(ctx, 0)
+            && EnsureRtv(ref toneMappedRtv, frameToneMapped, ref lastToneMappedTex, ref lastToneMappedFormat);
+        if (!keepGamePost)
+            FindGamePost(ctx, vignetteFrom);
+        var target = keepGamePost ? frameToneMapped : frameUiComposite;
 
         if (DlssInFrame)
         {
@@ -476,52 +511,140 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         p.BloomStrength = TunableValue(bloomFeature, "BLOOM_STRENGTH", 0.15f);
         p.GlareStrength = TunableValue(bloomFeature, "BLOOM_GLARE_STRENGTH", 15f);
         p.InvScale = InvScale;
+        p.RenderRegion = frameToneMapped != null && frameToneMapped->AllocatedWidth > 0 && frameToneMapped->AllocatedHeight > 0
+            ? new Vector2((float)frameRenderW / frameToneMapped->AllocatedWidth, (float)frameRenderH / frameToneMapped->AllocatedHeight)
+            : Vector2.One;
         uint bloomFlags = frameBloomSrv != 0 ? 1u : 0u;
         if (frameBloomIsolate)
             bloomFlags |= 2u;
         if (bloomFeature is { Enabled: true })
             bloomFlags |= ((uint)manager.DebugMode(bloomFeature, "BLOOM_DEBUG") & 3u) << 2;
         p.BloomFlags = bloomFlags;
+        if (keepGamePost)
+            p.GamePost = 0;
 
         *finalArg = new FinalArg
         {
             Pipeline = pipeline,
             ToneMapLut = frameToneMapLut,
             ColorFilterLut = frameColorFilterLut,
-            UiComposite = frameUiComposite,
+            Target = target,
             HdrSrv = hdr->Srv,
             BloomSrv = frameBloomSrv,
             GlareSrv = frameGlareSrv,
-            UiRtv = uiRtv.View,
-            UiTexture = frameUiTexture,
+            TargetRtv = keepGamePost ? toneMappedRtv.View : uiRtv.View,
+            TargetTexture = (nint)target->D3D11Texture2D,
             Width = frameDisplayW,
             Height = frameDisplayH,
             Params = p,
         };
         RenderHook.PushCallback(ctx, FinalKey, finalCmd, &RunFinal, finalArg, false);
 
-        // Suppress Stage D ToneMapping, Saturate, ColorFilter_DarkBlend, and SceneColor <- ToneMapped copy.
+        // Suppress Stage D ToneMapping, Saturate and ColorFilter_DarkBlend.
         for (var i = 0; i < nopCount; i++)
             *(RenderCommandType*)nopList[i] = RenderCommandType.None;
 
-        // For DLSS HDR or direct decode, also suppress pre-upscale AA / FSR1 / UiComposite <- ToneMapped copy.
-        if (DlssInFrame || !UpscalerWroteHdr)
+        MoveGamePost();
+        if (!keepGamePost)
         {
-            for (var i = 0; i < postToneMapNopCount; i++)
-                *(RenderCommandType*)postToneMapNops[i] = RenderCommandType.None;
+            // Suppress the SceneColor <- ToneMapped copy that starts the game's AA.
+            if (sceneCopyNop != 0)
+                *(RenderCommandType*)sceneCopyNop = RenderCommandType.None;
+            // For DLSS HDR or direct decode, also suppress pre-upscale AA / FSR1 / UiComposite <- ToneMapped copy.
+            if (DlssInFrame || !UpscalerWroteHdr)
+            {
+                for (var i = 0; i < postToneMapNopCount; i++)
+                    *(RenderCommandType*)postToneMapNops[i] = RenderCommandType.None;
+            }
         }
 
-        var mode = DlssInFrame ? 1 : UpscalerWroteHdr ? 2 : 0;
+        var mode = DlssInFrame ? 1 : UpscalerWroteHdr ? 2 : keepGamePost ? 3 : 0;
         var nextKey = (frameDisplayW, frameDisplayH, mode);
         if (nextKey != statusKey)
         {
             statusKey = nextKey;
-            var label = mode == 1 ? "DLSS HDR" : mode == 2 ? "FSR HDR" : "direct decode";
+            var label = mode == 1 ? "DLSS HDR" : mode == 2 ? "FSR HDR" : mode == 3 ? "direct decode, game post" : "direct decode";
             Status = $"on; {frameDisplayW}x{frameDisplayH} RGBA16F ({label})";
         }
     }
 
-    private bool InspectStageD(Context* ctx, nint tmPs, nint satPs, nint cfPs,
+    /// <summary>A render target view of a game target, made again only when its texture changes.</summary>
+    private bool EnsureRtv(ref CachedRtv rtv, KernelTexture* target, ref nint lastTexture, ref uint lastFormat)
+    {
+        var texture = target == null ? 0 : (nint)target->D3D11Texture2D;
+        if (texture == 0)
+            return false;
+        if (texture != lastTexture)
+        {
+            lastTexture = texture;
+            lastFormat = D3D11.GetDesc(texture).Format;
+        }
+        return rtv.Ensure(manager, texture, lastFormat);
+    }
+
+    /// <summary>
+    /// Finds the entries of the game's post commands from <paramref name="from"/> on, and of its stage E binder, for
+    /// <see cref="MoveGamePost"/>. False when there is nothing to move or not every one is found.
+    /// </summary>
+    private bool FindGamePost(Context* ctx, int from)
+    {
+        moveCount = 0;
+        if (from < 0 || from >= gamePostCount || gameBinderCount == 0 || gamePostOverflow
+            || !RecordedCommands.TryOpen((nint)ctx, KernelOffsets.MainView, true, out var all))
+            return false;
+        var tail = all.Tail(3, out var tailIsAll);
+        return FindGamePost(tail, from) || (!tailIsAll && FindGamePost(all, from));
+    }
+
+    private bool FindGamePost(RecordedCommands.Entries entries, int from)
+    {
+        // Both lists are in record order, so each is matched in order.
+        var post = gamePostCount - from;
+        int p = 0, b = 0;
+        moveCount = 0;
+        foreach (var e in entries)
+        {
+            var cmd = *(nint*)(e + 2);
+            if (p < post && *e == PostKey && cmd == gamePost[from + p])
+                moveEntries[p++] = *(Int128*)e;
+            else if (b < gameBinderCount && *e == StageEKey && cmd == gameBinder[b])
+                moveEntries[post + b++] = *(Int128*)e;
+            else
+                continue;
+            moveSlots[moveCount++] = (nint)e;
+        }
+        var found = p == post && b == gameBinderCount;
+        if (!found)
+            moveCount = 0;
+        return found;
+    }
+
+    /// <summary>
+    /// Moves the entries <see cref="FindGamePost(Context*, int)"/> found to <see cref="GamePostKey"/>: after the tone
+    /// map and the other stage E passes, before the UI. Equal keys run in record order, so the game's post entries
+    /// and then its binder are written into their slots in that order.
+    /// </summary>
+    private void MoveGamePost()
+    {
+        for (var i = 0; i < moveCount; i++)
+        {
+            *(Int128*)moveSlots[i] = moveEntries[i];
+            *(uint*)moveSlots[i] = GamePostKey;
+        }
+        moveCount = 0;
+    }
+
+    private void ClearStageDScan()
+    {
+        nopCount = 0;
+        postToneMapNopCount = 0;
+        sceneCopyNop = 0;
+        gamePostCount = gameBinderCount = gamePostWorkEnd = moveCount = 0;
+        vignetteFrom = -1;
+        gamePostOverflow = false;
+    }
+
+    private bool InspectStageD(Context* ctx,
         KernelTexture* scene, KernelTexture* toneMapped, KernelTexture* upscaleInput, KernelTexture* uiComposite,
         out float invScale, out KernelTexture* tmLut, out KernelTexture* cfLut, out FinalParams fp, out bool foundDlss)
     {
@@ -552,8 +675,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
                     break;
                 foundDlss = false;
                 afterColorFilter = false;
-                nopCount = 0;
-                postToneMapNopCount = 0;
+                ClearStageDScan();
                 invScale = 0;
                 tmLut = null;
                 cfLut = null;
@@ -562,43 +684,71 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
 
             foreach (var e in pass == 0 ? tail : all)
             {
-                if (*e != PostKey)
+                if (*e != PostKey && *e != StageEKey)
                     continue;
                 var cmd = *(RenderCommandType**)(e + 2);
                 if (cmd == null)
                     continue;
 
                 var type = *cmd;
+                if (*e == StageEKey)
+                {
+                    if (type != RenderCommandType.Callback)
+                        AddGameCommand((nint)cmd, true);
+                    continue;
+                }
+
+                var state = type == RenderCommandType.Draw ? CommandLists.DrawState((nint)cmd) : null;
+                var ps = state != null ? *(nint*)(state + KernelOffsets.DrawStatePs) : 0;
+                if (foundTm && type != RenderCommandType.Callback)
+                {
+                    // The vignette is drawn into the final target after the upscaler: it moves from the state
+                    // commands that lead up to it.
+                    if (ps != 0 && ps == cachedVigPs && vignetteFrom < 0)
+                        vignetteFrom = gamePostWorkEnd;
+                    AddGameCommand((nint)cmd, false);
+                    if (type is RenderCommandType.Draw or RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect
+                        or RenderCommandType.CopySubresourceRegion)
+                        gamePostWorkEnd = gamePostCount;
+                }
+                // Once the vignette is found, nothing after it is suppressed: it moves after the tone map instead.
+                var suppressPost = afterColorFilter && vignetteFrom < 0;
+
                 if (type == RenderCommandType.Draw)
                 {
-                    var state = CommandLists.DrawState((nint)cmd);
                     if (state != null)
                     {
-                        var ps = *(nint*)(state + KernelOffsets.DrawStatePs);
-                        if (ps == tmPs)
+                        if (ps == cachedTmPs)
                         {
                             if (!ReadToneMapState(state, out invScale, out fp.ToneMap0, out fp.ToneMap1, out tmLut))
                                 return false;
                             foundTm = true;
+                            RestartGamePost();
                             AddNop((nint)cmd);
                             continue;
                         }
-                        if (foundTm && satPs != 0 && ps == satPs)
+                        if (foundTm && cachedSatPs != 0 && ps == cachedSatPs)
                         {
+                            RestartGamePost();
                             AddNop((nint)cmd);
                             afterColorFilter = true;
                             continue;
                         }
-                        if (foundTm && cfPs != 0 && ps == cfPs)
+                        if (foundTm && cachedCfPs != 0 && ps == cachedCfPs)
                         {
                             if (ReadColorFilterState(state, ref fp, out cfLut))
                                 fp.HasColorFilter = 1;
+                            RestartGamePost();
                             AddNop((nint)cmd);
                             afterColorFilter = true;
                             continue;
                         }
+                        if (afterColorFilter && cachedCaPs != 0 && ps == cachedCaPs && ReadChromaticAberrationState(state, ref fp))
+                            fp.GamePost |= GamePostChromaticAberration;
+                        else if (afterColorFilter && cachedLbPs != 0 && ps == cachedLbPs && ReadLetterBoxState(state, ref fp))
+                            fp.GamePost |= GamePostLetterBox;
                     }
-                    if (afterColorFilter)
+                    if (suppressPost)
                         AddPostNop((nint)cmd);
                 }
                 else if (foundTm && type == RenderCommandType.CopySubresourceRegion)
@@ -607,15 +757,15 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
                     var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
                     if (dst == scene && src == toneMapped)
                     {
-                        AddNop((nint)cmd);
+                        sceneCopyNop = (nint)cmd;
                         afterColorFilter = true;
                     }
-                    else if (afterColorFilter && ((upscaleInput != null && dst == upscaleInput) || dst == uiComposite))
+                    else if (suppressPost && ((upscaleInput != null && dst == upscaleInput) || dst == uiComposite))
                     {
                         AddPostNop((nint)cmd);
                     }
                 }
-                else if (afterColorFilter && type is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect)
+                else if (suppressPost && type is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect)
                 {
                     AddPostNop((nint)cmd);
                 }
@@ -629,6 +779,24 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         }
 
         return foundTm && invScale > 0 && float.IsFinite(invScale) && Gpu.HasShaderView(tmLut);
+    }
+
+    /// <summary>Remembers a game command that can move to <see cref="GamePostKey"/>.</summary>
+    private void AddGameCommand(nint cmd, bool binder)
+    {
+        if (binder ? gameBinderCount >= gameBinder.Length : gamePostCount >= gamePost.Length)
+            gamePostOverflow = true;
+        else if (binder)
+            gameBinder[gameBinderCount++] = cmd;
+        else
+            gamePost[gamePostCount++] = cmd;
+    }
+
+    /// <summary>A tone map pass: only the game's commands after the last one belong to its post.</summary>
+    private void RestartGamePost()
+    {
+        gamePostCount = gamePostWorkEnd = 0;
+        vignetteFrom = -1;
     }
 
     private void AddNop(nint cmd)
@@ -698,6 +866,37 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         var t1 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntrySize + KernelOffsets.ResourceEntryTexture);
         lut = t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1;
         return Gpu.HasShaderView(lut);
+    }
+
+    /// <summary>A draw's pixel shader constants, through the shared reader (each cbuffer found by its slot).</summary>
+    private static DrawConstants.Draw GameDraw(byte* state) =>
+        new(*(nint*)(state + KernelOffsets.DrawStatePs), *(nint*)(state + KernelOffsets.DrawStatePsConstants), true);
+
+    private bool ReadChromaticAberrationState(byte* state, ref FinalParams fp)
+    {
+        // ChromaticAberration.shcd: b0 = g_ChromaticAberrationParameter (3 float4), b1 = g_ChromaticAberrationColors
+        // (3 row-major float2x3: 6 registers).
+        var draw = GameDraw(state);
+        var parameter = stackalloc Vector4[3];
+        var colors = stackalloc Vector4[6];
+        if (draw.Entries == 0 || !gameConstants.Read(draw, 0, 3, parameter) || !gameConstants.Read(draw, 1, 6, colors))
+            return false;
+        fp.CaDistance = parameter[0]; fp.CaDonut0 = parameter[1]; fp.CaDonut1 = parameter[2];
+        fp.CaTransform0 = colors[0]; fp.CaTransform1 = colors[1]; fp.CaTransform2 = colors[2];
+        fp.CaTransform3 = colors[3]; fp.CaTransform4 = colors[4]; fp.CaTransform5 = colors[5];
+        return true;
+    }
+
+    private bool ReadLetterBoxState(byte* state, ref FinalParams fp)
+    {
+        // LetterBox.shcd: b0 = cDynamicViewportResolutionParam (xy of the first float4), b1 = cLetterBoxParam.
+        var draw = GameDraw(state);
+        Vector4 viewport, letterBox;
+        if (draw.Entries == 0 || !gameConstants.Read(draw, 0, 1, &viewport) || !gameConstants.Read(draw, 1, 1, &letterBox))
+            return false;
+        fp.LetterBoxViewport = viewport;
+        fp.LetterBox = letterBox;
+        return true;
     }
 
     private static DecodeParams MakeDecodeParams(uint dstW, uint dstH, uint srcW, uint srcH, KernelTexture* scene, float invScale) => new()
@@ -942,7 +1141,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             var ctx = RenderHook.D3DContext();
             var p = a->Pipeline;
             if (ctx == 0 || p == null || a->HdrSrv == 0 || a->ToneMapLut == null
-                || a->UiComposite == null || (nint)a->UiComposite->D3D11Texture2D != a->UiTexture || a->UiRtv == 0)
+                || a->Target == null || (nint)a->Target->D3D11Texture2D != a->TargetTexture || a->TargetRtv == 0)
                 return;
             var tmLutSrv = (nint)a->ToneMapLut->D3D11ShaderResourceView;
             if (tmLutSrv == 0)
@@ -955,7 +1154,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             try
             {
                 D3D11.UpdateSubresource(ctx, p->FinalCb, &a->Params);
-                D3D11State.SetRenderTarget(ctx, a->UiRtv);
+                D3D11State.SetRenderTarget(ctx, a->TargetRtv);
                 D3D11State.SetDrawState(ctx, 0, 0, 0, new D3D11.Viewport { Width = a->Width, Height = a->Height, MaxDepth = 1 });
                 D3D11State.SetGraphicsShaders(ctx, p->FinalVs, p->FinalPs);
                 D3D11State.PsSetConstantBuffer(ctx, p->FinalCb);
@@ -1032,5 +1231,6 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         manager.Retirement.Add(ref hdr, HdrTargetObjects, manager.Frame);
         manager.Retirement.Add(ref linearInput, DecodeTargetObjects, manager.Frame);
         uiRtv.Retire(manager);
+        toneMappedRtv.Retire(manager);
     }
 }

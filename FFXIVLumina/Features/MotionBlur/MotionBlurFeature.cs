@@ -16,7 +16,7 @@ namespace FFXIVLumina.Features.MotionBlur;
 /// <summary>
 /// Tile-based motion blur (Jimenez 2014) using the game's velocity buffer and main camera matrices.
 /// Prep runs at C/3/4 right after ScreenSpaceVelocity (reading velocity RTM+0x650, depth RTM+0x88, and G3 RTM+0x38)
-/// to build display-resolution tile lists and packed data; the blur and copy-back run in stage E (0xCE000001) on
+/// to build display-resolution tile lists and packed data; the blur and copy-back run in stage E (0xCE000000) on
 /// UiComposite (RTM+0x4E0) after tone mapping and upscaling (FSR / DLSS) and before UI draws.
 /// </summary>
 internal sealed unsafe class MotionBlurFeature : Feature
@@ -25,7 +25,8 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private const uint Tile = 40; // TILE in the shader
 
     private const uint PrepParamsBindKey = 0xC3000003, PrepKey = 0xC3000004, PrepParamsUnbindKey = 0xC3000005;
-    // Stage E slot between SetTarget (0xCE000000) and UI draws (0xCE000002); equal keys run in push order.
+    // Stage E slot after the game's stage E binder (0xCE000000, recorded first) and before the UI draws (0xCE000002);
+    // equal keys run in push order.
     // In HDR mode the blur is queued through HdrPostPipeline, which pushes it before bloom and the final pass.
     private const uint BlurKey = HdrPostPipeline.StageEKey;
 
