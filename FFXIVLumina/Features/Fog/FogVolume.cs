@@ -31,7 +31,6 @@ internal sealed unsafe class FogVolume : IDisposable
     private const long LightFadeRetentionMilliseconds = 500;
     private const float Magic = 7919f;   // VOL_MAGIC in volume.hlsli
     private const float HistoryRetentionAt60Fps = 0.95f;
-    private const int ReleaseFrames = 8;
 
     // Keep this layout in sync with VolumeFrame in volume.hlsli.
     [StructLayout(LayoutKind.Sequential)]
@@ -69,6 +68,12 @@ internal sealed unsafe class FogVolume : IDisposable
         public KernelTexture* Atlas, Mask;                     // debug view 2 only
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VolumeShaders
+    {
+        public nint Light, Integrate, Buffer, Linear, Compare;
+    }
+
     /// <summary>The GPU objects of one grid size; released together, some frames after they are last recorded.</summary>
     private sealed class Volumes
     {
@@ -90,12 +95,11 @@ internal sealed unsafe class FogVolume : IDisposable
         }
     }
 
-    private readonly FeatureManager manager;
-    private readonly IPluginLog log;
-    private readonly List<(nint Object, int Frames)> releases = new();
+    private readonly Feature owner;
+    private readonly ShaderProgram<VolumeShaders> program;
+    private VolumeShaders* built;         // the build the history was made with
     private readonly System.Threading.Tasks.Task<nint> rendererUtilitySearch;
     private nint rendererUtility;
-    private nint csLight, csIntegrate, buffer, linear, compare;
     private Volumes? volumes;
     private int current;            // the light volume written this frame (the other is last frame's)
     private bool historyValid;
@@ -103,8 +107,6 @@ internal sealed unsafe class FogVolume : IDisposable
     private long lastHistoryTimestamp;
     private Vector3 lastCamera;
     private float lastFar;
-    private string? compileError;
-    private string? compiledKey;   // volume.hlsl and the defines it mentions, as csLight/csIntegrate were built
     private string state = "not started";
     private int lightCount, inventoryCount, cascades;
     private nint localLightBuffer, localLightSrv;
@@ -122,15 +124,15 @@ internal sealed unsafe class FogVolume : IDisposable
                               tmp2 = new double[16];
     private readonly Matrix4x4[] shadow = new Matrix4x4[5];
 
-    public FogVolume(FeatureManager manager, IPluginLog log)
+    public FogVolume(Feature owner)
     {
-        this.manager = manager;
-        this.log = log;
-        manager.Profiler.Add("fog", "C/A Lumina volumetric light", RunKey - 2, RunKey + 2);
+        this.owner = owner;
+        program = owner.AddShaders<VolumeShaders>(ShaderFile, Build);
+        owner.Host.Profiler.Add("fog", "C/A Lumina volumetric light", RunKey - 2, RunKey + 2);
         rendererUtilitySearch = System.Threading.Tasks.Task.Run(FindRendererUtility);
     }
 
-    public string State => compileError ?? state;
+    public string State => program.Error ?? state;
 
     public object DebugState => new
     {
@@ -138,7 +140,7 @@ internal sealed unsafe class FogVolume : IDisposable
         selectedLights = DescribeLights(),
 #endif
         state,
-        compileError,
+        compileError = program.Error,
         grid = volumes == null ? null : $"{volumes.X}×{volumes.Y}×{volumes.Z}",
         far,
         cascades,
@@ -175,86 +177,24 @@ internal sealed unsafe class FogVolume : IDisposable
         }
         catch (Exception e)
         {
-            log.Warning($"fog volume: RendererUtility not found ({e.Message}); the image scale is taken as 1");
+            owner.Log.Warning($"fog volume: RendererUtility not found ({e.Message}); the image scale is taken as 1");
             return 0;
         }
     }
 
     // ---- main thread ----
 
-    /// <summary>Compiles both passes; on failure the old ones stay. Null when done, else why not.</summary>
-    public string? Compile()
+    // runs on a build worker: touches no fog state
+    private static void Build(ShaderBuilder s, VolumeShaders* p)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            return "device not ready";
-        var dev = (nint)device->D3D11Forwarder;
-        var path = manager.ShaderPath(ShaderFile);
-        string source;
-        try
-        {
-            source = ShaderSource.Load(path, manager.Values, manager.ParamLayout);
-        }
-        catch (Exception e)
-        {
-            return compileError = $"cannot read {path}: {e.Message}";
-        }
-        var defines = manager.Defines;
-        var key = ShaderSource.Key(source, defines);
-        if (csLight != 0 && csIntegrate != 0 && key == compiledKey)
-            return null;   // unchanged: no rebuild
-        var light = Create(dev, source, path, "CSLight", defines, out var e1);
-        var integrate = light == 0 ? 0 : Create(dev, source, path, "CSIntegrate", defines, out e1);
-        if (light == 0 || integrate == 0)
-        {
-            D3DCompiler.Release(light);
-            compileError = $"volume.hlsl failed: {e1}";
-            log.Error($"fog: {compileError}");
-            return compileError;
-        }
-        Retire(csLight);
-        Retire(csIntegrate);
-        csLight = light;
-        csIntegrate = integrate;
-        compiledKey = key;
-        compileError = null;
-        historyValid = false;
-        return null;
+        p->Light = s.Compute("CSLight");
+        p->Integrate = s.Compute("CSIntegrate");
+        p->Buffer = s.ConstantBuffer((uint)sizeof(Frame));
+        p->Linear = s.LinearClampSampler();
+        p->Compare = Gpu.Check(CreateCompareSampler(s.Device), -1, "comparison sampler");
     }
 
-    private static nint Create(nint dev, string source, string path, string entry,
-                               IReadOnlyList<(string Name, string Value)> defines, out string error)
-    {
-        var code = D3DCompiler.Compile(source, path, entry, "cs_5_0", defines, out error);
-        if (code == null)
-            return 0;
-        var shader = D3D11.CreateShader(dev, D3D11.CreateComputeShaderIndex, code, out var hr);
-        if (shader == 0)
-            error = $"{entry}: CreateComputeShader hr 0x{hr:X8}";
-        return shader;
-    }
-
-    /// <summary>Every frame (Update): releases what is due.</summary>
-    public void Tick()
-    {
-        for (var i = releases.Count - 1; i >= 0; i--)
-        {
-            var (obj, frames) = releases[i];
-            if (frames > 1)
-            {
-                releases[i] = (obj, frames - 1);
-                continue;
-            }
-            D3DCompiler.Release(obj);
-            releases.RemoveAt(i);
-        }
-    }
-
-    private void Retire(nint obj)
-    {
-        if (obj != 0)
-            releases.Add((obj, ReleaseFrames));
-    }
+    private void Retire(nint obj) => owner.RetireObject(obj);
 
     /// <summary>The volumes go (some frames later); the shaders stay. When the fog stops replacing the game's.</summary>
     public void Stop(string why)
@@ -282,10 +222,16 @@ internal sealed unsafe class FogVolume : IDisposable
     public void Record(nint context, ReadOnlySpan<Vector4> height)
     {
         frameNumber++;
-        if (csLight == 0 || csIntegrate == 0)
+        var shaders = program.Current;
+        if (shaders == null)
         {
-            state = compileError ?? "not compiled";
+            state = program.Error ?? "compiling";
             return;
+        }
+        if (shaders != built)
+        {
+            built = shaders;
+            historyValid = false;   // a new build starts its history again
         }
         var device = Device.Instance();
         var rtm = (byte*)RenderTargetManager.Instance();
@@ -364,7 +310,7 @@ internal sealed unsafe class FogVolume : IDisposable
         var wSign = ahead.W >= 0 ? 1f : -1f;
 
         // A camera jump or a large change in grid depth makes the previous volume a poor match.
-        var debug = manager.Find("fog") is { } fog ? manager.DebugMode(fog, "VOL_DEBUG") : 0;
+        var debug = owner.Host.DebugMode(owner, "VOL_DEBUG");
         var reset = !historyValid || lastDebugMode != debug || Vector3.Distance(camPos, lastCamera) > 20f
                     || MathF.Abs(far - lastFar) > 0.2f * far;
         long historyTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -452,7 +398,8 @@ internal sealed unsafe class FogVolume : IDisposable
         current ^= 1;
         var run = new RunArg
         {
-            CsLight = csLight, CsIntegrate = csIntegrate, Buffer = buffer, Linear = linear, Compare = compare,
+            CsLight = shaders->Light, CsIntegrate = shaders->Integrate, Buffer = shaders->Buffer, Linear = shaders->Linear,
+            Compare = shaders->Compare,
             HistorySrv = volumes.LightSrv[prev], LightUav = volumes.LightUav[current], LightSrv = volumes.LightSrv[current],
             LocalLightBuffer = localLightBuffer, LocalLightSrv = localLightSrv, LocalLights = gpuLights,
             IntegratedUav = volumes.IntegratedUav, Atlas = atlas,
@@ -460,13 +407,13 @@ internal sealed unsafe class FogVolume : IDisposable
         };
         var bind = new BindArg
         {
-            Buffer = buffer, IntegratedSrv = volumes.IntegratedSrv, Linear = linear, Compare = compare,
+            Buffer = shaders->Buffer, IntegratedSrv = volumes.IntegratedSrv, Linear = shaders->Linear, Compare = shaders->Compare,
             Atlas = debug == 2 ? atlas : null, Mask = debug == 2 ? *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SunMask) : null,
         };
-        var paramsBound = manager.Params.PushBindCompute(context, ParamsBindKey);
+        var paramsBound = owner.Host.Params.PushBindCompute(context, ParamsBindKey);
         var ran = paramsBound && RenderHook.PushCallback(context, RunKey, &Run, run);
         if (paramsBound)
-            manager.Params.PushUnbindCompute(context, ParamsUnbindKey);   // also when the run could not be pushed
+            owner.Host.Params.PushUnbindCompute(context, ParamsUnbindKey);   // also when the run could not be pushed
         if (!ran)
         {
             state = "command memory full";
@@ -526,17 +473,6 @@ internal sealed unsafe class FogVolume : IDisposable
 
     private bool Ensure(nint dev, uint x, uint y, uint z)
     {
-        if (buffer == 0)
-            buffer = D3D11.CreateConstantBuffer(dev, (uint)sizeof(Frame), out _);
-        if (linear == 0)
-            linear = D3D11Views.CreateLinearClampSampler(dev);
-        if (compare == 0)
-            compare = CreateCompareSampler(dev);
-        if (buffer == 0 || linear == 0 || compare == 0)
-        {
-            state = "could not create the constant buffer or samplers";
-            return false;
-        }
         if (volumes != null && volumes.X == x && volumes.Y == y && volumes.Z == z)
             return true;
         Stop("creating the volumes");
@@ -904,20 +840,6 @@ internal sealed unsafe class FogVolume : IDisposable
 
     public void Dispose()
     {
-        // the caller waits out recorded commands first (FogFeature.Dispose)
-        foreach (var (obj, _) in releases)
-            D3DCompiler.Release(obj);
-        releases.Clear();
-        if (volumes != null)
-            foreach (var o in volumes.Objects())
-                D3DCompiler.Release(o);
-        volumes = null;
-        SceneLights.StopFullCapture(SceneLights.Consumer.Fog);
-        D3DCompiler.Release(localLightSrv);
-        D3DCompiler.Release(localLightBuffer);
-        localLightSrv = localLightBuffer = 0;
-        foreach (var o in new[] { csLight, csIntegrate, buffer, linear, compare })
-            D3DCompiler.Release(o);
-        csLight = csIntegrate = buffer = linear = compare = 0;
+        Stop("off");
     }
 }

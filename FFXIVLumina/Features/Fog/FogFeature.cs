@@ -73,7 +73,7 @@ internal sealed unsafe class FogFeature : Feature
     {
         program = AddShaders<Pipeline>(SourceFile, (s, p) => p->Ps = s.Pixel("main"));
         swap = SwapGameShaders([ShaderName]);
-        volume = new FogVolume(Host, Log);
+        volume = new FogVolume(this);
     }
 
     private bool Replaced => swap.Count > 0;
@@ -109,7 +109,6 @@ internal sealed unsafe class FogFeature : Feature
     // main thread, because this can run on Dalamud's load thread.
     protected override string? OnEnable()
     {
-        volume.Compile();   // on failure the fog runs without it (its state says why)
         frame = CheckFrames - 1;
         return null;
     }
@@ -121,17 +120,10 @@ internal sealed unsafe class FogFeature : Feature
         state = "off";
     }
 
-    public override void ShadersChanged()
-    {
-        if (Enabled)
-            volume.Compile();
-    }
-
     protected override void OnReady() => Check();
 
     public override void Update()
     {
-        volume.Tick();
         if (!Enabled || ++frame < CheckFrames)
             return;
         frame = 0;

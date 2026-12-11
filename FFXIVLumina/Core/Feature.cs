@@ -50,7 +50,7 @@ internal abstract unsafe class Feature : IDisposable
     /// <param name="variantDefines">Extra defines for each variant, if one file is built in several ways.</param>
     /// <param name="offset">Where the object pointers start in <typeparamref name="T"/>, in bytes. Put plain data, such
     /// as sizes, before it.</param>
-    protected ShaderProgram<T> AddShaders<T>(string file, ShaderProgram<T>.Builder build, bool autoBuild = true,
+    protected internal ShaderProgram<T> AddShaders<T>(string file, ShaderProgram<T>.Builder build, bool autoBuild = true,
                                              Func<int, IEnumerable<(string Name, string Value)>>? variantDefines = null,
                                              int offset = 0)
         where T : unmanaged
