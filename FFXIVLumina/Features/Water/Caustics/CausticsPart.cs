@@ -30,7 +30,6 @@ internal sealed unsafe class CausticsPart : WaterPart
     private const uint UnbindKey = 0xC9FFFFFF;   // end of stage 9
     // layer B: the same animation read at 1/LayerB the size, so its ripples run √LayerB as fast (ω = √(g k))
     private const double LayerB = 1.7;
-    private const long ReleaseMilliseconds = 500;
     // yalms one repeat of the pattern spans (its cells are about a seventh of it)
     private const double CausticSize = 4.0;
 
@@ -43,6 +42,7 @@ internal sealed unsafe class CausticsPart : WaterPart
         public Vector4 Move, Info, Weather;   // the cbuffer, in order (UpdateSubresource copies from Move)
     }
 
+    private readonly FeatureManager manager;
     private readonly IPluginLog log;
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private Task<Half[][][]>? building;
@@ -52,9 +52,12 @@ internal sealed unsafe class CausticsPart : WaterPart
     private Vector2 windDir = new(1, 0);
     private float rain;
     private long buildStart;
-    private long lastRecordTick;
 
-    public CausticsPart(IPluginLog log) => this.log = log;
+    public CausticsPart(FeatureManager manager, IPluginLog log)
+    {
+        this.manager = manager;
+        this.log = log;
+    }
 
     public override string Name => "caustics";
     public override string Status => Enabled ? state : "off";
@@ -163,11 +166,9 @@ internal sealed unsafe class CausticsPart : WaterPart
     {
         if (srv == 0 || buffer == 0)
             return;
-        var rtm = (byte*)RenderTargetManager.Instance();
-        if (rtm == null)
-            return;
-        var albedo = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G2);
-        var light = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.Diffuse);
+        var rt = manager.Targets;
+        var albedo = rt.G2;
+        var light = rt.Diffuse;
         if (albedo == null || light == null)
             return;
 
@@ -190,7 +191,6 @@ internal sealed unsafe class CausticsPart : WaterPart
         };
         if (RenderHook.PushCallback(context, BindKey, &OnBind, arg))
             RenderHook.PushCallback(context, UnbindKey, &OnBind, new Arg());
-        lastRecordTick = Environment.TickCount64;
     }
 
     private static double Frac(double x) => x - Math.Floor(x);
@@ -236,9 +236,6 @@ internal sealed unsafe class CausticsPart : WaterPart
 
     public override void Dispose()
     {
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < ReleaseMilliseconds)
-            Thread.Sleep((int)(ReleaseMilliseconds - since));   // the render thread may still bind them for a frame or two
         cancel.Cancel();
         try
         {
@@ -248,6 +245,9 @@ internal sealed unsafe class CausticsPart : WaterPart
         {
             // cancelled
         }
-        ReleaseAll();
+        manager.Retirement.AddObject(srv, manager.Frame);
+        manager.Retirement.AddObject(texture, manager.Frame);
+        manager.Retirement.AddObject(buffer, manager.Frame);
+        srv = texture = buffer = 0;
     }
 }

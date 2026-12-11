@@ -11,7 +11,6 @@ using FFXIVLumina.Core;
 using FFXIVLumina.Features.EnvProbe;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
-using GameMain = FFXIVClientStructs.FFXIV.Client.Game.GameMain;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.Skylighting;
@@ -415,8 +414,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
 
     private void TrackTerritory(long now)
     {
-        var gm = GameMain.Instance();
-        var id = gm == null ? 0u : gm->CurrentTerritoryTypeId;
+        var id = Plugin.ClientState.TerritoryType;
         if (id == territory && bedTexture != 0)
             return;
         if (id == 0)

@@ -46,17 +46,17 @@
 // WavesFrame (Waves/ocean_params.hlsli); FOAM_SHORE and WHITECAPS are read by foam.hlsli, CAUSTICS by Caustics/caustics.hlsli.
 
 // ## Water
-#define VISIBILITY            25.0    // [2, 40] metres one sees through the water (coastal sea: 3 to 15, clear tropical: 20 to 30)
-#define WAVE_HEIGHT           2.632   // [0, 5] how far the waves move the mesh (height and choppy shift), 1 = the spectra's own heights; the normals never change with it
-#define WAVE_WIND             0.7398  // [0, 1] how strongly the waves follow the weather's wind (the spectra's wind speed, yards/s, per unit of the game's wind)
-#define FOAM_SHORE            1.0     // [0, 2] how much foam forms where the waves meet rocks, piers and the shore
-#define WHITECAPS             1.0     // [0, 2] how much foam forms on the crests of the waves in strong wind
-#define CAUSTICS              1.0     // [0, 2] caustics on the bed, 1 = all of the direct light redistributed by the waves
-#define SUN_GLINT             1.0     // [0, 2] × the sun's glint on the waves (1: the sun as the game lights with it)
-#define GLINT_SIZE            1.5     // [0.27, 20] how easily the waves catch the sun: the size of its bright reflection (degrees)
-#define HIGHLIGHTS            1.0     // [0, 2] × the game's own highlights on the water (its LightSpecular: lamps, the moon)
-#define REFLECTION            1.0     // [0, 1.5] × the Fresnel reflection (1: real water)
-#define GLARE                 1.0     // [0, 1] × the water's highlights' share in the game's glare pass (1: as the game's water)
+#define VISIBILITY            25.0    // [2, 40] Visibility (yalms) | Lets you see farther through the water.
+#define WAVE_HEIGHT           2.632   // [0, 5] Wave height | Makes waves taller.
+#define WAVE_WIND             0.7398  // [0, 1] Wind strength | Makes waves respond more strongly to the wind.
+#define FOAM_SHORE            1.0     // [0, 2] Shore foam | Adds foam where waves meet the shore.
+#define WHITECAPS             1.0     // [0, 2] Whitecap strength | Adds foam to wave crests in strong wind.
+#define CAUSTICS              1.0     // [0, 2] Caustic strength | Brightens moving light patterns underwater.
+#define SUN_GLINT             1.0     // [0, 2] Sun glint | Brightens sunlight reflected off waves.
+#define GLINT_SIZE            1.5     // [0.27, 20] Glint size | Widens the reflection of the sun.
+#define HIGHLIGHTS            1.0     // [0, 2] Highlight strength | Brightens highlights on the water.
+#define REFLECTION            1.0     // [0, 1.5] Reflection strength | Makes water reflections stronger.
+#define GLARE                 1.0     // [0, 1] Glare strength | Increases the glow from bright water highlights.
 
 // ---------------------------------------------------------------------------------------------------------------
 // Constants
@@ -97,7 +97,7 @@
 //  14 the sun glint alone, banded by its luminance (scene units, before the tonemap): grey ×0.5 below 1, green 1–10,
 //     yellow 10–100, red 100–1000, white above
 //  15 the foam's sources, left half: green whitecaps, blue the wavelet strips (amounts, before the sliders)
-#define WATER_VIEW 0 // [0, 15] 0 Off; 1 Wave normals; 2 Fresnel; 3 Reflections; 4 Foam coverage; 5 Caustics contribution; 6 Caustics lighting; 7 Flat geometry; 8 No shore guard; 9 Deep-water geometry; 10 Legacy tessellation; 11 Highlights; 12 Roughness; 13 Game specular; 14 Sun glint; 15 Foam sources
+#define WATER_VIEW 0 // [0, 15] Debug view | 0 Off; 1 Wave normals; 2 Fresnel; 3 Reflections; 4 Foam coverage; 5 Caustics contribution; 6 Caustics lighting; 7 Flat geometry; 8 No shore guard; 9 Deep-water geometry; 10 Legacy tessellation; 11 Highlights; 12 Roughness; 13 Game specular; 14 Sun glint; 15 Foam sources
 
 // ---------------------------------------------------------------------------------------------------------------
 // Resources (registers from the original variant)

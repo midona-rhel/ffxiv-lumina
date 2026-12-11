@@ -232,3 +232,9 @@ internal sealed class ShaderBuilder(nint device, string source, string path, IRe
         return Gpu.Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");
     }
 }
+
+internal static class PixelShaderProgram
+{
+    internal static unsafe nint Handle(this ShaderProgram<nint> program) =>
+        program.Current == null ? 0 : *program.Current;
+}

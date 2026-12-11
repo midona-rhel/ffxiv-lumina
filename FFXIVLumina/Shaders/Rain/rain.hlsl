@@ -63,12 +63,12 @@
 // get no haze.
 
 // ## Rain
-#define RAIN_AMOUNT 1.0 // [0, 3] Changes how hard it rains.
-#define RAIN_VISIBILITY 1.0 // [0.25, 4] Makes the falling rain stronger or fainter.
-#define RAIN_SHUTTER 3.0 // [0.5, 20] Changes how long the rain streaks are, like a camera's shutter time in milliseconds.
-#define RAIN_APERTURE 5.0 // [0, 20] Blurs the drops close to you more, like a wider lens opening.
-#define RAIN_FREEZE 0 // [0, 1] Stops the rain in mid-air.
-#define RAIN_DEBUG 0 // [0, 3] 0 Off; 1 Drop coverage; 2 Refraction; 3 Drop colour
+#define RAIN_AMOUNT 1.0 // [0, 3] Rain amount | Changes how hard it rains.
+#define RAIN_VISIBILITY 1.0 // [0.25, 4] Streak visibility | Makes the falling rain stronger or fainter.
+#define RAIN_SHUTTER 3.0 // [0.5, 20] Shutter time (ms) | Lengthens falling rain streaks.
+#define RAIN_APERTURE 5.0 // [0, 20] Near blur | Blurs the drops close to you more, like a wider lens opening.
+#define RAIN_FREEZE 0 // [0, 1] Freeze rain | Stops the rain in mid-air.
+#define RAIN_DEBUG 0 // [0, 3] Debug view | 0 Off; 1 Drop coverage; 2 Refraction; 3 Drop colour
 
 #define ATMO_FOG_PASS 1   // only the atmosphere's functions and cbuffer FogFrame (no ApplyAtmosphere)
 #include "../Fog/atmosphere.hlsli"

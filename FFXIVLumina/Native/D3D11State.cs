@@ -130,6 +130,32 @@ internal unsafe struct D3D11State
         ((delegate* unmanaged<nint, uint, uint, nint*, uint*, void>)Vtbl(ctx)[68])(ctx, 0, count, views, keep);
     }
 
+    /// <summary>Clears CS SRVs first (avoiding SRV/UAV hazards), then binds UAVs, SRVs, and the compute shader.</summary>
+    public static void BindCompute(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount)
+    {
+        if ((uint)srvCount > Slots)
+            throw new System.ArgumentOutOfRangeException(nameof(srvCount));
+        if ((uint)uavCount > Slots)
+            throw new System.ArgumentOutOfRangeException(nameof(uavCount));
+        var s = stackalloc nint[Slots];
+        var u = stackalloc nint[Slots];
+        CsSetShaderResources(ctx, Slots, s);
+        for (var i = 0; i < uavCount; i++)
+            u[i] = uav[i];
+        CsSetUnorderedAccessViews(ctx, Slots, u);
+        for (var i = 0; i < srvCount; i++)
+            s[i] = srv[i];
+        CsSetShaderResources(ctx, Slots, s);
+        CsSetShader(ctx, shader);
+    }
+
+    public static void DispatchCompute(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount,
+        uint gx, uint gy, uint gz = 1)
+    {
+        BindCompute(ctx, shader, srv, srvCount, uav, uavCount);
+        D3D11.Dispatch(ctx, gx, gy, gz);
+    }
+
     public static void CsSetConstantBuffer(nint ctx, nint buffer) =>
         ((delegate* unmanaged<nint, uint, uint, nint*, void>)Vtbl(ctx)[71])(ctx, 0, 1, &buffer);
 

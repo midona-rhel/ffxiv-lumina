@@ -36,12 +36,7 @@ internal sealed unsafe class FogFeature : Feature
     private const string FogSuffix = "/" + ShaderName;
     private static readonly string[] CheckShaders = [.. SkyShaders, ShaderName];   // one resource-graph walk per Check
 
-    private struct Pipeline
-    {
-        public nint Ps;
-    }
-
-    private ShaderProgram<Pipeline> program = null!;
+    private ShaderProgram<nint> program = null!;
     private GameShaderSwap swap = null!;
     private int frame;
     private bool skyDrawn, fogDrawn;
@@ -71,7 +66,7 @@ internal sealed unsafe class FogFeature : Feature
 
     protected override void Setup()
     {
-        program = AddShaders<Pipeline>(SourceFile, (s, p) => p->Ps = s.Pixel("main"));
+        program = AddPixelShader(SourceFile);
         swap = SwapGameShaders([ShaderName]);
         volume = new FogVolume(Host, Log);
     }
@@ -257,12 +252,12 @@ internal sealed unsafe class FogFeature : Feature
             state = "no sky this frame (indoors?): the game's fog";
             return;
         }
-        if (program.Current == null)
+        if (program.Handle() == 0)
         {
             state = program.Error is { } error ? $"fog.hlsl failed: {error}" : "compiling the shader (the game's fog until then)";
             return;
         }
-        var ps = program.Current->Ps;
+        var ps = program.Handle();
         state = swap.Apply(_ => ps) == 0 ? swap.Problem ?? $"{ShaderName} not loaded yet"
               : fogDrawn ? "on: the game's fog shader replaced" : "on (the game drew no fog last frame)";
     }

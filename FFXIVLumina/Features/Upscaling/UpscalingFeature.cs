@@ -388,9 +388,10 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         if (head == null || write == null || chunks <= 0 || chunks > 4096)
             return;
 
-        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var toneMapped = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ToneMapped);
-        var scratch = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UpscaleInput);
+        var rt = FrameTargets.Current;
+        var scene = rt.SceneColor;
+        var toneMapped = rt.ToneMapped;
+        var scratch = rt.UpscaleInput;
 
         // Collect all AA commands between Copy(SceneColor <- ToneMapped) and the DLSS evaluate callback
         var aaCmds = stackalloc nint[16];
@@ -735,7 +736,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                 _ => v.ToString(),
             });
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Pick FSR or DLSS directly, or follow the game's System Configuration.");
+                ImGui.SetTooltip("Chooses FSR or DLSS directly, or follows the game's System Configuration.");
         }
 
         if (showingDlss)
@@ -749,7 +750,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             {
                 Combo("FSR version", FsrVersion, v => set(FsrVersionSetting, v), v => v == FsrVersionChoice.Fsr4 ? "FSR 4" : "FSR 3.1");
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Switch between the AMD driver's FSR 4 and bundled FSR 3.1.");
+                    ImGui.SetTooltip("Switches between the AMD driver's FSR 4 and bundled FSR 3.1.");
             }
             Combo("Mode", Mode, v => set(ModeSetting, v), m => Label(m, dlss: false));
             if (Mode == QualityMode.Custom)
@@ -761,7 +762,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                 if (ImGui.IsItemDeactivatedAfterEdit())
                     set(ScaleSetting, scale.ToString("0.##", CultureInfo.InvariantCulture));
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Render resolution as a fraction of display resolution. 1.00x is anti-aliasing only.");
+                    ImGui.SetTooltip("Changes render resolution as a fraction of display resolution (1.00x is anti-aliasing only).");
             }
             DrawFsrSharpness(set);
         }
@@ -834,14 +835,14 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         if (ImGui.IsItemDeactivatedAfterEdit())
             set(SharpnessSetting, sharpness.ToString("0.##", CultureInfo.InvariantCulture));
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("FSR sharpening in stops (0 = sharpest, higher = softer).");
+            ImGui.SetTooltip("Changes FSR sharpening strength in stops (0 is sharpest, higher is softer).");
         if (!isGame)
         {
             ImGui.SameLine();
             if (ImGui.Button("Reset"))
                 set(SharpnessSetting, "game");
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Return to the game's default sharpening (0.25).");
+                ImGui.SetTooltip("Returns sharpening to the game's default (0.25 stops).");
         }
     }
 

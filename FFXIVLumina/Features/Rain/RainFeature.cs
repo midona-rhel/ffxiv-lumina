@@ -12,7 +12,6 @@ using FFXIVLumina.Core;
 using FFXIVLumina.Features.Skylighting;
 using FFXIVLumina.Native;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
-using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.Rain;
 
@@ -139,7 +138,7 @@ internal sealed unsafe class RainFeature : Feature
     private readonly ShaderProgram<Pipeline> program;
     private LowRes* low;
     private HitBuffers* hits;
-    private nint imageRtv, imageRtvKey;
+    private CachedRtv imageRtv;
     private string state = "";
     private long frame;
     private bool hitsCleared;
@@ -272,6 +271,7 @@ internal sealed unsafe class RainFeature : Feature
     {
         gameRain.Update(false);
         RetireLow();
+        imageRtv.Retire(this);
         intensity = 0;
         Shared = default;
     }
@@ -355,17 +355,15 @@ internal sealed unsafe class RainFeature : Feature
             return;
         }
         capture?.Record(context);
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
         }
-        var image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageC);
-        if (image == null)
-            image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
-        if (!Ready(image) || !Ready(depth) || image->D3D11Texture2D == null)
+        var image = rt.StageC != null ? rt.StageC : rt.SceneColor;
+        var depth = rt.DepthCopy;
+        if (!Gpu.HasShaderView(image) || !Gpu.HasShaderView(depth) || image->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return;
@@ -382,15 +380,12 @@ internal sealed unsafe class RainFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(image->ActualWidth, allocW), Math.Min(image->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(image);
         if (w < 16 || h < 16)
             return;
 
-        var renderManager = Manager.Instance();
-        var camera = renderManager == null ? null : renderManager->MainCamera;
-        if (camera == null || camera->IsOrtho)
+        var camera = Host.PerspectiveCamera;
+        if (camera == null)
         {
             state = "no perspective main camera";
             return;
@@ -408,17 +403,10 @@ internal sealed unsafe class RainFeature : Feature
                 hits = CreateHits();
                 hitsCleared = false;
             }
-            var key = (nint)image->D3D11Texture2D;
-            if (imageRtvKey != key)
+            if (!imageRtv.Ensure(this, (nint)image->D3D11Texture2D, D3D11.FormatR16G16B16A16Float))
             {
-                RetireRtv();
-                imageRtv = CreateRtv(key, out var hr);
-                imageRtvKey = imageRtv != 0 ? key : 0;
-                if (imageRtv == 0)
-                {
-                    state = $"no render target view of the image: hr 0x{hr:X8}";
-                    return;
-                }
+                state = "no render target view of the image";
+                return;
             }
         }
         catch (Exception e)
@@ -450,7 +438,7 @@ internal sealed unsafe class RainFeature : Feature
         var arg = new Arg
         {
             Pipeline = pipeline, Low = low, Hits = hits, Image = image, Depth = depth,
-            ImageRtv = imageRtv, Bed = bed.Srv, Fog = fog, Sky = sky,
+            ImageRtv = imageRtv.View, Bed = bed.Srv, Fog = fog, Sky = sky,
             Drops = drops, Candidates = candidates, ClearHits = hitsCleared ? 0 : 1,
             Constants = c,
         };
@@ -471,13 +459,14 @@ internal sealed unsafe class RainFeature : Feature
                 $"roof map {(bed.Srv == 0 ? "none" : bed.Ready ? "ready" : "baking")}";
     }
 
-    private Constants BuildConstants(RenderCamera* camera, uint w, uint h, TopDownCapture.BedInfo bed)
+    private Constants BuildConstants(FrameCamera camera, uint w, uint h, TopDownCapture.BedInfo bed)
     {
-        var view = Affine(Load((byte*)&camera->ViewMatrix));
-        var proj = Load((byte*)&camera->ProjectionMatrix2);
+        var view = camera.View;
+        var proj = camera.Projection;
         var camPos = Position(view);
-        var vp = Mul(Rotation(view), proj);
-        var invVp = Invert(vp);
+        view[12] = view[13] = view[14] = 0;
+        var vp = CameraMatrix.Multiply(view, proj);
+        var invVp = CameraMatrix.InverseOrIdentity(vp);
 
         // time stops while RAIN_FREEZE is set: the drops hang where they are, with no motion blur and no new splashes
         var freeze = Value("RAIN_FREEZE", 0f) >= 0.5f;
@@ -537,16 +526,15 @@ internal sealed unsafe class RainFeature : Feature
         Vector4 Mod3(float half)
         {
             var size = 2.0 * half;
-            return new Vector4((float)Mod(camPos[0], size), (float)Mod(camPos[1], size), (float)Mod(camPos[2], size), 0);
+            return new Vector4((float)Mod(camPos.X, size), (float)Mod(camPos.Y, size), (float)Mod(camPos.Z, size), 0);
         }
 
         // camera axes in the world: the unprojected screen's x and y at one depth
         Vector3 Unproject(double x, double y)
         {
-            double[] v = [x, y, 0.5, 1];
-            var r = new double[4];
+            Span<double> r = stackalloc double[4];
             for (var j = 0; j < 4; j++)
-                r[j] = v[0] * invVp[j] + v[1] * invVp[4 + j] + v[2] * invVp[8 + j] + v[3] * invVp[12 + j];
+                r[j] = x * invVp[j] + y * invVp[4 + j] + 0.5 * invVp[8 + j] + invVp[12 + j];
             return new Vector3((float)(r[0] / r[3]), (float)(r[1] / r[3]), (float)(r[2] / r[3]));
         }
         var o = Unproject(0, 0);
@@ -556,12 +544,12 @@ internal sealed unsafe class RainFeature : Feature
         ReadScaleAndSun();
         var k2 = scale * scale;
         var reach = LayerHalf[1] * 1.75f;
-        lightCount = lights.Collect(new Vector3((float)camPos[0], (float)camPos[1], (float)camPos[2]), reach, lightList);
+        lightCount = lights.Collect(new Vector3((float)camPos.X, (float)camPos.Y, (float)camPos.Z), reach, lightList);
 
         var c = new Constants
         {
             ViewProj = ToMatrix(vp), InvViewProj = ToMatrix(invVp),
-            Camera = new Vector4((float)camPos[0], (float)camPos[1], (float)camPos[2], time),
+            Camera = new Vector4((float)camPos.X, (float)camPos.Y, (float)camPos.Z, time),
             Fall = new Vector4(fallDir, 1),
             FallSpread1 = new Vector4(fallSpread1, shutter),
             FallSpread2 = new Vector4(fallSpread2, 0),
@@ -584,7 +572,7 @@ internal sealed unsafe class RainFeature : Feature
         for (var i = 0; i < lightCount; i++)
         {
             var l = lightList[i];
-            var rel = new Vector3((float)(l.Position.X - camPos[0]), (float)(l.Position.Y - camPos[1]), (float)(l.Position.Z - camPos[2]));
+            var rel = new Vector3((float)(l.Position.X - camPos.X), (float)(l.Position.Y - camPos.Y), (float)(l.Position.Z - camPos.Z));
             var col = l.Colour * k2;
             c.LightPos[i * 4] = rel.X; c.LightPos[i * 4 + 1] = rel.Y; c.LightPos[i * 4 + 2] = rel.Z; c.LightPos[i * 4 + 3] = l.Range;
             c.LightColour[i * 4] = col.X; c.LightColour[i * 4 + 1] = col.Y; c.LightColour[i * 4 + 2] = col.Z; c.LightColour[i * 4 + 3] = l.Exponent;
@@ -632,7 +620,6 @@ internal sealed unsafe class RainFeature : Feature
         return t == null ? fallback : manager.Value(this, t);
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
@@ -793,7 +780,7 @@ internal sealed unsafe class RainFeature : Feature
             if (a->Drops > 0)
             {
                 D3D11State.SetGraphicsShaders(ctx, p->VsDrop, p->PsDrop);
-                DrawInstancedIndirect(ctx, hb->Args, 0);   // the drops CSDrops listed
+                D3D11.DrawInstancedIndirect(ctx, hb->Args, 0);   // the drops CSDrops listed
             }
             D3D11State.SetGraphicsShaders(ctx, p->VsSplash, p->PsSplash);
             D3D11.Draw(ctx, Hits * 6, 0);
@@ -815,9 +802,6 @@ internal sealed unsafe class RainFeature : Feature
             D3D11State.Restore(&saved, ctx);
         }
     }
-
-    private static void DrawInstancedIndirect(nint ctx, nint args, uint offset) =>
-        ((delegate* unmanaged<nint, nint, uint, void>)Vtbl(ctx)[40])(ctx, args, offset);
 
     /// <summary>ID3D11DeviceContext::CSSetConstantBuffers (71), one buffer at a slot.</summary>
     private static void CsSetConstantBuffer(nint ctx, uint slot, nint buffer) =>
@@ -897,13 +881,8 @@ internal sealed unsafe class RainFeature : Feature
             (b->Counter, srv, b->CounterUav) = Gpu.Texture(1, 1, DxgiR32Uint);
             D3DCompiler.Release(srv);
             (b->Mean, b->MeanSrv, b->MeanUav) = Gpu.Texture(12, 1, DxgiR32Uint);
-            b->DropList = RawBuffer(device, (uint)(MaxDrops * DropBytes), D3D11.BindShaderResource | D3D11.BindUnorderedAccess,
-                                    MiscBufferAllowRawViews);
-            var words = (uint)(MaxDrops * DropBytes / 4);
-            b->DropListSrv = Gpu.Check(D3D11Views.CreateSrv(device, b->DropList, FormatR32Typeless, SrvBufferEx, 0, words, BufferRaw), -1, "drop list SRV");
-            b->DropListUav = Gpu.Check(D3D11Views.CreateUav(device, b->DropList, FormatR32Typeless, UavBuffer, 0, words, BufferRaw), -1, "drop list UAV");
-            b->Args = RawBuffer(device, 16, D3D11.BindUnorderedAccess, MiscDrawIndirectArgs | MiscBufferAllowRawViews);
-            b->ArgsUav = Gpu.Check(D3D11Views.CreateUav(device, b->Args, FormatR32Typeless, UavBuffer, 0, 4, BufferRaw), -1, "arguments UAV");
+            (b->DropList, b->DropListSrv, b->DropListUav) = Gpu.RawBuffer((uint)(MaxDrops * DropBytes / 4));
+            (b->Args, b->ArgsUav) = Gpu.IndirectArgsBuffer(4);
             return b;
         }
         catch
@@ -913,154 +892,24 @@ internal sealed unsafe class RainFeature : Feature
         }
     }
 
-    // D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, _BUFFER_ALLOW_RAW_VIEWS; DXGI_FORMAT_R32_TYPELESS; D3D11_UAV_DIMENSION_BUFFER,
-    // D3D11_SRV_DIMENSION_BUFFEREX, their RAW flag (as MotionBlurFeature)
-    private const uint MiscDrawIndirectArgs = 0x10, MiscBufferAllowRawViews = 0x20, FormatR32Typeless = 39;
-    private const uint UavBuffer = 1, SrvBufferEx = 11, BufferRaw = 1;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BufferDesc
-    {
-        public uint ByteWidth, Usage, BindFlags, CpuAccessFlags, MiscFlags, StructureByteStride;
-    }
-
-    /// <summary>A DEFAULT-usage buffer (ID3D11Device::CreateBuffer, vtable 3).</summary>
-    private static nint RawBuffer(nint device, uint bytes, uint bindFlags, uint miscFlags)
-    {
-        var desc = new BufferDesc { ByteWidth = bytes, BindFlags = bindFlags, MiscFlags = miscFlags };
-        nint buffer = 0;
-        var hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)Vtbl(device)[3])(device, &desc, null, &buffer);
-        return Gpu.Check(hr < 0 ? 0 : buffer, hr, $"CreateBuffer ({bytes} bytes)");
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RtvDesc
-    {
-        public uint Format, Dimension, Mip, Pad0, Pad1;
-    }
-
-    private static nint CreateRtv(nint texture, out int hr)
-    {
-        var device = Gpu.Device();
-        var desc = new RtvDesc { Format = D3D11.FormatR16G16B16A16Float, Dimension = 4 /* TEXTURE2D */ };
-        nint rtv = 0;
-        hr = ((delegate* unmanaged<nint, nint, RtvDesc*, nint*, int>)Vtbl(device)[9])(device, texture, &desc, &rtv);
-        return hr < 0 ? 0 : rtv;
-    }
-
     private void RetireLow() => Retire(ref low, LowResHeader);
-
-    private void RetireRtv()
-    {
-        RetireObject(imageRtv);
-        imageRtv = imageRtvKey = 0;
-    }
 
     // ---- matrices (engine row-vector convention, double precision) ----
 
-    private static double[] Load(byte* p)
-    {
-        var f = (float*)p;
-        var m = new double[16];
-        for (var i = 0; i < 16; i++)
-            m[i] = f[i];
-        return m;
-    }
-
-    /// <summary>The view matrix's fourth column is not kept by the engine: (0, 0, 0, 1).</summary>
-    private static double[] Affine(double[] m)
-    {
-        m[3] = m[7] = m[11] = 0;
-        m[15] = 1;
-        return m;
-    }
-
-    private static double[] Rotation(double[] view)
-    {
-        var r = (double[])view.Clone();
-        r[12] = r[13] = r[14] = 0;
-        return r;
-    }
-
     /// <summary>World position of a row-vector view matrix's camera.</summary>
-    private static double[] Position(double[] v)
+    private static (double X, double Y, double Z) Position(in CameraMatrix v)
     {
         double tx = v[12], ty = v[13], tz = v[14];
-        return
-        [
+        return (
             -(tx * v[0] + ty * v[1] + tz * v[2]),
             -(tx * v[4] + ty * v[5] + tz * v[6]),
-            -(tx * v[8] + ty * v[9] + tz * v[10]),
-        ];
+            -(tx * v[8] + ty * v[9] + tz * v[10]));
     }
 
     private static double Mod(double x, double m) => x - Math.Floor(x / m) * m;
 
-    private static double[] Mul(double[] a, double[] b)
-    {
-        var r = new double[16];
-        for (var i = 0; i < 4; i++)
-        for (var j = 0; j < 4; j++)
-        {
-            double s = 0;
-            for (var k = 0; k < 4; k++)
-                s += a[i * 4 + k] * b[k * 4 + j];
-            r[i * 4 + j] = s;
-        }
-        return r;
-    }
-
-    /// <summary>Gauss-Jordan with partial pivoting; the identity if singular.</summary>
-    private static double[] Invert(double[] a)
-    {
-        var m = (double[])a.Clone();
-        var inv = new double[16];
-        for (var i = 0; i < 4; i++)
-            inv[i * 4 + i] = 1;
-        for (var c = 0; c < 4; c++)
-        {
-            var pivot = c;
-            for (var r = c + 1; r < 4; r++)
-                if (Math.Abs(m[r * 4 + c]) > Math.Abs(m[pivot * 4 + c]))
-                    pivot = r;
-            if (Math.Abs(m[pivot * 4 + c]) < 1e-12)
-            {
-                var id = new double[16];
-                for (var i = 0; i < 4; i++)
-                    id[i * 4 + i] = 1;
-                return id;
-            }
-            if (pivot != c)
-                for (var k = 0; k < 4; k++)
-                {
-                    (m[c * 4 + k], m[pivot * 4 + k]) = (m[pivot * 4 + k], m[c * 4 + k]);
-                    (inv[c * 4 + k], inv[pivot * 4 + k]) = (inv[pivot * 4 + k], inv[c * 4 + k]);
-                }
-            var d = m[c * 4 + c];
-            for (var k = 0; k < 4; k++)
-            {
-                m[c * 4 + k] /= d;
-                inv[c * 4 + k] /= d;
-            }
-            for (var r = 0; r < 4; r++)
-            {
-                if (r == c)
-                    continue;
-                var f = m[r * 4 + c];
-                if (f == 0)
-                    continue;
-                for (var k = 0; k < 4; k++)
-                {
-                    m[r * 4 + k] -= f * m[c * 4 + k];
-                    inv[r * 4 + k] -= f * inv[c * 4 + k];
-                }
-            }
-        }
-        return inv;
-    }
-
     /// <summary>Row-vector matrix as stored: HLSL reads it column-major, so mul(M, v) there is v · M here.</summary>
-    private static Matrix4x4 ToMatrix(double[] m) => new(
+    private static Matrix4x4 ToMatrix(in CameraMatrix m) => new(
         (float)m[0], (float)m[1], (float)m[2], (float)m[3],
         (float)m[4], (float)m[5], (float)m[6], (float)m[7],
         (float)m[8], (float)m[9], (float)m[10], (float)m[11],
@@ -1071,7 +920,7 @@ internal sealed unsafe class RainFeature : Feature
         gameRain.Dispose();
         Shared = default;
         RetireLow();
-        RetireRtv();
+        imageRtv.Retire(this);
         Retire(ref hits);
     }
 }

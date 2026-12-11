@@ -14,7 +14,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
-using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.DepthOfField;
 
@@ -42,12 +41,12 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     public enum DofSlot { Transparent, GameSlot }
 
-    private readonly record struct SlotInfo(uint Key, int ImageEntry, int Depth, string Text);
+    private readonly record struct SlotInfo(uint Key, string Text);
 
     private static readonly SlotInfo[] Slots =
     [
-        new(0xCB7FFFFE, KernelOffsets.RenderTargets.StageB, KernelOffsets.RenderTargets.TransparentDepth, "B/0x7FFFFE, stage-B image, depth +0xE8"),
-        new(0xCC000080, KernelOffsets.RenderTargets.StageC, KernelOffsets.RenderTargets.DepthCopy, "C/C/0x80, stage-C image, depth +0x88"),
+        new(0xCB7FFFFE, "B/0x7FFFFE, stage-B image, depth +0xE8"),
+        new(0xCC000080, "C/C/0x80, stage-C image, depth +0x88"),
     ];
 
     /// <summary>The one switch for where the pass runs and which depth it reads.</summary>
@@ -209,18 +208,18 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         if (pipeline == null)
             return;
         var slot = Slots[(int)Slot];
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
         }
-        var image = *(KernelTexture**)((byte*)rtm + slot.ImageEntry);
+        var image = Slot == DofSlot.Transparent ? rt.StageB : rt.StageC;
         if (image == null)
-            image = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var depth = *(KernelTexture**)((byte*)rtm + slot.Depth);
-        var depthMain = rtm->DepthStencil;
-        if (!Ready(image) || !Ready(depth) || !Ready(depthMain) || image->D3D11Texture2D == null)
+            image = rt.SceneColor;
+        var depth = Slot == DofSlot.Transparent ? rt.TransparentDepth : rt.DepthCopy;
+        var depthMain = rt.DepthStencil;
+        if (!Gpu.HasShaderView(image) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(depthMain) || image->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
             return;
@@ -238,15 +237,12 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(image->ActualWidth, allocW), Math.Min(image->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(image);
         if (w == 0 || h == 0)
             return;
 
-        var manager3d = Manager.Instance();
-        var camera = manager3d == null ? null : manager3d->MainCamera;
-        if (camera == null || camera->IsOrtho)
+        var camera = Host.PerspectiveCamera;
+        if (camera == null)
         {
             state = "no perspective main camera";
             return;
@@ -299,11 +295,11 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         state = $"{w}×{h}, half {constants.HalfWidth}×{constants.HalfHeight}, {slot.Text}";
     }
 
-    private Constants BuildConstants(RenderCamera* camera, uint w, uint h)
+    private Constants BuildConstants(FrameCamera camera, uint w, uint h)
     {
-        var view = Load((byte*)&camera->ViewMatrix);
-        var proj = Load((byte*)&camera->ProjectionMatrix2);
-        var invProj = Invert(proj);
+        var view = camera.View;
+        var proj = camera.Projection;
+        var invProj = camera.InverseProjection;
         var p22 = Math.Abs(proj[5]);
         focalLength = (float)(SensorHeight * 0.5 * p22);
 
@@ -365,7 +361,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         focusSource = source;
         maxCoc = MathF.Min(MaxCocPixels, MathF.Round(h * MaxCocShare));
 
-        Vector4 Column(double[] a, int c) => new((float)a[c], (float)a[4 + c], (float)a[8 + c], (float)a[12 + c]);
+        Vector4 Column(in CameraMatrix a, int c) => new((float)a[c], (float)a[4 + c], (float)a[8 + c], (float)a[12 + c]);
         uint hw = (w + 1) / 2, hh = (h + 1) / 2;
         return new Constants
         {
@@ -380,7 +376,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     /// View distance (m, along the camera's forward axis) of the GPose target in GPose, else of the local player: the
     /// actor position plus 0.85 of its height (about the chest; unverified against bones). 0 if there is none.
     /// </summary>
-    private static float AutoFocus(double[] view, out string target)
+    private static float AutoFocus(in CameraMatrix view, out string target)
     {
         GameObject* obj = null;
         target = "none";
@@ -413,65 +409,6 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         return distance > 0.05f ? distance : 0;
     }
 
-    private static double[] Load(byte* p)
-    {
-        var f = (float*)p;
-        var m = new double[16];
-        for (var i = 0; i < 16; i++)
-            m[i] = f[i];
-        return m;
-    }
-
-    /// <summary>Gauss-Jordan with partial pivoting; the identity if singular.</summary>
-    private static double[] Invert(double[] a)
-    {
-        var m = (double[])a.Clone();
-        var inv = new double[16];
-        for (var i = 0; i < 4; i++)
-            inv[i * 4 + i] = 1;
-        for (var c = 0; c < 4; c++)
-        {
-            var pivot = c;
-            for (var r = c + 1; r < 4; r++)
-                if (Math.Abs(m[r * 4 + c]) > Math.Abs(m[pivot * 4 + c]))
-                    pivot = r;
-            if (Math.Abs(m[pivot * 4 + c]) < 1e-12)
-            {
-                var id = new double[16];
-                for (var i = 0; i < 4; i++)
-                    id[i * 4 + i] = 1;
-                return id;
-            }
-            if (pivot != c)
-                for (var k = 0; k < 4; k++)
-                {
-                    (m[c * 4 + k], m[pivot * 4 + k]) = (m[pivot * 4 + k], m[c * 4 + k]);
-                    (inv[c * 4 + k], inv[pivot * 4 + k]) = (inv[pivot * 4 + k], inv[c * 4 + k]);
-                }
-            var d = m[c * 4 + c];
-            for (var k = 0; k < 4; k++)
-            {
-                m[c * 4 + k] /= d;
-                inv[c * 4 + k] /= d;
-            }
-            for (var r = 0; r < 4; r++)
-            {
-                if (r == c)
-                    continue;
-                var f = m[r * 4 + c];
-                if (f == 0)
-                    continue;
-                for (var k = 0; k < 4; k++)
-                {
-                    m[r * 4 + k] -= f * m[c * 4 + k];
-                    inv[r * 4 + k] -= f * inv[c * 4 + k];
-                }
-            }
-        }
-        return inv;
-    }
-
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     // ---- render thread ----
 
@@ -519,58 +456,38 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
             // early-out: the frame's depth range → largest CoC → indirect arguments (zero work when < 1 px)
             uav[0] = p->ArgsUav;
-            Bind(ctx, p->Reset, srv, 0, uav, 1);
-            D3D11.Dispatch(ctx, 1, 1, 1);
+            D3D11State.DispatchCompute(ctx, p->Reset, srv, 0, uav, 1, 1, 1);
             srv[0] = depth; srv[1] = depthMain;
-            Bind(ctx, p->Reduce, srv, 2, uav, 1);
-            D3D11.Dispatch(ctx, (c->Width + 31) / 32, (c->Height + 31) / 32, 1);
-            Bind(ctx, p->Args, srv, 0, uav, 1);
-            D3D11.Dispatch(ctx, 1, 1, 1);
-            Bind(ctx, 0, srv, 0, uav, 0); // the arguments buffer is read as such only when no longer a UAV
+            D3D11State.DispatchCompute(ctx, p->Reduce, srv, 2, uav, 1, (c->Width + 31) / 32, (c->Height + 31) / 32);
+            D3D11State.DispatchCompute(ctx, p->Args, srv, 0, uav, 1, 1, 1);
+            D3D11State.BindCompute(ctx, 0, srv, 0, uav, 0); // the arguments buffer is read as such only when no longer a UAV
 
             srv[0] = image; srv[1] = depth; srv[2] = depthMain;
             uav[0] = t->PrepUav; uav[1] = t->TileUav;
-            Bind(ctx, p->Prep, srv, 3, uav, 2);
-            DispatchIndirect(ctx, p->ArgsBuffer, 0);
+            D3D11State.BindCompute(ctx, p->Prep, srv, 3, uav, 2);
+            D3D11.DispatchIndirect(ctx, p->ArgsBuffer, 0);
 
             srv[0] = t->TileSrv;
             uav[0] = t->NeighborUav;
-            Bind(ctx, p->Neighbor, srv, 1, uav, 1);
-            DispatchIndirect(ctx, p->ArgsBuffer, 12);
+            D3D11State.BindCompute(ctx, p->Neighbor, srv, 1, uav, 1);
+            D3D11.DispatchIndirect(ctx, p->ArgsBuffer, 12);
 
             srv[0] = t->PrepSrv; srv[1] = t->NeighborSrv;
             uav[0] = t->FarUav; uav[1] = t->NearUav;
-            Bind(ctx, p->Gather, srv, 2, uav, 2);
-            DispatchIndirect(ctx, p->ArgsBuffer, 24);
-            Bind(ctx, 0, srv, 0, uav, 0);
+            D3D11State.BindCompute(ctx, p->Gather, srv, 2, uav, 2);
+            D3D11.DispatchIndirect(ctx, p->ArgsBuffer, 24);
+            D3D11State.BindCompute(ctx, 0, srv, 0, uav, 0);
 
             // composite: a full-screen triangle blended into the image (rgb only)
-            var rtv = v->ImageRtv;
-            Vtbl(ctx, 33, out var omSetRenderTargets);
-            ((delegate* unmanaged<nint, uint, nint*, nint, void>)omSetRenderTargets)(ctx, 1, &rtv, 0);
-            var viewport = stackalloc float[6] { 0, 0, c->Width, c->Height, 0, 1 };
-            Vtbl(ctx, 44, out var rsSetViewports);
-            ((delegate* unmanaged<nint, uint, float*, void>)rsSetViewports)(ctx, 1, viewport);
-            Vtbl(ctx, 35, out var omSetBlendState);
-            ((delegate* unmanaged<nint, nint, float*, uint, void>)omSetBlendState)(ctx, p->Blend, null, 0xFFFFFFFF);
-            Vtbl(ctx, 36, out var omSetDepthStencilState);
-            ((delegate* unmanaged<nint, nint, uint, void>)omSetDepthStencilState)(ctx, 0, 0);
-            Vtbl(ctx, 43, out var rsSetState);
-            ((delegate* unmanaged<nint, nint, void>)rsSetState)(ctx, 0);
-            Vtbl(ctx, 17, out var iaSetInputLayout);
-            ((delegate* unmanaged<nint, nint, void>)iaSetInputLayout)(ctx, 0);
-            Vtbl(ctx, 24, out var iaSetTopology);
-            ((delegate* unmanaged<nint, uint, void>)iaSetTopology)(ctx, 4); // triangle list
-            Vtbl(ctx, 30, out var setPredication);
-            ((delegate* unmanaged<nint, nint, int, void>)setPredication)(ctx, 0, 0);
+            D3D11State.SetRenderTarget(ctx, v->ImageRtv);
+            D3D11State.SetDrawState(ctx, 0, p->Blend, 0, new D3D11.Viewport { Width = c->Width, Height = c->Height, MaxDepth = 1 });
             D3D11State.SetGraphicsShaders(ctx, p->CompositeVs, p->CompositePs);
             srv[0] = depth; srv[1] = depthMain; srv[2] = t->FarSrv; srv[3] = t->NearSrv;
             srv[4] = v->Stencil; srv[5] = v->StencilMain;
             D3D11State.PsSetShaderResources(ctx, 6, srv);
             D3D11State.PsSetConstantBuffer(ctx, p->Constants);
             D3D11Views.PsSetSampler(ctx, 0, p->Sampler);
-            Vtbl(ctx, 40, out var drawInstancedIndirect);
-            ((delegate* unmanaged<nint, nint, uint, void>)drawInstancedIndirect)(ctx, p->ArgsBuffer, 36);
+            D3D11.DrawInstancedIndirect(ctx, p->ArgsBuffer, 36);
             var none = stackalloc nint[6];
             D3D11State.PsSetShaderResources(ctx, 6, none);
         }
@@ -578,30 +495,6 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         {
             D3D11State.Restore(&saved, ctx);
         }
-    }
-
-    private static void Vtbl(nint com, int index, out nint function) => function = (nint)(*(void***)com)[index];
-
-    private static void DispatchIndirect(nint ctx, nint buffer, uint offset)
-    {
-        Vtbl(ctx, 42, out var f);
-        ((delegate* unmanaged<nint, nint, uint, void>)f)(ctx, buffer, offset);
-    }
-
-    /// <summary>All CS inputs and outputs off first (an SRV of a resource bound as a UAV is dropped by D3D), then
-    /// outputs, inputs, shader.</summary>
-    private static void Bind(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount)
-    {
-        var s = stackalloc nint[D3D11State.Slots];
-        var u = stackalloc nint[D3D11State.Slots];
-        D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-        for (var i = 0; i < uavCount; i++)
-            u[i] = uav[i];
-        D3D11State.CsSetUnorderedAccessViews(ctx, D3D11State.Slots, u);
-        for (var i = 0; i < srvCount; i++)
-            s[i] = srv[i];
-        D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-        D3D11State.CsSetShader(ctx, shader);
     }
 
     // ---- main thread: creating and releasing ----
@@ -622,50 +515,14 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         {
             Rt0 = new D3D11.RenderTargetBlendDesc
             {
-                BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = BlendInvSrcAlpha, BlendOp = D3D11.BlendOpAdd,
+                BlendEnable = 1, SrcBlend = D3D11.BlendOne, DestBlend = D3D11.BlendInvSrcAlpha, BlendOp = D3D11.BlendOpAdd,
                 SrcBlendAlpha = D3D11.BlendZero, DestBlendAlpha = D3D11.BlendOne, BlendOpAlpha = D3D11.BlendOpAdd,
                 WriteMask = 7,
             },
         });
-        (p->ArgsBuffer, p->ArgsUav) = CreateArgsBuffer(s.Device);
+        (p->ArgsBuffer, p->ArgsUav) = Gpu.IndirectArgsBuffer(16);
         p->Constants = s.ConstantBuffer((uint)sizeof(Constants));
         p->Sampler = s.LinearClampSampler();
-    }
-
-    private const int BlendInvSrcAlpha = 6;   // D3D11_BLEND_INV_SRC_ALPHA
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BufferDesc
-    {
-        public uint ByteWidth, Usage, BindFlags, CpuAccessFlags, MiscFlags, StructureByteStride;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ViewDesc
-    {
-        public uint Format, Dimension, A, B, C;
-    }
-
-    /// <summary>16 uints of indirect arguments (DRAWINDIRECT_ARGS | ALLOW_RAW_VIEWS) and a raw UAV of them.</summary>
-    private static (nint Buffer, nint Uav) CreateArgsBuffer(nint device)
-    {
-        var desc = new BufferDesc { ByteWidth = 64, BindFlags = D3D11.BindUnorderedAccess, MiscFlags = 0x10 | 0x20 };
-        nint buffer = 0;
-        Vtbl(device, 3, out var createBuffer);
-        var hr = ((delegate* unmanaged<nint, BufferDesc*, void*, nint*, int>)createBuffer)(device, &desc, null, &buffer);
-        if (hr < 0 || buffer == 0)
-            throw new InvalidOperationException($"CreateBuffer (indirect arguments): hr 0x{hr:X8}");
-        // R32_TYPELESS, D3D11_UAV_DIMENSION_BUFFER, first 0, 16 elements, D3D11_BUFFER_UAV_FLAG_RAW
-        var view = new ViewDesc { Format = 39, Dimension = 1, A = 0, B = 16, C = 1 };
-        nint uav = 0;
-        Vtbl(device, 8, out var createUav);
-        hr = ((delegate* unmanaged<nint, nint, ViewDesc*, nint*, int>)createUav)(device, buffer, &view, &uav);
-        if (hr < 0 || uav == 0)
-        {
-            D3DCompiler.Release(buffer);
-            throw new InvalidOperationException($"CreateUnorderedAccessView (indirect arguments): hr 0x{hr:X8}");
-        }
-        return (buffer, uav);
     }
 
     /// <summary>The image's RTV (RGBA16F, mip 0) and the two depths' stencil SRVs (X24_TYPELESS_G8_UINT), for these
@@ -681,11 +538,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
             return false;
         var device = Gpu.Device();
         var v = (Views*)NativeMemory.AllocZeroed((nuint)sizeof(Views));
-        var rtvDesc = new ViewDesc { Format = D3D11.FormatR16G16B16A16Float, Dimension = 4 }; // TEXTURE2D, mip 0
-        nint rtv = 0;
-        Vtbl(device, 9, out var createRtv);
-        var hr = ((delegate* unmanaged<nint, nint, ViewDesc*, nint*, int>)createRtv)(device, keys.Item1, &rtvDesc, &rtv);
-        v->ImageRtv = hr < 0 ? 0 : rtv;
+        v->ImageRtv = D3D11.CreateRenderTargetView(device, keys.Item1, D3D11.FormatR16G16B16A16Float, out var hr);
         const uint X24G8Uint = 47;
         v->Stencil = keys.Item2 == 0 ? 0 : D3D11Views.CreateSrv(device, keys.Item2, X24G8Uint, D3D11Views.SrvTexture2D, 0, 1);
         v->StencilMain = keys.Item3 == 0 ? 0 : D3D11Views.CreateSrv(device, keys.Item3, X24G8Uint, D3D11Views.SrvTexture2D, 0, 1);

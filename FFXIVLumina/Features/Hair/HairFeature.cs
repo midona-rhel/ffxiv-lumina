@@ -175,8 +175,7 @@ internal sealed unsafe class HairFeature : Feature
     // the special-shadow map's allocated size, packed as the pipeline's variant
     private static int SpecialMapSize()
     {
-        var rtm = RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SpecialShadow);
+        var map = FrameTargets.Current.SpecialShadow;
         return map == null ? 0 : Pack(map->AllocatedWidth, map->AllocatedHeight);
     }
 
@@ -188,17 +187,17 @@ internal sealed unsafe class HairFeature : Feature
         var pipeline = program.Current;
         if (pipeline == null)
             return;
-        var rtm = RenderTargetManager.Instance();
+        var rt = Host.Targets;
         var m = Manager.Instance();
         var camera = m == null ? null : m->MainCamera;
-        if (rtm == null || camera == null || camera->IsOrtho)
+        if (!rt.Ready || camera == null || camera->IsOrtho)
         {
             state = "waiting for the render targets and a perspective camera";
             return;
         }
-        var atlas = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ShadowAtlas);
-        var map = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SpecialShadow);
-        if (!Ready(atlas) || atlas->AllocatedWidth == 0 || map == null || map->D3D11Texture2D == null)
+        var atlas = rt.ShadowAtlas;
+        var map = rt.SpecialShadow;
+        if (!Gpu.HasShaderView(atlas) || atlas->AllocatedWidth == 0 || map == null || map->D3D11Texture2D == null)
         {
             state = "no sun shadow maps (shadows off?): nothing added";
             return;
@@ -326,10 +325,11 @@ internal sealed unsafe class HairFeature : Feature
             SpecialInfo = specialInfo,
         };
 
-        uint rw = rtm->Resolution_Width, rh = rtm->Resolution_Height;
+        var (rw, rh) = Host.Geometry.RenderSize;
         var copy = pipeline->MapCopySrv;
-        var opaque = MakeLayer((byte*)rtm, KernelOffsets.RenderTargets.G0, KernelOffsets.RenderTargets.G1, KernelOffsets.RenderTargets.G2, KernelOffsets.RenderTargets.G4, rtm->ViewPosition, KernelOffsets.RenderTargets.Diffuse, atlas, copy, rw, rh, 0, c);
-        var edge = MakeLayer((byte*)rtm, KernelOffsets.RenderTargets.EdgeG0, KernelOffsets.RenderTargets.EdgeG1, KernelOffsets.RenderTargets.EdgeG2, KernelOffsets.RenderTargets.EdgeG4, *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.EdgeViewPosition), KernelOffsets.RenderTargets.EdgeDiffuse, atlas,
+        var opaqueG0 = rt.G0;
+        var opaque = MakeLayer(opaqueG0, rt.G0, rt.G1, rt.G2, rt.G4, rt.ViewPosition, rt.Diffuse, atlas, copy, rw, rh, 0, c);
+        var edge = MakeLayer(opaqueG0, rt.EdgeG0, rt.EdgeG1, rt.EdgeG2, rt.EdgeG4, rt.EdgeViewPosition, rt.EdgeDiffuse, atlas,
                              copy, rw, rh, 1, c);
         if (opaque == null)
         {
@@ -352,9 +352,9 @@ internal sealed unsafe class HairFeature : Feature
 
         if (debugMode != 0)
         {
-            var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+            var scene = rt.SceneColor;
             var source = debugMode == 2 ? edge : opaque;
-            if (source != null && Ready(scene) && Rtv(scene) != 0)
+            if (source != null && Gpu.HasShaderView(scene) && Rtv(scene) != 0)
             {
                 var d = source.Value;
                 d.Target = scene;
@@ -399,22 +399,17 @@ internal sealed unsafe class HairFeature : Feature
     }
 
     /// <summary>One layer's inputs and viewport; null when its targets are not there or not of one size.</summary>
-    private static Layer? MakeLayer(byte* rtm, int g0o, int g1o, int g2o, int g4o, KernelTexture* vp, int targeto,
-                                    KernelTexture* atlas, nint map, uint renderW, uint renderH, int layer, Constants c)
+    private static Layer? MakeLayer(KernelTexture* opaque, KernelTexture* g0, KernelTexture* g1, KernelTexture* g2, KernelTexture* g4,
+                                    KernelTexture* vp, KernelTexture* target, KernelTexture* atlas, nint map,
+                                    uint renderW, uint renderH, int layer, Constants c)
     {
-        var g0 = *(KernelTexture**)(rtm + g0o);
-        var g1 = *(KernelTexture**)(rtm + g1o);
-        var g2 = *(KernelTexture**)(rtm + g2o);
-        var g4 = *(KernelTexture**)(rtm + g4o);
-        var target = *(KernelTexture**)(rtm + targeto);
-        if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g4) || !Ready(vp) || Rtv(target) == 0 || map == 0)
+        if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g4) || !Gpu.HasShaderView(vp) || Rtv(target) == 0 || map == 0)
             return null;
         uint allocW = g0->AllocatedWidth, allocH = g0->AllocatedHeight;
         if (allocW == 0 || allocH == 0 || vp->AllocatedWidth != allocW || target->AllocatedWidth != allocW
             || g4->AllocatedWidth != allocW || g1->AllocatedWidth != allocW || g2->AllocatedWidth != allocW)
             return null;
         // the render size is the opaque set's; a smaller semitransparent set scales it
-        var opaque = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
         uint w = renderW, h = renderH;
         if (opaque != null && opaque->AllocatedWidth != 0 && opaque->AllocatedWidth != allocW)
         {
@@ -465,7 +460,6 @@ internal sealed unsafe class HairFeature : Feature
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 

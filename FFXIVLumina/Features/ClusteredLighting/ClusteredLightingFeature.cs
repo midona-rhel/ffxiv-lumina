@@ -177,18 +177,17 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
         var pipeline = program.Current;
         if (pipeline == null)
             return;
-        var rtm = RenderTargetManager.Instance();
-        var renderer = Manager.Instance();
-        var camera = renderer == null ? null : renderer->MainCamera;
-        if (rtm == null || camera == null || camera->IsOrtho)
+        var rt = Host.Targets;
+        var camera = Host.PerspectiveCamera;
+        if (!rt.Ready || camera == null)
         {
             state = "waiting for a perspective main view";
             return;
         }
 
-        var normal = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
-        var diffuse = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.Diffuse);
-        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
+        var normal = rt.G0;
+        var diffuse = rt.Diffuse;
+        var depth = rt.DepthCopy;
         if (Srv(normal) == 0 || Srv(depth) == 0 || Rtv(diffuse) == 0
             || diffuse->TextureFormat != TextureFormat.R11G11B10_FLOAT
             || depth->TextureFormat != TextureFormat.D24_UNORM_S8_UINT_3
@@ -197,18 +196,13 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             state = "waiting for matching opaque targets";
             return;
         }
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > diffuse->AllocatedWidth || h > diffuse->AllocatedHeight)
-            (w, h) = (Math.Min(diffuse->ActualWidth, diffuse->AllocatedWidth),
-                      Math.Min(diffuse->ActualHeight, diffuse->AllocatedHeight));
+        var (w, h) = Host.Geometry.RenderSizeFor(diffuse);
         if (w == 0 || h == 0)
             return;
         var target = diffuse;
         if (mode == GridView)
         {
-            target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
-            if (target == null)
-                target = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+            target = rt.StageDOrSceneColor;
             if (!ReadyTarget(target, w, h, TextureFormat.R16G16B16A16_FLOAT))
             {
                 state = "waiting for the scene color target";
@@ -216,10 +210,8 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             }
         }
 
-        var view = *(Matrix4x4*)&camera->ViewMatrix;
-        var proj = *(Matrix4x4*)&camera->ProjectionMatrix2;
-        view.M14 = view.M24 = view.M34 = 0;
-        view.M44 = 1;
+        var view = camera.ViewMatrix;
+        var proj = camera.ProjectionMatrix;
         float near = (proj.M43 - proj.M44) / (proj.M33 - proj.M34);
         if (!Matrix4x4.Invert(view, out var inverse) || !(near > 0) || !float.IsFinite(near)
             || !float.IsFinite(1f / proj.M11 + 1f / proj.M22 + proj.M31 + proj.M32)

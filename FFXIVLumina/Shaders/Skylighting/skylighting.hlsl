@@ -3,9 +3,9 @@
 
 // ## Skylighting
 // SKYLIGHT_MIN_VISIBILITY: share of the sky light still reaching fully covered surfaces (bounce off the surroundings)
-#define SKYLIGHT_MIN_VISIBILITY 0.15 // [0, 1] Changes how dark fully covered places get.
+#define SKYLIGHT_MIN_VISIBILITY 0.15 // [0, 1] Minimum light | Changes how dark fully covered places get.
 // ## Debug
-#define SKYLIGHT_DEBUG 0 // [0, 4] 0 Off; 1 Applied skylight: Shows the ambient multiplier. White leaves ambient lighting at full strength.; 2 Last capture: Holds one sky capture until the view is reopened.; 3 No sky light: Removes the sky light everywhere.; 4 Ground map: Green where the ground map matches.
+#define SKYLIGHT_DEBUG 0 // [0, 4] Debug view | 0 Off; 1 Applied skylight: Shows the ambient multiplier. White leaves ambient lighting at full strength.; 2 Last capture: Holds one sky capture until the view is reopened.; 3 No sky light: Removes the sky light everywhere.; 4 Ground map: Green where the ground map matches.
 
 // SKY_PASS is defined by SkylightingFeature per compiled entry point.
 #define PASS_UPDATE 1

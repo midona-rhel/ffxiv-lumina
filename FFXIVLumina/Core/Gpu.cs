@@ -1,4 +1,5 @@
 using System;
+using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 using FFXIVLumina.Native;
 
 namespace FFXIVLumina.Core;
@@ -6,6 +7,8 @@ namespace FFXIVLumina.Core;
 /// <summary>Helpers for making D3D11 objects. Safe on the main thread and on build workers.</summary>
 internal static unsafe class Gpu
 {
+    public static bool HasShaderView(KernelTexture* texture) => texture != null && texture->D3D11ShaderResourceView != null;
+
     /// <summary>The game's D3D11 device. Throws if the game has not created it yet.</summary>
     public static nint Device()
     {
@@ -76,5 +79,39 @@ internal static unsafe class Gpu
             throw new InvalidOperationException($"views of a {count}×{stride} buffer: hr 0x{hr:X8}");
         }
         return (buffer, srv, view);
+    }
+
+    private const uint UavBuffer = 1, SrvBufferEx = 11, BufferRaw = 1;
+
+    /// <summary>Makes a raw indirect-arguments buffer of <paramref name="uintCount"/> 32-bit words and its raw UAV.</summary>
+    public static (nint Buffer, nint Uav) IndirectArgsBuffer(uint uintCount)
+    {
+        var device = Device();
+        var buffer = Check(D3D11.CreateRawBuffer(device, checked(uintCount * 4), D3D11.BindUnorderedAccess,
+            D3D11.MiscDrawIndirectArgs | D3D11.MiscBufferAllowRawViews, out var hr), hr, $"indirect args ({uintCount} uints)");
+        var uav = D3D11Views.CreateUav(device, buffer, D3D11.FormatR32Typeless, UavBuffer, 0, uintCount, BufferRaw);
+        if (uav == 0)
+        {
+            D3DCompiler.Release(buffer);
+            throw new InvalidOperationException($"indirect args UAV ({uintCount} uints)");
+        }
+        return (buffer, uav);
+    }
+
+    /// <summary>Makes a raw ByteAddressBuffer of <paramref name="uintCount"/> 32-bit words and its SRV and UAV.</summary>
+    public static (nint Buffer, nint Srv, nint Uav) RawBuffer(uint uintCount)
+    {
+        var device = Device();
+        var buffer = Check(D3D11.CreateRawBuffer(device, checked(uintCount * 4), D3D11.BindShaderResource | D3D11.BindUnorderedAccess,
+            D3D11.MiscBufferAllowRawViews, out var hr), hr, $"raw buffer ({uintCount} uints)");
+        var srv = D3D11Views.CreateSrv(device, buffer, D3D11.FormatR32Typeless, SrvBufferEx, 0, uintCount, BufferRaw);
+        var uav = srv == 0 ? 0 : D3D11Views.CreateUav(device, buffer, D3D11.FormatR32Typeless, UavBuffer, 0, uintCount, BufferRaw);
+        if (srv == 0 || uav == 0)
+        {
+            D3DCompiler.Release(srv);
+            D3DCompiler.Release(buffer);
+            throw new InvalidOperationException($"raw buffer views ({uintCount} uints)");
+        }
+        return (buffer, srv, uav);
     }
 }

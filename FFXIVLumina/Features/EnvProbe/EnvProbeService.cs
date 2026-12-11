@@ -930,18 +930,16 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     /// <summary>The water-height measurement for the next frame's water plane (water_level.hlsl).</summary>
     private void RecordLevel(nint context)
     {
-        var rtm = RenderTargetManager.Instance();
+        var rt = FrameTargets.Current;
         var m = Manager.Instance();
         var camera = m == null ? null : m->MainCamera;
-        if (rtm == null || camera == null)
+        if (!rt.Ready || camera == null)
             return;
-        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
-        var position = rtm->ViewPosition;
+        var depth = rt.DepthCopy;
+        var position = rt.ViewPosition;
         if (depth == null || position == null)
             return;
-        uint rw = rtm->Resolution_Width, rh = rtm->Resolution_Height;
-        if (rw == 0 || rh == 0 || rw > position->AllocatedWidth || rh > position->AllocatedHeight)
-            (rw, rh) = (position->AllocatedWidth, position->AllocatedHeight);
+        var (rw, rh) = FrameGeometry.Read().RenderSizeFor(position);
         var p = (float*)&camera->ProjectionMatrix2;
         var v = *(Matrix4x4*)&camera->ViewMatrix;
         // world = (view - T) · Rᵀ, so world y = dot(view - T, R's second row)
@@ -964,11 +962,11 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     /// cascade clip per cascade camera, up to the atlas's tile count; the atlas, or null with none found.</summary>
     private KernelTexture* ReadCascades(RelightConstants* c)
     {
-        var rtm = RenderTargetManager.Instance();
+        var rt = FrameTargets.Current;
         var m = Manager.Instance();
-        if (rtm == null || m == null)
+        if (!rt.Ready || m == null)
             return null;
-        var atlas = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ShadowAtlas);
+        var atlas = rt.ShadowAtlas;
         if (atlas == null || atlas->D3D11ShaderResourceView == null || atlas->AllocatedWidth == 0)
         {
             cascadeState = "no atlas";

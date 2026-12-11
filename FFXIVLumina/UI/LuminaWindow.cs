@@ -294,7 +294,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
             // a combo of the views by name; the selected one's sentence wrapped under it
             var current = (int)MathF.Round(value);
             var selectedView = views.FirstOrDefault(v => v.Value == current);
-            using (var combo = ImRaii.Combo("Debug view", selectedView.Name ?? current.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+            using (var combo = ImRaii.Combo(t.Label, selectedView.Name ?? current.ToString(System.Globalization.CultureInfo.InvariantCulture)))
             {
                 if (combo)
                     foreach (var v in views)
@@ -313,13 +313,13 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         if (t.Toggle)
         {
             var b = value >= 0.5f;
-            if (ImGui.Checkbox(t.Name, ref b))
+            if (ImGui.Checkbox(t.Label, ref b))
                 features.Set(f, t, b ? 1 : 0, commit: true);
         }
         else if (t.Whole)
         {
             var i = (int)MathF.Round(value);
-            if (ImGui.SliderInt(t.Name, ref i, (int)t.Min, (int)t.Max))
+            if (ImGui.SliderInt(t.Label, ref i, (int)t.Min, (int)t.Max))
                 features.Set(f, t, i, commit: false);
             if (ImGui.IsItemDeactivatedAfterEdit())
                 features.Commit();
@@ -327,7 +327,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         else
         {
             var v = value;
-            if (ImGui.SliderFloat(t.Name, ref v, t.Min, t.Max, "%.4g"))
+            if (ImGui.SliderFloat(t.Label, ref v, t.Min, t.Max, "%.4g"))
                 features.Set(f, t, v, commit: false);   // live: a runtime parameter, no recompile
             if (ImGui.IsItemDeactivatedAfterEdit())
                 features.Commit(recompile: !features.ParamLayout.ContainsKey(t.Name));

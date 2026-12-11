@@ -50,12 +50,12 @@
 
 // ## Look
 // MB_SHUTTER: exposure as a share of the frame time (0.5 = 180° shutter)
-#define MB_SHUTTER 0.5 // [0, 2] Changes the length of the motion blur.
+#define MB_SHUTTER 0.5 // [0, 2] Blur length | Changes the length of the motion blur.
 // MB_SAMPLES: samples per pixel along the blur (an even count)
-#define MB_SAMPLES 8.0 // [4, 32] Changes how smooth the motion blur is; higher costs more.
+#define MB_SAMPLES 8.0 // [4, 32] Blur samples | Smooths the blur along moving edges.
 // ## Debug
 // MB_DEBUG: 1 blur vector of the chosen mode (black = no motion); 2 neighbour-max tiles; 3 moving objects (white); 4 own blur across the neighbour max (red, 8 px = full)
-#define MB_DEBUG 0 // [0, 4] 0 Off; 1 Blur direction: Shows how each pixel is smeared.; 2 Blur tiles: Shows the largest blur in each tile.; 3 Moving objects: Moving objects show white.; 4 Own blur: Red where a pixel's own blur is large.
+#define MB_DEBUG 0 // [0, 4] Debug view | 0 Off; 1 Blur direction: Shows how each pixel is smeared.; 2 Blur tiles: Shows the largest blur in each tile.; 3 Moving objects: Moving objects show white.; 4 Own blur: Red where a pixel's own blur is large.
 
 // Tile size in display pixels = the longest blur radius (neighbour max reaches one tile). MotionBlurFeature.Tile matches.
 static const int TILE = 40;

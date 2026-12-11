@@ -198,7 +198,7 @@ internal sealed unsafe class BloomFeature : Feature
             ImGui.EndCombo();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Vanilla matches the game's emissive glare; Cinematic adds soft lens glow; Custom unlocks the sliders below.");
+            ImGui.SetTooltip("Chooses between Vanilla glare, Cinematic lens glow, or Custom sliders.");
     }
 
     public override string? SetSetting(string name, string value)
@@ -283,15 +283,13 @@ internal sealed unsafe class BloomFeature : Feature
 
     private bool Prepare(ref Arg arg)
     {
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return false;
         }
-        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.StageD);
-        if (color == null)
-            color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
+        var color = rt.StageDOrSceneColor;
         if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
         {
             state = "waiting for the render targets";
@@ -304,9 +302,7 @@ internal sealed unsafe class BloomFeature : Feature
             return false;
         }
         uint allocW = color->AllocatedWidth, allocH = color->AllocatedHeight;
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(color->ActualWidth, allocW), Math.Min(color->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(color);
         if (w < 64 || h < 64)
             return false;
         if (targets == null || targets->Width != allocW || targets->Height != allocH)
@@ -338,11 +334,11 @@ internal sealed unsafe class BloomFeature : Feature
         return true;
     }
 
-    private static nint* RecordGlareSource(nint context)
+    private nint* RecordGlareSource(nint context)
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var a = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.GlareSourceA);
-        var b = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.GlareSourceB);
+        var rt = Host.Targets;
+        var a = rt.GlareSourceA;
+        var b = rt.GlareSourceB;
         var kernel = (Context*)context;
         kernel->SortKey = GlareDrawKey;
         var source = (nint*)kernel->AllocateCommand((ulong)sizeof(nint));
@@ -516,11 +512,7 @@ internal sealed unsafe class BloomFeature : Feature
     private static void Dispatch(nint ctx, nint shader, PassConstants* c, nint constants, nint* inputs, nint* outputs, nint* empty)
     {
         D3D11.UpdateSubresource(ctx, constants, c);
-        D3D11State.CsSetShaderResources(ctx, 4, empty);
-        D3D11State.CsSetUnorderedAccessViews(ctx, 2, outputs);
-        D3D11State.CsSetShaderResources(ctx, 4, inputs);
-        D3D11State.CsSetShader(ctx, shader);
-        D3D11.Dispatch(ctx, (c->DstW + 7) / 8, (c->DstH + 7) / 8, 1);
+        D3D11State.DispatchCompute(ctx, shader, inputs, 4, outputs, 2, (c->DstW + 7) / 8, (c->DstH + 7) / 8);
         D3D11State.CsSetUnorderedAccessViews(ctx, 2, empty);
     }
 

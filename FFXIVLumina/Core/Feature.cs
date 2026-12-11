@@ -22,7 +22,7 @@ namespace FFXIVLumina.Core;
 /// <para>The base class builds, rebuilds and frees whatever a feature registers through it. Freeing waits until the
 /// render thread is done with the objects.</para>
 /// </summary>
-internal abstract unsafe class Feature : IDisposable
+internal abstract class Feature : IDisposable
 {
     private readonly List<IShaderProgram> programs = new();
     private readonly List<GameShaderSwap> swaps = new();
@@ -41,6 +41,10 @@ internal abstract unsafe class Feature : IDisposable
 
     /// <summary>Runs once, when the feature is added. Register shaders, game shader swaps and profiler ranges here.</summary>
     protected virtual void Setup() { }
+
+    protected unsafe ShaderProgram<nint> AddPixelShader(string file, bool autoBuild = true,
+        Func<int, IEnumerable<(string Name, string Value)>>? variantDefines = null) =>
+        AddShaders<nint>(file, (builder, shader) => *shader = builder.Pixel("main"), autoBuild, variantDefines);
 
     /// <summary>Registers the shaders this feature builds from one file.</summary>
     /// <param name="file">The shader file. Its tunables become this feature's tunables.</param>
@@ -62,7 +66,7 @@ internal abstract unsafe class Feature : IDisposable
 
     /// <summary>Frees a block of D3D objects once the render thread is done with it, and sets the field to null.</summary>
     /// <param name="offset">Where the object pointers start in the block, in bytes. Anything before it is plain data.</param>
-    protected void Retire<T>(ref T* block, int offset = 0) where T : unmanaged
+    protected unsafe void Retire<T>(ref T* block, int offset = 0) where T : unmanaged
     {
         RetireBlock((nint)block, GpuRetirement.Objects<T>(offset), offset);
         block = null;

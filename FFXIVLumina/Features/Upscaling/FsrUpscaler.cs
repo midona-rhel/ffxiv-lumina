@@ -250,10 +250,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         jitterApplied = false;
 
         // Validate renderer state, shaders, and required render targets
-        var rtm = RenderTargetManager.Instance();
-        var device = Device.Instance();
-        var camera = MainCamera();
-        if (rtm == null || device == null || !Gpu.Ready || camera == null)
+        var rt = host.Targets;
+        var camera = host.PerspectiveCamera;
+        if (!rt.Ready || !Gpu.Ready || camera == null)
         {
             state = State.WaitingForRenderer;
             return;
@@ -264,8 +263,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             return;
         }
 
-        uint displayW = device->Width, displayH = device->Height;
-        uint renderW = rtm->Resolution_Width, renderH = rtm->Resolution_Height;
+        var (displayW, displayH) = host.Geometry.DisplaySize;
+        var (renderW, renderH) = host.Geometry.RenderSize;
         seen = (renderW, renderH, displayW, displayH, 0);
         if (renderW == 0 || renderH == 0 || renderW > displayW || renderH > displayH)
         {
@@ -273,11 +272,11 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             return;
         }
 
-        var color = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ToneMapped);
-        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
-        var velocity = rtm->Velocity;
-        var display = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UiComposite);
-        if (!Ready(color) || !Ready(depth) || !Ready(velocity) || display == null || D3D(display) == 0)
+        var color = rt.ToneMapped;
+        var depth = rt.DepthCopy;
+        var velocity = rt.Velocity;
+        var display = rt.UiComposite;
+        if (!Gpu.HasShaderView(color) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(velocity) || display == null || D3D(display) == 0)
         {
             state = State.WaitingForRenderer;
             return;
@@ -286,10 +285,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         var displayDesc = D3D11.GetDesc(D3D(display));
         var velocityDesc = D3D11.GetDesc(D3D(velocity));
         velocityTex = (velocityDesc.Width, velocityDesc.Height);
-        var vsx = *(float*)((byte*)rtm + KernelOffsets.RenderTargets.VelocityScalePrev);
-        var vsy = *(float*)((byte*)rtm + KernelOffsets.RenderTargets.VelocityScalePrev + 4);
-        velocityScalePrev = (vsx, vsy);
-        mvScale = (vsx > 0 ? renderW / vsx : velocityDesc.Width, vsy > 0 ? renderH / vsy : velocityDesc.Height);
+        var scale = host.Geometry.PreviousVelocityScale;
+        velocityScalePrev = (scale.X, scale.Y);
+        mvScale = host.Geometry.VelocityInPixels(velocityDesc.Width, velocityDesc.Height);
         uint outputFormat = displayDesc.Format, outputW = displayDesc.Width, outputH = displayDesc.Height;
         seen.Format = outputFormat;
         if (FsrPass.FfxFormat(outputFormat) == 0)
@@ -305,9 +303,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         }
 
         // Build or rebuild the D3D12 FSR context whenever display size, format, depth flags, or FSR version changes
-        var proj = (float*)&camera->ProjectionMatrix2;
+        var proj = camera.ProjectionMatrix;
         var flags = Native.FidelityFx.CreateDepthInverted | Native.FidelityFx.CreateDynamicResolution
-            | (proj[10] == 0 ? Native.FidelityFx.CreateDepthInfinite : 0);
+            | (proj.M33 == 0 ? Native.FidelityFx.CreateDepthInfinite : 0);
         var fsr3 = PreferFsr3;
         var want = (W: displayW, H: displayH, Format: outputFormat, Flags: flags, Fsr3Only: fsr3);
         if (block != null && (block->Pass->DisplayWidth, block->Pass->DisplayHeight, block->OutputFormat, block->Flags, block->Fsr3Only != 0) != want)
@@ -359,11 +357,11 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         startingFrames = 0;
 
         // Package dispatch parameters and push our render-thread callback into the main-view command list
-        jitter = (proj[8] / proj[11] * renderW * 0.5f, -proj[9] / proj[11] * renderH * 0.5f);
+        jitter = (proj.M31 / proj.M34 * renderW * 0.5f, -proj.M32 / proj.M34 * renderH * 0.5f);
         var now = Stopwatch.GetTimestamp();
         var dt = lastRecordTimestamp == 0 ? 16.7f : (float)((now - lastRecordTimestamp) * 1000.0 / Stopwatch.Frequency);
         lastRecordTimestamp = now;
-        float m33 = proj[10], m34 = proj[11], m43 = proj[14];
+        float m33 = proj.M33, m34 = proj.M34, m43 = proj.M43;
         var near = MathF.Abs(m43 / (m34 - m33));
         var far = m33 == 0 ? 1e6f : MathF.Abs(m43 / m33);
 
@@ -395,7 +393,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
                 Sharpness = sharpness,
                 CameraNear = near,
                 CameraFar = far,
-                CameraFovAngleVertical = 2 * MathF.Atan(1 / proj[5]),
+                CameraFovAngleVertical = 2 * MathF.Atan(1 / proj.M22),
                 ViewSpaceToMetersFactor = 1,
             },
         };
@@ -406,8 +404,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         }
 
         // Move our callback right before native AA/upscaling and record the fallback commands to skip on success
-        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var scratch = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UpscaleInput);
+        var scene = rt.SceneColor;
+        var scratch = rt.UpscaleInput;
         if (!PlaceCapture((Context*)context, scene, color, scratch, display, renderW < displayW || renderH < displayH))
         {
             state = State.NoUpscalePass;
@@ -542,7 +540,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
 
         if (capture == null)
             return false;
-        if (output == null || !Ready(input) || count > MaxNativeDispatches
+        if (output == null || !Gpu.HasShaderView(input) || count > MaxNativeDispatches
             || (upscaling && nativeUpscaleDispatches == 0))
         {
             capture->Type = RenderCommandType.None;
@@ -566,7 +564,6 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
     private static nint D3D(KernelTexture* t) => (nint)t->D3D11Texture2D;
     private static nint Srv(KernelTexture* t) => (nint)t->D3D11ShaderResourceView;
 
@@ -696,15 +693,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             D3D11.UpdateSubresource(ctx, sh->Constants, &a->Pack);
             D3D11State.SetRenderTarget(ctx, 0);
             D3D11State.CsSetConstantBuffer(ctx, sh->Constants);
-            var s = stackalloc nint[D3D11State.Slots];
-            var u = stackalloc nint[D3D11State.Slots];
-            D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-            u[0] = b->ColorUav; u[1] = b->DepthUav; u[2] = b->MotionUav;
-            D3D11State.CsSetUnorderedAccessViews(ctx, D3D11State.Slots, u);
-            s[0] = color; s[1] = depth; s[2] = velocity;
-            D3D11State.CsSetShaderResources(ctx, D3D11State.Slots, s);
-            D3D11State.CsSetShader(ctx, sh->Shader);
-            D3D11.Dispatch(ctx, (a->Pack.Width + 7) / 8, (a->Pack.Height + 7) / 8, 1);
+            var s = stackalloc nint[3] { color, depth, velocity };
+            var u = stackalloc nint[3] { b->ColorUav, b->DepthUav, b->MotionUav };
+            D3D11State.DispatchCompute(ctx, sh->Shader, s, 3, u, 3, (a->Pack.Width + 7) / 8, (a->Pack.Height + 7) / 8);
         }
         finally
         {

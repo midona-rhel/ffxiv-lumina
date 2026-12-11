@@ -1,6 +1,6 @@
 // Both opaque paths evaluate the same point and spot lights and preserve the game's other diffuse passes.
 // ## Debug
-#define CLUSTERED_LIGHTS_VIEW 0 // [0, 3] 0 Off; 1 Full light loop; 2 Difference; 3 Cluster grid: White shows candidates and green shows contributing lights.
+#define CLUSTERED_LIGHTS_VIEW 0 // [0, 3] Debug view | 0 Off; 1 Full light loop; 2 Difference; 3 Cluster grid: White shows candidates and green shows contributing lights.
 
 cbuffer Frame : register(b0)
 {

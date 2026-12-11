@@ -100,15 +100,15 @@ internal sealed unsafe class RenderHook : IDisposable
         try
         {
             ctx->ViewIndex = KernelOffsets.MainView;
-            foreach (var recorder in MainViewRecorders.GetInvocationList())
+            foreach (var recorder in Delegate.EnumerateInvocationList(MainViewRecorders))
             {
                 try
                 {
-                    ((Action<nint>)recorder)((nint)ctx);
+                    recorder((nint)ctx);
                 }
                 catch (Exception e)
                 {
-                    MainViewRecorders -= (Action<nint>)recorder;
+                    MainViewRecorders -= recorder;
                     log.Error(e, $"render recorder {recorder.Method.DeclaringType?.Name}.{recorder.Method.Name} failed; removed");
                 }
             }

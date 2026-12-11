@@ -201,15 +201,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         capture?.CancelSky();
     }
 
-    private static Vector3 MainCameraPosition(RenderCamera* camera)
-    {
-        var view = *(Matrix4x4*)&camera->ViewMatrix;
-        var t = new Vector3(view.M41, view.M42, view.M43);
-        return -new Vector3(Vector3.Dot(t, new Vector3(view.M11, view.M12, view.M13)),
-                            Vector3.Dot(t, new Vector3(view.M21, view.M22, view.M23)),
-                            Vector3.Dot(t, new Vector3(view.M31, view.M32, view.M33)));
-    }
-
     private static Vector3 ProbeAnchor(Vector3 camera)
     {
         var player = Control.GetLocalPlayer();
@@ -231,8 +222,7 @@ internal sealed unsafe class SkylightingFeature : Feature
         if (nextDebugMode != debugMode)
             haveDebugShot = false;
         debugMode = nextDebugMode;
-        var game = GameMain.Instance();
-        var currentTerritory = game == null ? 0u : game->CurrentTerritoryTypeId;
+        var currentTerritory = Plugin.ClientState.TerritoryType;
         if (currentTerritory != 0 && currentTerritory != observedTerritory)
         {
             observedTerritory = currentTerritory;
@@ -242,11 +232,8 @@ internal sealed unsafe class SkylightingFeature : Feature
         if (!Enabled || program.Current == null || capture == null)
             return;
         capture.RenderMainRoof = roof.Enable();
-        var m = Manager.Instance();
-        var camera = m == null ? null : m->MainCamera;
-        if (camera != null && !camera->IsOrtho)
+        if (FrameCamera.TryReadPosition(out var cam))
         {
-            var cam = MainCameraPosition(camera);
             if (float.IsFinite(cam.X) && float.IsFinite(cam.Y) && float.IsFinite(cam.Z))
             {
                 var anchor = ProbeAnchor(cam);
@@ -292,17 +279,17 @@ internal sealed unsafe class SkylightingFeature : Feature
         if (pipeline == null || capture == null)
             return;
         capture.Record(context);
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
         }
-        var g0 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
-        var position = rtm->ViewPosition;
-        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var occlusion = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.AmbientOcclusion);
-        if (!Ready(g0) || !Ready(position))
+        var g0 = rt.G0;
+        var position = rt.ViewPosition;
+        var scene = rt.SceneColor;
+        var occlusion = rt.AmbientOcclusion;
+        if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(position))
         {
             state = "waiting for the render targets";
             return;
@@ -319,20 +306,17 @@ internal sealed unsafe class SkylightingFeature : Feature
             state = "targets of different sizes (resizing?)";
             return;
         }
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(position->ActualWidth, allocW), Math.Min(position->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(position);
         if (w == 0 || h == 0)
             return;
-        var manager3d = Manager.Instance();
-        var camera = manager3d == null ? null : manager3d->MainCamera;
-        if (camera == null || camera->IsOrtho)
+        var camera = Host.PerspectiveCamera;
+        if (camera == null)
         {
             state = "no perspective main camera";
             return;
         }
         uint aoAllocW = 0, aoAllocH = 0, aoW = 0, aoH = 0;
-        if (Ready(occlusion) && Rtv(occlusion) != 0 && occlusion->AllocatedWidth > 4 && occlusion->AllocatedHeight > 4
+        if (Gpu.HasShaderView(occlusion) && Rtv(occlusion) != 0 && occlusion->AllocatedWidth > 4 && occlusion->AllocatedHeight > 4
             && occlusion->TextureFormat == TextureFormat.B8G8R8A8_UNORM)
         {
             aoAllocW = occlusion->AllocatedWidth;
@@ -373,12 +357,12 @@ internal sealed unsafe class SkylightingFeature : Feature
         var (ox, oy, oz) = haveGrid ? (gx, gy, gz) : (nx, ny, nz);
         var (x, y, z) = runUpdate ? (nx, ny, nz) : (gx, gy, gz);
 
-        var view = *(Matrix4x4*)&camera->ViewMatrix;
+        var view = camera.ViewMatrix;
         var maxZenith = TopDownCapture.SkyMaxZenith;
         var solidAngle = 2 * MathF.PI * (1 - MathF.Cos(maxZenith));
         var sin = MathF.Sin(maxZenith);
         var bed = capture.Bed;
-        var roofDepth = roof.Record(context, (byte*)rtm, out var roofViewProjection, out var roofReverseZ);
+        var roofDepth = roof.Record(context, rt, out var roofViewProjection, out var roofReverseZ);
         lastRecordTick = Environment.TickCount64;
         var arg = new Arg
         {
@@ -388,7 +372,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             Occlusion = aoW > 0 && aoH > 0 ? occlusion : null,
             OcclusionWidth = aoW,
             OcclusionHeight = aoH,
-            SceneColour = debugMode is 1 or 2 or 4 && Ready(scene) && Rtv(scene) != 0 ? scene : null,
+            SceneColour = debugMode is 1 or 2 or 4 && Gpu.HasShaderView(scene) && Rtv(scene) != 0 ? scene : null,
             Capture = shot ? s.Depth : null,
             Bed = bed.Srv,
             RoofDepthSrv = roofDepth,
@@ -398,7 +382,7 @@ internal sealed unsafe class SkylightingFeature : Feature
                 InvView1 = new Vector4(view.M21, view.M22, view.M23, 0),
                 InvView2 = new Vector4(view.M31, view.M32, view.M33, 0),
                 ViewT = new Vector4(view.M41, view.M42, view.M43, 0),
-                Camera = new Vector4(MainCameraPosition(camera), 0),
+                Camera = new Vector4(camera.Position, 0),
                 Dir = new Vector4(s.Direction, solidAngle),
                 Open = new Vector4(0.282095f * solidAngle, 0, 0.488603f * MathF.PI * sin * sin, 0),
                 OriginX = x, OriginY = y, OriginZ = z, AddShot = addSample ? 1 : 0,
@@ -493,7 +477,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         return true;
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 

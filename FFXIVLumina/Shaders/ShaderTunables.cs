@@ -6,20 +6,20 @@ using System.Text.RegularExpressions;
 namespace FFXIVLumina.Shaders;
 
 /// <summary>
-/// The tunables of a replacement shader, read from its source: every "#define NAME number // [min, max] help" line is
+/// The tunables of a replacement shader, read from its source: every "#define NAME number // [min, max] label | help" line is
 /// one (a whole-number [0, 1] one is a toggle), "// ## Name" starts a section. The source's numbers are the defaults;
 /// <see cref="Apply"/> writes other values into those lines before compiling.
 /// </summary>
 internal sealed partial class ShaderTunables
 {
-    public sealed record Tunable(string Name, string Section, float Default, float Min, float Max, bool Whole, string Help)
+    public sealed record Tunable(string Name, string Label, string Section, float Default, float Min, float Max, bool Whole, string Help)
     {
         public bool Toggle => Whole && Min == 0 && Max == 1;
         // A debug view (*_DEBUG, *_VIEW): read at runtime so switching it never recompiles, and never saved.
         public bool DebugOnly => Whole && (Name.EndsWith("_DEBUG", StringComparison.Ordinal) || Name.EndsWith("_VIEW", StringComparison.Ordinal));
     }
 
-    [GeneratedRegex(@"^#define\s+(\w+)\s+(-?[\d.]+)\s*//\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]\s*(.*)$", RegexOptions.Multiline)]
+    [GeneratedRegex(@"^#define\s+(\w+)\s+(-?[\d.]+)\s*//\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\][^\S\r\n]*([^|\r\n]+?)\s*\|[^\S\r\n]*(.*)$", RegexOptions.Multiline)]
     private static partial Regex DefineLine();
 
     [GeneratedRegex(@"^//\s*##\s*(.+?)\s*$", RegexOptions.Multiline)]
@@ -40,12 +40,12 @@ internal sealed partial class ShaderTunables
                 if (at < m.Index)
                     section = name;
             result.Items.Add(new Tunable(
-                m.Groups[1].Value, section,
+                m.Groups[1].Value, m.Groups[5].Value.Trim(), section,
                 float.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture),
                 float.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture),
                 float.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture),
                 !m.Groups[2].Value.Contains('.'),
-                m.Groups[5].Value.Trim()));
+                m.Groups[6].Value.Trim()));
         }
         return result;
     }
