@@ -22,7 +22,7 @@
 //
 // Where: at C/3/4, right after the velocity pass, with the depth copy RTM+0x88 (opaque depth, the same surface the
 // velocity describes): tile max, neighbour max and the tile lists, then the packed per-pixel data of the listed tiles
-// in display-resolution tile coordinates; at 0xCE000001, on RTM+0x4E0 (UiComposite) after tone mapping and upscaling
+// in display-resolution tile coordinates; at 0xCE000000, on RTM+0x4E0 (UiComposite) after tone mapping and upscaling
 // (FSR / DLSS) and before UI draws: the blur of the listed tiles and their copy back. Running after temporal upscaling
 // keeps the upscaler's inputs sharp and prevents directional motion blur from poisoning temporal history.
 // Work scales with the moving area: tiles whose neighbour max is under half a pixel are neither packed, blurred nor
