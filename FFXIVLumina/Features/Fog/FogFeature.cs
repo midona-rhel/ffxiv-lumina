@@ -165,37 +165,22 @@ internal sealed unsafe class FogFeature : Feature
     /// False when the draw is not there.</summary>
     private bool MoveDrawAfterVfx(nint context)
     {
-        if (fogShader == 0)
-            return false;
-        var header = (byte*)context + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride;
-        var chunk = *(byte**)(header + KernelOffsets.ViewCommands.First);
-        var write = *(byte**)(header + KernelOffsets.ViewCommands.Write);
-        var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount);
-        if (chunk == null || write == null || chunks <= 0 || chunks > 4096)
+        if (fogShader == 0 || !RecordedCommands.TryOpen(context, KernelOffsets.MainView, false, out var entries))
             return false;
         uint* setTargetKey = null;
-        for (var c = 0; c < chunks && chunk != null; c++)
+        foreach (var key in entries)
         {
-            var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
-            var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
-            for (var i = 0; i < end; i++)
+            var cmd = *(nint*)(key + 2);
+            if (*key != GameDrawKey || cmd == 0)
+                continue;
+            if (*(RenderCommandType*)cmd == RenderCommandType.SetTarget)   // the fog's, recorded just before it
+                setTargetKey = key;
+            else if (setTargetKey != null && PixelShaderOfDraw(cmd) == fogShader)
             {
-                var key = (uint*)(chunk + i * KernelOffsets.ViewCommands.EntrySize);
-                var cmd = *(nint*)(key + 2);
-                if (*key != GameDrawKey || cmd == 0)
-                    continue;
-                if (*(RenderCommandType*)cmd == RenderCommandType.SetTarget)   // the fog's, recorded just before it
-                    setTargetKey = key;
-                else if (setTargetKey != null && PixelShaderOfDraw(cmd) == fogShader)
-                {
-                    *setTargetKey = AfterVfxTargetKey;
-                    *key = AfterVfxDrawKey;
-                    return true;
-                }
+                *setTargetKey = AfterVfxTargetKey;
+                *key = AfterVfxDrawKey;
+                return true;
             }
-            if (last)
-                break;
-            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
         }
         return false;
     }

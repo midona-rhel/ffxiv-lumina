@@ -379,13 +379,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
         // Read main-view command list header safely in case of a game patch
         const uint postKey = 0xCDFFFFFF;
-        const int first = KernelOffsets.ViewCommands.First, size = KernelOffsets.ViewCommands.ChunkCount + 4 - first;
-        var header = stackalloc byte[size];
-        if (!ModuleInfo.TryRead((nint)ctx + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride + first, size, header))
-            return;
-        byte* head = *(byte**)header, write = *(byte**)(header + KernelOffsets.ViewCommands.Write - first);
-        var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount - first);
-        if (head == null || write == null || chunks <= 0 || chunks > 4096)
+        if (!RecordedCommands.TryOpen((nint)ctx, KernelOffsets.MainView, true, out var entries))
             return;
 
         var rt = FrameTargets.Current;
@@ -399,56 +393,46 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         var overflow = false;
         var inAa = false;
         var foundDlss = false;
-        var chunk = head;
-        for (var c = 0; c < chunks && chunk != null && !foundDlss; c++)
+        foreach (var e in entries)
         {
-            var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
-            var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
-            for (var i = 0; i < end; i++)
-            {
-                var e = chunk + i * KernelOffsets.ViewCommands.EntrySize;
-                var cmd = *(RenderCommandType**)(e + 8);
-                if (*(uint*)e != postKey || cmd == null)
-                    continue;
+            var cmd = *(RenderCommandType**)(e + 2);
+            if (*e != postKey || cmd == null)
+                continue;
 
-                if (*cmd == RenderCommandType.CopySubresourceRegion)
+            if (*cmd == RenderCommandType.CopySubresourceRegion)
+            {
+                var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
+                var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
+                if (dst == scene && src == toneMapped)
                 {
-                    var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
-                    var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
-                    if (dst == scene && src == toneMapped)
-                    {
-                        inAa = true;
-                        aaCount = 0;
-                        overflow = false;
-                    }
-                    else if (inAa && scratch != null && dst == scratch && src == scene)
-                    {
-                        if (aaCount < 16)
-                            aaCmds[aaCount++] = (nint)cmd;
-                        else
-                            overflow = true;
-                    }
+                    inAa = true;
+                    aaCount = 0;
+                    overflow = false;
                 }
-                else if (inAa && *cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect or RenderCommandType.Draw)
+                else if (inAa && scratch != null && dst == scratch && src == scene)
                 {
                     if (aaCount < 16)
                         aaCmds[aaCount++] = (nint)cmd;
                     else
                         overflow = true;
                 }
-                else if (*cmd == RenderCommandType.Callback)
+            }
+            else if (inAa && *cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect or RenderCommandType.Draw)
+            {
+                if (aaCount < 16)
+                    aaCmds[aaCount++] = (nint)cmd;
+                else
+                    overflow = true;
+            }
+            else if (*cmd == RenderCommandType.Callback)
+            {
+                var cb = (RenderCommandCallback*)cmd;
+                if (cb->Argument != null && *(nint*)((byte*)cb->Argument + KernelOffsets.DlssArgOwner) == (nint)dlss)
                 {
-                    var cb = (RenderCommandCallback*)cmd;
-                    if (cb->Argument != null && *(nint*)((byte*)cb->Argument + KernelOffsets.DlssArgOwner) == (nint)dlss)
-                    {
-                        foundDlss = true;
-                        break;
-                    }
+                    foundDlss = true;
+                    break;
                 }
             }
-            if (last)
-                break;
-            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
         }
 
         if (!foundDlss || overflow)
