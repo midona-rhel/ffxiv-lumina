@@ -10,6 +10,7 @@ using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
+using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using GameMain = FFXIVClientStructs.FFXIV.Client.Game.GameMain;
 
@@ -28,8 +29,6 @@ namespace FFXIVLumina.Features.Water.Shore;
 /// </summary>
 internal sealed unsafe class ZoneBakeService : IDisposable
 {
-    private const int RetireFrames = 4;
-    private const long RetireMilliseconds = 500;
     private const uint DxgiR32Float = 41, UsageImmutable = 1, BindShaderResource = 0x8;
 
     /// <summary>The debug picture: 0 off, 1..5 <see cref="ZoneMapImages.View"/> Bodies..Steepness, 6 + d the fetch
@@ -77,8 +76,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
     // main thread
     private uint territory;                       // the territory being baked or shown (0 none)
     private nint bedTexture, bedSrv;
-    private readonly List<(nint Texture, nint Srv, long Frame, long Tick)> retired = new();
-    private long frame;
+    private readonly Feature owner;   // frees the bed map once the render thread is done with it
     private ZoneMap? map;
     private Outcome? report;
     private string state = "idle";
@@ -86,8 +84,9 @@ internal sealed unsafe class ZoneBakeService : IDisposable
     private Task<Picture?>? painting;
     private Picture? shown;
 
-    public ZoneBakeService(IDataManager data, ITextureProvider textures, IPluginLog log, string configFolder)
+    public ZoneBakeService(Feature owner, IDataManager data, ITextureProvider textures, IPluginLog log, string configFolder)
     {
+        this.owner = owner;
         this.data = data;
         this.textures = textures;
         this.log = log;
@@ -143,8 +142,6 @@ internal sealed unsafe class ZoneBakeService : IDisposable
     /// <summary>Every frame; <paramref name="wanted"/> false (waves off): any bake stops and the bed is let go.</summary>
     public void Update(bool wanted)
     {
-        frame++;
-        ReleaseRetired(false);
         TakeReady();
         TakePicture();
         if (!wanted)
@@ -184,7 +181,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
         nint device;
         try
         {
-            device = Device3D();
+            device = Gpu.Device();
             gameVersion ??= string.Join(";", data.GameData.Repositories.OrderBy(r => r.Key, StringComparer.Ordinal)
                                                 .Select(r => $"{r.Key}={r.Value.Version}"));
         }
@@ -243,23 +240,9 @@ internal sealed unsafe class ZoneBakeService : IDisposable
 
     private void RetireBed()
     {
-        if (bedTexture != 0 || bedSrv != 0)
-            retired.Add((bedTexture, bedSrv, frame, Environment.TickCount64));
+        owner.RetireObject(bedSrv);
+        owner.RetireObject(bedTexture);
         bedTexture = bedSrv = 0;
-    }
-
-    /// <summary>Releases what the render thread can no longer be using (all of it when <paramref name="all"/>).</summary>
-    private void ReleaseRetired(bool all)
-    {
-        var now = Environment.TickCount64;
-        for (var i = retired.Count - 1; i >= 0; i--)
-        {
-            var r = retired[i];
-            if (!all && (frame - r.Frame < RetireFrames || now - r.Tick < RetireMilliseconds))
-                continue;
-            Release(r.Texture, r.Srv);
-            retired.RemoveAt(i);
-        }
     }
 
     private void StartPicture()
@@ -289,16 +272,6 @@ internal sealed unsafe class ZoneBakeService : IDisposable
         map ??= p.Map;
         p.Map = null;
     }
-
-    private static nint Device3D()
-    {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
-
-    // ---- workers ----
 
     private string CachePath(uint id) => System.IO.Path.Combine(cacheFolder, $"{id}.bin");
 
@@ -440,8 +413,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
             D3DCompiler.Release(texture);
     }
 
-    /// <summary>After the waves' last recorded callbacks have run: stops the bake (waits for its thread up to 5 s, as
-    /// the waves wait for their compile) and releases everything.</summary>
+    /// <summary>Stops the bake and frees everything. Waits up to 5 seconds for the bake thread.</summary>
     public void Dispose()
     {
         cancel?.Cancel();
@@ -459,7 +431,6 @@ internal sealed unsafe class ZoneBakeService : IDisposable
         {
         }
         RetireBed();
-        ReleaseRetired(true);
         shown?.Wrap?.Dispose();
         shown = null;
         map = null;
