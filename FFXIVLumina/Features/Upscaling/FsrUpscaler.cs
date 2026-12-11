@@ -32,7 +32,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct PackConstants
     {
-        public uint Width, Height, Pad0, Pad1;
+        public uint Width, Height;
+        public float InvScale;
+        public uint Pad;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -65,6 +67,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         public Block* Block;
         public PackShader* Shader;
         public KernelTexture* Color, Depth, Velocity, Display;
+        public nint HdrOutput; // when non-zero, FSR writes display-res linear HDR here instead of Display (UiComposite)
         public PackConstants Pack;
         public Native.FidelityFx.DispatchUpscale Dispatch;
         // Native AA / FSR 1 commands to nop on the render thread once FSR succeeds
@@ -272,7 +275,10 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             return;
         }
 
-        var color = rt.ToneMapped;
+        var hdrPost = host.HdrPost;
+        var hdrMode = hdrPost.Active && hdrPost.HdrTexture != 0;
+        var toneMapped = rt.ToneMapped;
+        var color = hdrMode ? rt.StageDOrSceneColor : toneMapped;
         var depth = rt.DepthCopy;
         var velocity = rt.Velocity;
         var display = rt.UiComposite;
@@ -288,7 +294,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         var scale = host.Geometry.PreviousVelocityScale;
         velocityScalePrev = (scale.X, scale.Y);
         mvScale = host.Geometry.VelocityInPixels(velocityDesc.Width, velocityDesc.Height);
-        uint outputFormat = displayDesc.Format, outputW = displayDesc.Width, outputH = displayDesc.Height;
+        uint outputFormat = hdrMode ? D3D11.FormatR16G16B16A16Float : displayDesc.Format;
+        uint outputW = displayDesc.Width, outputH = displayDesc.Height;
         seen.Format = outputFormat;
         if (FsrPass.FfxFormat(outputFormat) == 0)
         {
@@ -305,7 +312,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         // Build or rebuild the D3D12 FSR context whenever display size, format, depth flags, or FSR version changes
         var proj = camera.ProjectionMatrix;
         var flags = Native.FidelityFx.CreateDepthInverted | Native.FidelityFx.CreateDynamicResolution
-            | (proj.M33 == 0 ? Native.FidelityFx.CreateDepthInfinite : 0);
+            | (proj.M33 == 0 ? Native.FidelityFx.CreateDepthInfinite : 0)
+            | (hdrMode ? Native.FidelityFx.CreateHighDynamicRange | Native.FidelityFx.CreateAutoExposure : 0);
         var fsr3 = PreferFsr3;
         var want = (W: displayW, H: displayH, Format: outputFormat, Flags: flags, Fsr3Only: fsr3);
         if (block != null && (block->Pass->DisplayWidth, block->Pass->DisplayHeight, block->OutputFormat, block->Flags, block->Fsr3Only != 0) != want)
@@ -373,7 +381,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             Depth = depth,
             Velocity = velocity,
             Display = display,
-            Pack = new PackConstants { Width = renderW, Height = renderH },
+            HdrOutput = hdrMode ? hdrPost.HdrTexture : 0,
+            Pack = new PackConstants { Width = renderW, Height = renderH, InvScale = hdrMode ? hdrPost.InvScale : 0f },
             Dispatch = new Native.FidelityFx.DispatchUpscale
             {
                 // ScreenSpaceVelocity.shcd multiplies render-UV velocity by RTM+0x728, so dividing render size by
@@ -406,12 +415,14 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         // Move our callback right before native AA/upscaling and record the fallback commands to skip on success
         var scene = rt.SceneColor;
         var scratch = rt.UpscaleInput;
-        if (!PlaceCapture((Context*)context, scene, color, scratch, display, renderW < displayW || renderH < displayH))
+        if (!PlaceCapture((Context*)context, scene, toneMapped, scratch, display, renderW < displayW || renderH < displayH))
         {
             state = State.NoUpscalePass;
             return;
         }
 
+        if (hdrMode)
+            hdrPost.MarkUpscalerWroteHdr();
         reset = false;
         Running = true;
         state = State.On;
@@ -549,7 +560,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
 
         // Record fallback commands and rotate our callback to the front of the captured range
         var arg = (Arg*)capture->Argument;
-        arg->Color = input;
+        if (arg->HdrOutput == 0)
+            arg->Color = input;
         arg->NativeAaCopy = (nint)aaCopy;
         arg->NativeInputCopy = (nint)inputCopy;
         arg->NativeOutput = (nint)output;
@@ -672,8 +684,9 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         if (ctx == 0 || color == 0 || depth == 0 || velocity == 0 || display == 0 || p->Failed != 0)
             return;
 
-        // Abort if the display target resized between recording and execution
-        var d = D3D11.GetDesc(display);
+        // Abort if the destination target resized or changed format between recording and execution
+        var dst = a->HdrOutput != 0 ? a->HdrOutput : display;
+        var d = D3D11.GetDesc(dst);
         if (d.Format != b->OutputFormat || d.Width < p->DisplayWidth || d.Height < p->DisplayHeight
             || a->Pack.Width > p->RenderWidth || a->Pack.Height > p->RenderHeight)
             return;
@@ -702,10 +715,12 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             D3D11State.Restore(&saved, ctx);
         }
 
-        // Submit the D3D12 upscale, copy the output into the UI composite target, and skip the native fallback commands
+        // Submit the D3D12 upscale, copy the output into HdrPostPipeline (or UiComposite in SDR fallback), and skip native fallback commands
         if (FsrPass.Submit(p, slot))
         {
-            if (d.Width == p->DisplayWidth && d.Height == p->DisplayHeight)
+            if (a->HdrOutput != 0)
+                D3D11.CopyResource(ctx, a->HdrOutput, p->Output11);
+            else if (d.Width == p->DisplayWidth && d.Height == p->DisplayHeight)
                 D3D11.CopyResource(ctx, display, p->Output11);
             else
                 D3D11.CopyTopLeft(ctx, display, p->Output11, p->DisplayWidth, p->DisplayHeight);

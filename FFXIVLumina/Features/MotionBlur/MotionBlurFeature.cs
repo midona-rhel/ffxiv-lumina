@@ -72,7 +72,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private struct Constants
     {
         public Vector4 ClipToPrev0, ClipToPrev1, ClipToPrev2, ClipToPrev3, InvProjZ, InvProjW, Jitter;
-        public uint Width, Height, Mode, Pad0;
+        public uint Width, Height, Mode, HdrInput;
         public uint TilesX, TilesY, Capacity, Pad2;
         public uint RenderWidth, RenderHeight, Pad3, Pad4;
         public Vector4 VelocityUnscale;
@@ -86,8 +86,9 @@ internal sealed unsafe class MotionBlurFeature : Feature
         public Pipeline* Pipeline;
         public Targets* Targets;
         public KernelTexture* A, B, C; // prep: velocity, depth copy, G3; blur: A = UiComposite (RTM+0x4E0)
-        public nint ImageRtv;          // blur: Lumina's own RTV of UiComposite's D3D texture (EnsureImageRtv)
-        public nint ImageTexture;      // blur: expected ID3D11Texture2D for ImageRtv (guards mid-flight resize)
+        public nint ImageSrv;          // blur: non-zero when reading/writing Core HdrPostPipeline's linear HDR target
+        public nint ImageRtv;          // blur: RTV of HdrPostPipeline (HDR mode) or UiComposite (SDR fallback)
+        public nint ImageTexture;      // blur: expected ID3D11Texture2D for UiComposite RTV (guards mid-flight resize)
         public Constants Constants;
     }
 
@@ -255,8 +256,11 @@ internal sealed unsafe class MotionBlurFeature : Feature
             state = "display target resizing or multisampled";
             return;
         }
-        displayFormat = displayDesc.Format;
-        displayHasSrv = display->D3D11ShaderResourceView != null;
+        var hdrPost = Host.HdrPost;
+        var hdrMode = hdrPost.Active && hdrPost.HdrSrv != 0 && hdrPost.HdrRtv != 0
+                      && hdrPost.Width == displayW && hdrPost.Height == displayH;
+        displayFormat = hdrMode ? D3D11.FormatR16G16B16A16Float : displayDesc.Format;
+        displayHasSrv = hdrMode || display->D3D11ShaderResourceView != null;
         uint copyFormat = displayHasSrv ? 0u : displayDesc.Format;
 
         var camera = Host.PerspectiveCamera;
@@ -284,16 +288,31 @@ internal sealed unsafe class MotionBlurFeature : Feature
 
         var constants = BuildConstants(camera, displayW, displayH, renderW, renderH, velocityUnscale);
         constants.Capacity = targets->Capacity;
+        constants.HdrInput = hdrMode ? 1u : 0u;
         var pem = PostEffectManager.Instance();
         gameMotionBlur = pem != null && pem->Flags.HasFlag(PostEffectFlags.CameraMotionBlur);
 
-        if (!imageRtv.Ensure(this, displayTex, displayDesc.Format))
+        nint targetRtv;
+        if (hdrMode)
         {
-            state = "could not create a render target view of the display image: not drawing";
-            return;
+            targetRtv = hdrPost.HdrRtv;
+        }
+        else
+        {
+            if (!imageRtv.Ensure(this, displayTex, displayDesc.Format))
+            {
+                state = "could not create a render target view of the display image: not drawing";
+                return;
+            }
+            targetRtv = imageRtv.View;
         }
         var prep = new Arg { Pipeline = pipeline, Targets = targets, A = velocity, B = depth, C = g3, Constants = constants };
-        var blur = new Arg { Pipeline = pipeline, Targets = targets, A = display, ImageRtv = imageRtv.View, ImageTexture = displayTex, Constants = constants };
+        var blur = new Arg
+        {
+            Pipeline = pipeline, Targets = targets, A = display,
+            ImageSrv = hdrMode ? hdrPost.HdrSrv : 0, ImageRtv = targetRtv, ImageTexture = displayTex,
+            Constants = constants,
+        };
         var ok = Host.Params.PushBindCompute(context, PrepParamsBindKey)
                  && RenderHook.PushCallback(context, PrepKey, &RunPrep, prep);
         Host.Params.PushUnbindCompute(context, PrepParamsUnbindKey);
@@ -449,7 +468,9 @@ internal sealed unsafe class MotionBlurFeature : Feature
     {
         var a = (Arg*)argument;
         var ctx = RenderHook.D3DContext();
-        if (ctx == 0 || a->A == null || (nint)a->A->D3D11Texture2D != a->ImageTexture || a->ImageRtv == 0)
+        if (ctx == 0 || a->ImageRtv == 0)
+            return;
+        if (a->ImageSrv == 0 && (a->A == null || (nint)a->A->D3D11Texture2D != a->ImageTexture))
             return;
         var p = a->Pipeline;
         var t = a->Targets;
@@ -462,7 +483,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
             D3D11.UpdateSubresource(ctx, p->Constants, c);
             // Stage E leaves UiComposite bound as the render target; unbind it before reading or copying it
             D3D11State.SetRenderTarget(ctx, 0);
-            nint color = Srv(a->A);
+            nint color = a->ImageSrv != 0 ? a->ImageSrv : Srv(a->A);
             if (color == 0)
             {
                 if (t->ColorCopy == 0 || t->ColorCopySrv == 0)
