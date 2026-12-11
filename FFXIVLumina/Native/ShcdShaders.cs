@@ -22,12 +22,19 @@ internal static unsafe class ShcdShaders
     private static readonly List<(string Name, string Path, nint Shader)> Cache = new();
     private static bool stale = true;
     private static ulong handleCount;
+    private static volatile int generation;
+
+    /// <summary>Incremented whenever loaded shaders may have changed (territory or graphics setting change).</summary>
+    public static int Generation => generation;
 
     /// <summary>Walk the graph again on the next <see cref="Find"/> (the game's system configuration changed).</summary>
     public static void Invalidate()
     {
         lock (Gate)
+        {
             stale = true;
+            generation++;
+        }
     }
 
     public static List<(string Path, nint Shader)> Find(IReadOnlyCollection<string> names)
@@ -43,6 +50,7 @@ internal static unsafe class ShcdShaders
             {
                 handleCount = count;
                 Walk();
+                generation++;
             }
             foreach (var (name, path, shader) in Cache)
                 foreach (var n in names)

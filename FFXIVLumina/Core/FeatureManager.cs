@@ -553,9 +553,18 @@ internal sealed class FeatureManager : IDisposable
         Params.Set(ParamBuffer.SwitchIndex, Find("fog")?.Enabled == true ? 1 : 0);
         Params.Set(ParamBuffer.SwitchIndex + 1, Find("sky")?.Enabled == true ? 1 : 0);
         var timing = Profiler.Enabled;   // CPU ms per feature, listed with the GPU ranges (/perf, the window)
+        HdrPostPipeline.SetProfiling(timing);
         if (timing)
+        {
             Profiler.CpuFrame();
+            Profiler.CpuAdd("CPU RT hdrpost decode", HdrPost.TakeRtDecodeMs());
+            Profiler.CpuAdd("CPU RT DLSS NGX eval", HdrPost.TakeRtDlssNgxMs());
+            Profiler.CpuAdd("CPU RT hdrpost final", HdrPost.TakeRtFinalMs());
+        }
+        var tHdrUpd = System.Diagnostics.Stopwatch.GetTimestamp();
         HdrPost.Update();
+        if (timing)
+            Profiler.CpuAdd("CPU update hdrpost", Ms(tHdrUpd));
         foreach (var f in features)
         {
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -671,9 +680,13 @@ internal sealed class FeatureManager : IDisposable
     {
         recordGeometry = null;
         hasCamera = null;
+        Native.ModuleInfo.BeginReadScope();
         try
         {
+            var tPrep = System.Diagnostics.Stopwatch.GetTimestamp();
             HdrPost.Prepare(context);
+            if (Profiler.Enabled)
+                Profiler.CpuAdd("CPU record hdrpost.prepare", Ms(tPrep));
             foreach (var f in features)
             {
                 if (!f.Enabled)
@@ -692,10 +705,14 @@ internal sealed class FeatureManager : IDisposable
                     NativeGuard.Fault(f.Id, nameof(Record), e);
                 }
             }
+            var tFin = System.Diagnostics.Stopwatch.GetTimestamp();
             HdrPost.Finish(context);
+            if (Profiler.Enabled)
+                Profiler.CpuAdd("CPU record hdrpost.finish", Ms(tFin));
         }
         finally
         {
+            Native.ModuleInfo.EndReadScope();
             recordGeometry = null;
             hasCamera = null;
         }
