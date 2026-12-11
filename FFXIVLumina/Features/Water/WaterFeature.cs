@@ -76,8 +76,8 @@ internal sealed unsafe class WaterFeature : Feature
                                      data, chat, log);
         gbuffer = new ShaderReplacer(manager, "water G-buffer", "shader/sm5/shpk/water.shpk", 4, "Water/water_gbuffer.hlsl",
                                      data, chat, log);
-        waves = new WavesPart(manager, data, log, Tunable);
-        parts = [waves, new CausticsPart(manager, log)];
+        waves = new WavesPart(this, manager, data, log, Tunable);
+        parts = [waves, new CausticsPart(this)];
     }
 
     public override string Id => "water";

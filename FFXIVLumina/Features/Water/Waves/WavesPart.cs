@@ -115,22 +115,20 @@ internal sealed unsafe class WavesPart : WaterPart
         public nint Spectrum, FftRows, FftColumns, Post, Sampler, Constants, Reduce, Pattern;
     }
 
-    private const int PipelineObjects = 8;
-
     [StructLayout(LayoutKind.Sequential)]
     private struct Targets
     {
+        public int FoamCleared;
+        public int PatternMade;   // the foam pattern (slice 8) written and mipped: once per field
         public nint WorkA, WorkASrv, WorkAUav, WorkB, WorkBSrv, WorkBUav;   // RGBA32F 256² × 3 (height, Dx, Dz), the four layers packed
         public nint Field, FieldSrv, FieldUav;                               // RGBA16F, slices 0-3 slopes/height/variance, 4-7 choppy shift
                                                                              // and whitecap foam, 8 the foam pattern (FieldSlicesAll), mips
         public nint Foam, FoamUav;                                           // R32F 256² × 4: the whitecap foam, kept across frames
         // per mip m of the field: [m] an SRV of mip m alone, [Mips + m] a UAV of it (CSReduce: mip m - 1 → m)
         public fixed long MipViews[2 * (int)Mips];
-        public int FoamCleared;
-        public int PatternMade;   // the foam pattern (slice 8) written and mipped: once per field
     }
 
-    private const int TargetObjects = 11 + 2 * (int)Mips;
+    private const int TargetHeader = 8;
 
     private enum Kind { Compute, BindSurface, BindWaterZ, Unbind }
 
@@ -144,18 +142,13 @@ internal sealed unsafe class WavesPart : WaterPart
         public Frame Frame;
     }
 
-
     private readonly FeatureManager manager;
     private readonly IPluginLog log;
     private readonly Func<string, float, float> tunable;   // the Water feature's tunables (WAVE_HEIGHT, WAVE_WIND)
     private readonly TessellationReplacer tess;
     private readonly Stopwatch clock = Stopwatch.StartNew();
-    private Pipeline* pipeline;
+    private readonly ShaderProgram<Pipeline> program;
     private Targets* targets;
-    private string? compiledKey;
-    private string? compileError;
-    private Task<(nint Pipeline, string? Error)>? building;
-    private string? buildingKey;
     private long frame;
     private double time, lastSeconds;
     private float dt;
@@ -168,13 +161,16 @@ internal sealed unsafe class WavesPart : WaterPart
     private readonly Dictionary<string, int> materialDs = new();
     private readonly float[] layerHeight = new float[Layers];   // rms height (yards, the spectra's size) per layer as weighted (debug)
 
-    public WavesPart(FeatureManager manager, IDataManager data, IPluginLog log, Func<string, float, float> tunable)
+    public WavesPart(Feature owner, FeatureManager manager, IDataManager data, IPluginLog log,
+                     Func<string, float, float> tunable) : base(owner)
     {
+        // the compute passes read their cbuffer at b0. The draws use SLOT_WAVES_FRAME.
+        program = owner.AddShaders<Pipeline>(ComputeFile, Build, variantDefines: _ => [("SLOT_WAVES_FRAME", "b0")]);
         this.manager = manager;
         this.log = log;
         this.tunable = tunable;
-        tess = new TessellationReplacer(manager, data, log);
-        ZoneMaps = new ZoneBakeService(manager, data, Plugin.Textures, log, Plugin.PluginInterface.GetPluginConfigDirectory());
+        tess = new TessellationReplacer(owner, manager, data, log);
+        ZoneMaps = new ZoneBakeService(owner, data, Plugin.Textures, log, Plugin.PluginInterface.GetPluginConfigDirectory());
         manager.Profiler.Add("water", "Waves FFT (compute + mips)", ComputeKey - 1, ComputeKey + 1);
     }
 
@@ -199,13 +195,13 @@ internal sealed unsafe class WavesPart : WaterPart
         {
             if (!Enabled)
                 return "off (flat water)";
-            if (pipeline == null)
-                return compileError != null ? $"compute shaders failed: {compileError}" : "on; compiling";
+            if (program.Current == null)
+                return program.Error != null ? $"compute shaders failed: {program.Error}" : "on; compiling";
             var text = $"on; {tess.State}";
             if (tess.Error != null)
                 text += $"; HS/DS: {FirstLine(tess.Error)}";
-            if (compileError != null)
-                text += $"; compute recompile failed (old kept): {compileError}";
+            if (program.Error != null)
+                text += $"; compute recompile failed (old kept): {program.Error}";
             return text;
         }
     }
@@ -227,7 +223,7 @@ internal sealed unsafe class WavesPart : WaterPart
     {
         tessellation = tess.State,
         tessError = tess.Error,
-        computeError = compileError,
+        computeError = program.Error,
         drawState,
         gameWind = gameWind is { } w ? new { w.Direction, w.Angle, w.Speed } : null,
         spectrumWind = shown.Wind.Z,
@@ -249,18 +245,15 @@ internal sealed unsafe class WavesPart : WaterPart
 
     protected override string? OnEnable()
     {
-        compileError = null;
         try
         {
             targets = CreateTargets();
         }
         catch (Exception e)
         {
-            manager.Retirement.Add(ref targets, TargetObjects, manager.Frame);
             log.Error($"waves: {e.Message}");
             return FirstLine(e.Message);
         }
-        StartBuild();
         windValid = false;
         return null;
     }
@@ -268,101 +261,18 @@ internal sealed unsafe class WavesPart : WaterPart
     protected override void OnDisable()
     {
         tess.Stop();
-        manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);
-        manager.Retirement.Add(ref targets, TargetObjects, manager.Frame);
-        compiledKey = null;
-        compileError = null;
+        Owner.Retire(ref targets, TargetHeader);
     }
 
     public override void ShadersChanged()
     {
-        if (!Enabled)
-            return;
-        tess.Recompile();
-        StartBuild();
-    }
-
-    // ---- compute shaders: built on a worker ----
-
-    private string BuildKey(out string source, out List<(string Name, string Value)> defines)
-    {
-        source = ShaderSource.Load(manager.ShaderPath(ComputeFile), manager.Values);
-        defines = manager.Defines.Where(d => d.Name != "SLOT_WAVES_FRAME").Append(("SLOT_WAVES_FRAME", "b0")).ToList();
-        return source + "\n" + string.Join(";", defines.Select(d => $"{d.Name}={d.Value}"));
-    }
-
-    /// <summary>Starts a build if the source or defines changed and none is running (Update re-checks when one ends).</summary>
-    private void StartBuild()
-    {
-        string key, source;
-        List<(string Name, string Value)> defines;
-        try
-        {
-            key = BuildKey(out source, out defines);
-        }
-        catch (Exception e)
-        {
-            compileError = FirstLine(e.Message);
-            return;
-        }
-        if (key == compiledKey || key == buildingKey || building is { IsCompleted: false })
-            return;
-        nint device;
-        try
-        {
-            device = Gpu.Device();
-        }
-        catch (Exception e)
-        {
-            compileError = e.Message;
-            return;
-        }
-        var path = manager.ShaderPath(ComputeFile);
-        buildingKey = key;
-        building = Task.Run(() =>
-        {
-            try
-            {
-                return ((nint)Build(device, path, source, defines), (string?)null);
-            }
-            catch (Exception e)
-            {
-                return ((nint)0, (string?)e.Message);
-            }
-        });
-    }
-
-    private void PollBuild()
-    {
-        if (building is not { IsCompleted: true } task)
-            return;
-        var key = buildingKey;
-        building = null;
-        buildingKey = null;
-        var (built, error) = task.Result;
-        if (error != null)
-        {
-            compileError = FirstLine(error);
-            compiledKey = key;   // not retried until the source changes
-            log.Error($"waves: compute build failed{(pipeline != null ? ", keeping the previous shaders" : "")}: {error}");
-        }
-        else if (!Enabled)
-            GpuRetirement.ReleaseBlock(built, PipelineObjects);
-        else
-        {
-            manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);
-            pipeline = (Pipeline*)built;
-            compiledKey = key;
-            compileError = null;
-        }
         if (Enabled)
-            StartBuild();   // changed while it built
+            tess.Recompile();
     }
 
     public override void Update()
     {
         frame++;
-        PollBuild();
 
         var seconds = clock.Elapsed.TotalSeconds;
         dt = (float)Math.Clamp(seconds - lastSeconds, 0, 0.25);
@@ -370,7 +280,7 @@ internal sealed unsafe class WavesPart : WaterPart
         time = (time + dt) % LoopSeconds;
 
         // The HS/DS are Lumina's only while the water pixel shader that reads the same field draws the surface.
-        var wanted = Enabled && pipeline != null;
+        var wanted = Enabled && program.Current != null;
         if (wanted && !tess.Active && frame % 30 == 0)
             tess.Start();
         else if (!wanted && tess.Active)
@@ -502,6 +412,7 @@ internal sealed unsafe class WavesPart : WaterPart
 
     public override void Record(nint context)
     {
+        var pipeline = program.Current;
         if (pipeline == null || targets == null)
             return;
         var camera = manager.PerspectiveCamera;
@@ -760,40 +671,17 @@ internal sealed unsafe class WavesPart : WaterPart
 
     // ---- creating (pipeline: worker; targets: main thread) and releasing (main thread) ----
 
-    /// <summary>On a worker: compiles every compute entry and creates the pipeline's objects (the device is
-    /// free-threaded). Throws on failure, nothing leaked.</summary>
-    private static Pipeline* Build(nint device, string path, string source, List<(string Name, string Value)> defines)
+    // runs on a build worker: touches no part or manager state
+    private static void Build(ShaderBuilder s, Pipeline* p)
     {
-        var p = (Pipeline*)NativeMemory.AllocZeroed((nuint)sizeof(Pipeline));
-        try
-        {
-            p->Spectrum = Compute(device, path, source, defines, "CSSpectrum", ("PASS_SPECTRUM", "1"));
-            p->FftRows = Compute(device, path, source, defines, "CSFFT", ("PASS_FFT", "1"), ("FFT_VERTICAL", "0"));
-            p->FftColumns = Compute(device, path, source, defines, "CSFFT", ("PASS_FFT", "1"), ("FFT_VERTICAL", "1"));
-            p->Post = Compute(device, path, source, defines, "CSPost", ("PASS_POST", "1"));
-            p->Reduce = Compute(device, path, source, defines, "CSReduce", ("PASS_REDUCE", "1"));
-            p->Pattern = Compute(device, path, source, defines, "CSPattern", ("PASS_PATTERN", "1"));
-            p->Sampler = OceanResources.CreateWrapSampler(device);
-            p->Constants = D3D11.CreateConstantBuffer(device, (uint)sizeof(Frame), out var hr);
-            if (p->Constants == 0)
-                throw new InvalidOperationException($"CreateBuffer: hr 0x{hr:X8}");
-            return p;
-        }
-        catch
-        {
-            GpuRetirement.ReleaseBlock((nint)p, PipelineObjects);
-            throw;
-        }
-    }
-
-    /// <summary>A compute entry of ocean_fft.hlsl; its cbuffer is at b0 there (the draws use SLOT_WAVES_FRAME).</summary>
-    private static nint Compute(nint device, string path, string source, List<(string Name, string Value)> defines,
-                                string entry, params (string, string)[] extra)
-    {
-        var code = D3DCompiler.Compile(source, path, entry, "cs_5_0", defines.Concat(extra).ToList(), out var messages)
-                   ?? throw new InvalidOperationException($"{entry}: {messages}");
-        var shader = D3D11.CreateShader(device, D3D11.CreateComputeShaderIndex, code, out var hr);
-        return shader != 0 ? shader : throw new InvalidOperationException($"create {entry}: hr 0x{hr:X8}");
+        p->Spectrum = s.Compute("CSSpectrum", ("PASS_SPECTRUM", "1"));
+        p->FftRows = s.Compute("CSFFT", ("PASS_FFT", "1"), ("FFT_VERTICAL", "0"));
+        p->FftColumns = s.Compute("CSFFT", ("PASS_FFT", "1"), ("FFT_VERTICAL", "1"));
+        p->Post = s.Compute("CSPost", ("PASS_POST", "1"));
+        p->Reduce = s.Compute("CSReduce", ("PASS_REDUCE", "1"));
+        p->Pattern = s.Compute("CSPattern", ("PASS_PATTERN", "1"));
+        p->Sampler = Gpu.Check(OceanResources.CreateWrapSampler(s.Device), -1, "wrap sampler");
+        p->Constants = s.ConstantBuffer((uint)sizeof(Frame));
     }
 
     private static Targets* CreateTargets()
@@ -816,7 +704,7 @@ internal sealed unsafe class WavesPart : WaterPart
         }
         catch
         {
-            GpuRetirement.ReleaseBlock((nint)t, TargetObjects);
+            GpuRetirement.ReleaseBlock((nint)t, GpuRetirement.Objects<Targets>(TargetHeader), TargetHeader);
             throw;
         }
     }
@@ -942,25 +830,10 @@ internal sealed unsafe class WavesPart : WaterPart
         return lines.FirstOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? lines.FirstOrDefault() ?? text;
     }
 
-    /// <summary>After SetEnabled(false): waits until the callbacks recorded last have run, then releases everything.</summary>
     public override void Dispose()
     {
         tess.Dispose();
-        if (building != null)
-        {
-            try
-            {
-                if (building.Wait(5000) && building.Result.Pipeline != 0)
-                    GpuRetirement.ReleaseBlock(building.Result.Pipeline, PipelineObjects);
-            }
-            catch (Exception e)
-            {
-                log.Warning($"waves: dispose wait failed ({e.Message})");
-            }
-            building = null;
-        }
-        manager.Retirement.Add(ref pipeline, PipelineObjects, manager.Frame);
-        manager.Retirement.Add(ref targets, TargetObjects, manager.Frame);
+        Owner.Retire(ref targets, TargetHeader);
         ZoneMaps.Dispose();
     }
 }
