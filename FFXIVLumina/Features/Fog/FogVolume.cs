@@ -21,8 +21,8 @@ namespace FFXIVLumina.Features.Fog;
 /// </summary>
 internal sealed unsafe class FogVolume : IDisposable
 {
-    // Build the volume after water writes its depth. Bind it around the game's fog draw at 0xCA200000.
-    public const uint RunKey = 0xCA1FFFF0, BindKey = 0xCA1FFFFE, UnbindKey = 0xCA200001;
+    // Build the volume after water writes its depth. Bound around the fog draw, wherever FogFeature puts it.
+    public const uint RunKey = 0xCA1FFFF0;
     private const uint ParamsBindKey = 0xCA1FFFEF, ParamsUnbindKey = 0xCA1FFFF1;
     private const string ShaderFile = "Fog/volume.hlsl";
     public const int GridX = 240, GridZ = 64;
@@ -121,6 +121,8 @@ internal sealed unsafe class FogVolume : IDisposable
                               tmp2 = new double[16];
     private readonly Matrix4x4[] shadow = new Matrix4x4[5];
 
+    private (uint Bind, uint Unbind) compositeKeys;   // last Record's, for DebugState
+
     public FogVolume(FeatureManager manager, IPluginLog log)
     {
         this.manager = manager;
@@ -144,7 +146,7 @@ internal sealed unsafe class FogVolume : IDisposable
         lights = lightCount,
         sceneLights = $"{inventoryCount} active in range, {SceneLights.Hidden} hidden, {SceneLights.Known} light slots",
         imageScale = scale,
-        keys = $"run 0x{RunKey:X8}, bind 0x{BindKey:X8}..0x{UnbindKey:X8}",
+        keys = $"run 0x{RunKey:X8}, bind 0x{compositeKeys.Bind:X8}..0x{compositeKeys.Unbind:X8}",
     };
 
 #if DEBUG
@@ -277,10 +279,12 @@ internal sealed unsafe class FogVolume : IDisposable
     }
 
     /// <summary>Records this frame's passes and the composite's binds; <paramref name="height"/> = the game fog's
-    /// cExpHeightFogParam[0..2] (last frame).</summary>
-    public void Record(nint context, ReadOnlySpan<Vector4> height)
+    /// cExpHeightFogParam[0..2] (last frame); the composite's binds at <paramref name="bindKey"/> and
+    /// <paramref name="unbindKey"/>, around the fog draw.</summary>
+    public void Record(nint context, ReadOnlySpan<Vector4> height, uint bindKey, uint unbindKey)
     {
         frameNumber++;
+        compositeKeys = (bindKey, unbindKey);
         if (csLight == 0 || csIntegrate == 0)
         {
             state = compileError ?? "not compiled";
@@ -470,8 +474,8 @@ internal sealed unsafe class FogVolume : IDisposable
             historyValid = false;
             return;
         }
-        if (RenderHook.PushCallback(context, BindKey, &Bind, bind))
-            RenderHook.PushCallback(context, UnbindKey, &Bind, new BindArg());
+        if (RenderHook.PushCallback(context, bindKey, &Bind, bind))
+            RenderHook.PushCallback(context, unbindKey, &Bind, new BindArg());
         historyValid = true;
         lastDebugMode = debug;
         lastHistoryTimestamp = historyTimestamp;

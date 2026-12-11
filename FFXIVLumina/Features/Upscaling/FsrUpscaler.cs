@@ -435,13 +435,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     private static bool PlaceCapture(Context* ctx, KernelTexture* scene, KernelTexture* toneMapped,
         KernelTexture* scratch, KernelTexture* display, bool upscaling)
     {
-        const int first = KernelOffsets.ViewCommands.First, size = KernelOffsets.ViewCommands.ChunkCount + 4 - first;
-        var header = stackalloc byte[size];
-        if (!ModuleInfo.TryRead((nint)ctx + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride + first, size, header))
-            return false;
-        byte* head = *(byte**)header, write = *(byte**)(header + KernelOffsets.ViewCommands.Write - first);
-        var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount - first);
-        if (head == null || write == null || chunks <= 0 || chunks > 4096)
+        if (!RecordedCommands.TryOpen((nint)ctx, KernelOffsets.MainView, true, out var entries))
             return false;
 
         var moved = MovedEntries;
@@ -454,99 +448,89 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         var nativeUpscaleDispatches = 0;
         RenderCommandCallback* capture = null;
 
-        var chunk = head;
-        for (var c = 0; c < chunks && chunk != null && capture == null; c++)
+        foreach (var e in entries)
         {
-            var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
-            var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
-            for (var i = 0; i < end; i++)
+            var cmd = *(RenderCommandType**)(e + 2);
+            if (*e == CaptureKey && cmd != null)
             {
-                var e = chunk + i * KernelOffsets.ViewCommands.EntrySize;
-                var cmd = *(RenderCommandType**)(e + 8);
-                if (*(uint*)e == CaptureKey && cmd != null)
+                if (*cmd == RenderCommandType.Callback && (nint)((RenderCommandCallback*)cmd)->Function == RunFunction)
                 {
-                    if (*cmd == RenderCommandType.Callback && (nint)((RenderCommandCallback*)cmd)->Function == RunFunction)
+                    capture = (RenderCommandCallback*)cmd;
+                    moved.Add((nint)e);
+                    break;
+                }
+                if (*cmd == RenderCommandType.SetTarget)
+                {
+                    var target = (RenderCommandSetTarget*)cmd;
+                    var rt = target->RenderTargetCount == 1 ? target->RenderTargets[0].Value : null;
+                    writingDisplay = rt == display;
+                    if (aaCopy == null && inputCopy == null && (rt == toneMapped || rt == scene))
+                        lastColor = rt;
+                }
+                else if (*cmd == RenderCommandType.CopySubresourceRegion)
+                {
+                    var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
+                    var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
+                    if (dst == scene && src == toneMapped)
                     {
-                        capture = (RenderCommandCallback*)cmd;
-                        moved.Add((nint)e);
-                        break;
+                        // Start capture before CMAA2/TSCMAA so FSR reads clean tone-mapped input
+                        moved.Clear();
+                        aaCopy = cmd;
+                        inputCopy = null;
+                        output = null;
+                        input = src;
+                        writingDisplay = false;
+                        count = 0;
+                        nativeUpscaleDispatches = 0;
                     }
-                    if (*cmd == RenderCommandType.SetTarget)
+                    else if (scratch != null && dst == scratch && (src == scene || src == toneMapped))
                     {
-                        var target = (RenderCommandSetTarget*)cmd;
-                        var rt = target->RenderTargetCount == 1 ? target->RenderTargets[0].Value : null;
-                        writingDisplay = rt == display;
-                        if (aaCopy == null && inputCopy == null && (rt == toneMapped || rt == scene))
-                            lastColor = rt;
-                    }
-                    else if (*cmd == RenderCommandType.CopySubresourceRegion)
-                    {
-                        var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
-                        var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
-                        if (dst == scene && src == toneMapped)
+                        // Start of FSR 1 input copy (when no CMAA2 copy preceded it, e.g. AA off or FXAA)
+                        if (aaCopy == null || src != scene)
                         {
-                            // Start capture before CMAA2/TSCMAA so FSR reads clean tone-mapped input
                             moved.Clear();
-                            aaCopy = cmd;
-                            inputCopy = null;
-                            output = null;
+                            aaCopy = null;
                             input = src;
                             writingDisplay = false;
                             count = 0;
-                            nativeUpscaleDispatches = 0;
                         }
-                        else if (scratch != null && dst == scratch && (src == scene || src == toneMapped))
-                        {
-                            // Start of FSR 1 input copy (when no CMAA2 copy preceded it, e.g. AA off or FXAA)
-                            if (aaCopy == null || src != scene)
-                            {
-                                moved.Clear();
-                                aaCopy = null;
-                                input = src;
-                                writingDisplay = false;
-                                count = 0;
-                            }
-                            inputCopy = cmd;
-                            output = null;
-                            nativeUpscaleDispatches = 0;
-                        }
-                        else if (dst == display && (src == toneMapped || src == scene))
-                        {
-                            output = cmd;
-                            if (aaCopy == null && inputCopy == null)
-                                input = src;
-                        }
+                        inputCopy = cmd;
+                        output = null;
+                        nativeUpscaleDispatches = 0;
                     }
-                    else if (*cmd == RenderCommandType.Draw && writingDisplay && !upscaling && output == null)
+                    else if (dst == display && (src == toneMapped || src == scene))
                     {
-                        // At 1.0x (Native AA) with AA off or FXAA, the game draws directly to display instead of copying
                         output = cmd;
-                        if (aaCopy == null && inputCopy == null && count == 0)
-                            input = lastColor != null ? lastColor : toneMapped;
-                    }
-                    else if (output == null && (*cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect))
-                    {
-                        // When AA is Off, FSR 1 starts directly with its 3 compute dispatches (no preceding copy)
-                        if (aaCopy == null && inputCopy == null && count == 0)
-                            input = lastColor != null ? lastColor : toneMapped;
-                        if (count < MaxNativeDispatches)
-                            dispatches[count] = (nint)cmd;
-                        count++;
-                        nativeUpscaleDispatches++;
-                    }
-                    else if ((aaCopy != null || inputCopy != null) && output == null && *cmd == RenderCommandType.Draw && !writingDisplay)
-                    {
-                        if (count < MaxNativeDispatches)
-                            dispatches[count] = (nint)cmd;
-                        count++;
+                        if (aaCopy == null && inputCopy == null)
+                            input = src;
                     }
                 }
-                if (aaCopy != null || inputCopy != null || count > 0 || output != null)
-                    moved.Add((nint)e);
+                else if (*cmd == RenderCommandType.Draw && writingDisplay && !upscaling && output == null)
+                {
+                    // At 1.0x (Native AA) with AA off or FXAA, the game draws directly to display instead of copying
+                    output = cmd;
+                    if (aaCopy == null && inputCopy == null && count == 0)
+                        input = lastColor != null ? lastColor : toneMapped;
+                }
+                else if (output == null && (*cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect))
+                {
+                    // When AA is Off, FSR 1 starts directly with its 3 compute dispatches (no preceding copy)
+                    if (aaCopy == null && inputCopy == null && count == 0)
+                        input = lastColor != null ? lastColor : toneMapped;
+                    if (count < MaxNativeDispatches)
+                        dispatches[count] = (nint)cmd;
+                    count++;
+                    nativeUpscaleDispatches++;
+                }
+                else if ((aaCopy != null || inputCopy != null) && output == null && *cmd == RenderCommandType.Draw && !writingDisplay)
+                {
+                    if (count < MaxNativeDispatches)
+                        dispatches[count] = (nint)cmd;
+                    count++;
+                }
             }
-            if (last)
-                break;
-            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
+            if (aaCopy != null || inputCopy != null || count > 0 || output != null)
+                moved.Add((nint)e);
         }
 
         if (capture == null)
@@ -719,7 +703,10 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         if (FsrPass.Submit(p, slot))
         {
             if (a->HdrOutput != 0)
+            {
                 D3D11.CopyResource(ctx, a->HdrOutput, p->Output11);
+                HdrPostPipeline.MarkHdrWrittenOnRenderThread();
+            }
             else if (d.Width == p->DisplayWidth && d.Height == p->DisplayHeight)
                 D3D11.CopyResource(ctx, display, p->Output11);
             else

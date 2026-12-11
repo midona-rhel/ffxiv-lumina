@@ -38,8 +38,8 @@ internal sealed unsafe class BloomFeature : Feature
     private const uint ParamsBindKey = 0xCDFFFFF7, BloomKey = 0xCDFFFFF8, ParamsUnbindKey = 0xCDFFFFF9;
     // PS LuminaParams (BLOOM_STRENGTH in the tone map's composite): the tonemap feature binds it only while it is on
     private const uint PsParamsBindKey = 0xCDFFFFFA, SlotUnbindKey = 0xCE000001;
-    // Display-res HDR mode (#70): runs at 0xCE000001 after MotionBlur and before HdrPostPipeline.RunFinal
-    private const uint HdrBloomKey = 0xCE000001;
+    // Display-res HDR mode (#70): runs in stage E, queued through HdrPostPipeline after motion blur and before RunFinal
+    private const uint HdrBloomKey = HdrPostPipeline.StageEKey;
 
 
     [StructLayout(LayoutKind.Sequential)]
@@ -96,6 +96,8 @@ internal sealed unsafe class BloomFeature : Feature
     private Targets* targets;
     private string state = "";
     private (uint W, uint H, int Levels) stateKey;
+    private Arg hdrArg;
+    private Action<nint> pushHdrBloom = null!;
     private Feature? tonemapFeature;
     private long frame;
     private bool tonemapOn;
@@ -107,6 +109,7 @@ internal sealed unsafe class BloomFeature : Feature
     {
         program = AddShaders<Pipeline>(ShaderFile, Build);
         gameSwitch = new GameBloomSwitch(this);
+        pushHdrBloom = PushHdrBloom;
         Host.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
     }
 
@@ -242,7 +245,7 @@ internal sealed unsafe class BloomFeature : Feature
 
     protected override string? OnEnable()
     {
-        state = "waiting for the first frame";
+        Fail("waiting for the first frame");
         ApplyPreset(Preset);
         return null;
     }
@@ -285,17 +288,8 @@ internal sealed unsafe class BloomFeature : Feature
         {
             if (arg.Run == 0 || arg.Targets == null)
                 return;
-            var ok = Host.Params.PushBindCompute(context, HdrBloomKey)
-                     && RenderHook.PushCallback(context, HdrBloomKey, &RunBloom, arg);
-            Host.Params.PushUnbindCompute(context, HdrBloomKey);
-            if (ok)
-            {
-                var top = (nint)arg.Targets->Objects[UpIndex(1, arg.ActiveLevels) + 1];
-                var glareTop = (nint)arg.Targets->Objects[UpIndex(1, arg.ActiveLevels, glare: true) + 1];
-                Host.HdrPost.SetBloom(top, glareTop, Isolate);
-            }
-            else
-                state = "could not record (tunables buffer or command memory)";
+            hdrArg = arg;
+            Host.HdrPost.QueueStageE(HdrPostPipeline.StageEPass.Bloom, pushHdrBloom);
             return;
         }
         // Fallback (when HdrPost is inactive): binds the pyramid at SLOT_BLOOM for Stage D ToneMapping.shcd
@@ -305,7 +299,32 @@ internal sealed unsafe class BloomFeature : Feature
         Host.Params.PushBind(context, PsParamsBindKey);
         RenderHook.PushCallback(context, SlotUnbindKey, &UnbindSlot, 0);
         if (!legacyOk)
-            state = "could not record (tunables buffer or command memory)";
+            Fail("could not record (tunables buffer or command memory)");
+    }
+
+    /// <summary>Pushes the HDR bloom pass. HdrPostPipeline.Finish calls this, after motion blur and before RunFinal.</summary>
+    private void PushHdrBloom(nint context)
+    {
+        var ok = Host.Params.PushBindCompute(context, HdrBloomKey)
+                 && RenderHook.PushCallback(context, HdrBloomKey, &RunBloom, hdrArg);
+        Host.Params.PushUnbindCompute(context, HdrBloomKey);
+        if (!ok)
+        {
+            Fail("could not record (tunables buffer or command memory)");
+            return;
+        }
+        var top = (nint)hdrArg.Targets->Objects[UpIndex(1, hdrArg.ActiveLevels) + 1];
+        var glareTop = (nint)hdrArg.Targets->Objects[UpIndex(1, hdrArg.ActiveLevels, glare: true) + 1];
+        Host.HdrPost.SetBloom(top, glareTop, Isolate);
+    }
+
+    /// <summary>Shows a problem in the status and forgets the last good status.</summary>
+    /// <remarks>The good status is only rewritten when the size changes, so without this the problem text would
+    /// stay in the window after bloom runs again.</remarks>
+    private void Fail(string text)
+    {
+        state = text;
+        stateKey = default;
     }
 
     private bool Prepare(ref Arg arg, bool hdrMode)
@@ -313,7 +332,7 @@ internal sealed unsafe class BloomFeature : Feature
         var rt = Host.Targets;
         if (!rt.Ready)
         {
-            state = "waiting for the render targets";
+            Fail("waiting for the render targets");
             return false;
         }
         uint allocW, allocH, w, h;
@@ -334,13 +353,13 @@ internal sealed unsafe class BloomFeature : Feature
             color = rt.StageDOrSceneColor;
             if (color == null || color->D3D11ShaderResourceView == null || color->D3D11Texture2D == null)
             {
-                state = "waiting for the render targets";
+                Fail("waiting for the render targets");
                 return false;
             }
             var format = color->TextureFormat;
             if (format != TextureFormat.R16G16B16A16_FLOAT)
             {
-                state = $"scene colour format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
+                Fail($"scene colour format 0x{(uint)format:X}, expected 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing");
                 return false;
             }
             allocW = color->AllocatedWidth;
@@ -358,8 +377,7 @@ internal sealed unsafe class BloomFeature : Feature
             }
             catch (Exception e)
             {
-                stateKey = default;
-                state = $"could not create the targets: {e.Message}";
+                Fail($"could not create the targets: {e.Message}");
                 return false;
             }
         }

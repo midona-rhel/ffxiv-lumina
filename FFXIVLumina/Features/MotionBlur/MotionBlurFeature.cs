@@ -26,7 +26,8 @@ internal sealed unsafe class MotionBlurFeature : Feature
 
     private const uint PrepParamsBindKey = 0xC3000003, PrepKey = 0xC3000004, PrepParamsUnbindKey = 0xC3000005;
     // Stage E slot between SetTarget (0xCE000000) and UI draws (0xCE000002); equal keys run in push order.
-    private const uint BlurKey = 0xCE000001;
+    // In HDR mode the blur is queued through HdrPostPipeline, which pushes it before bloom and the final pass.
+    private const uint BlurKey = HdrPostPipeline.StageEKey;
 
     private const uint DxgiR16G16Float = 34;
 
@@ -103,10 +104,13 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private Vector2 jitter, prevJitter, velocityUnscale;
     private CameraMatrix[]? lastMatrices; // formatted only when the bridge asks
     private bool gameMotionBlur;
+    private Arg hdrBlur;
+    private Action<nint> pushHdrBlur = null!;
 
     protected override void Setup()
     {
         program = AddShaders<Pipeline>(ShaderFile, Build);
+        pushHdrBlur = context => PushBlur(context, hdrBlur);
         Host.Profiler.Add("motionblur", "C/3 Lumina motion blur prep", PrepKey - 2, PrepKey + 2);
         Host.Profiler.Add("motionblur", "C/E Lumina motion blur", BlurKey - 1, BlurKey);
     }
@@ -217,7 +221,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var rt = Host.Targets;
         if (!rt.Ready)
         {
-            state = "waiting for the render targets";
+            Fail("waiting for the render targets");
             return;
         }
         var velocity = rt.Velocity;
@@ -226,14 +230,14 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var display = rt.UiComposite;
         if (!Gpu.HasShaderView(velocity) || !Gpu.HasShaderView(depth) || !Gpu.HasShaderView(g3) || display == null || display->D3D11Texture2D == null)
         {
-            state = "waiting for the render targets";
+            Fail("waiting for the render targets");
             return;
         }
         TextureFormat vf = velocity->TextureFormat, df = depth->TextureFormat, gf = g3->TextureFormat;
         if (vf != TextureFormat.R16G16_FLOAT || df != TextureFormat.D24_UNORM_S8_UINT_3 || gf != TextureFormat.R16G16B16A16_FLOAT)
         {
-            state = $"formats velocity 0x{(uint)vf:X} / depth 0x{(uint)df:X} / G3 0x{(uint)gf:X}, expected 0x{(uint)TextureFormat.R16G16_FLOAT:X} / " +
-                    $"0x{(uint)TextureFormat.D24_UNORM_S8_UINT_3:X} / 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing";
+            Fail($"formats velocity 0x{(uint)vf:X} / depth 0x{(uint)df:X} / G3 0x{(uint)gf:X}, expected 0x{(uint)TextureFormat.R16G16_FLOAT:X} / " +
+                 $"0x{(uint)TextureFormat.D24_UNORM_S8_UINT_3:X} / 0x{(uint)TextureFormat.R16G16B16A16_FLOAT:X}: not drawing");
             return;
         }
         uint renderAllocW = velocity->AllocatedWidth, renderAllocH = velocity->AllocatedHeight;
@@ -241,7 +245,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
             || depth->AllocatedWidth != renderAllocW || depth->AllocatedHeight != renderAllocH
             || g3->AllocatedWidth != renderAllocW || g3->AllocatedHeight != renderAllocH)
         {
-            state = "targets of different sizes (resizing?)";
+            Fail("targets of different sizes (resizing?)");
             return;
         }
         var (renderW, renderH) = Host.Geometry.RenderSizeFor(velocity);
@@ -253,7 +257,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var displayDesc = D3D11.GetDesc(displayTex);
         if (displayW == 0 || displayH == 0 || displayDesc.Width < displayW || displayDesc.Height < displayH || displayDesc.SampleCount != 1)
         {
-            state = "display target resizing or multisampled";
+            Fail("display target resizing or multisampled");
             return;
         }
         var hdrPost = Host.HdrPost;
@@ -266,7 +270,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var camera = Host.PerspectiveCamera;
         if (camera == null)
         {
-            state = "no perspective main camera";
+            Fail("no perspective main camera");
             return;
         }
 
@@ -279,7 +283,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
             }
             catch (Exception e)
             {
-                state = $"could not create the targets: {e.Message}";
+                Fail($"could not create the targets: {e.Message}");
                 return;
             }
         }
@@ -301,7 +305,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
         {
             if (!imageRtv.Ensure(this, displayTex, displayDesc.Format))
             {
-                state = "could not create a render target view of the display image: not drawing";
+                Fail("could not create a render target view of the display image: not drawing");
                 return;
             }
             targetRtv = imageRtv.View;
@@ -316,16 +320,18 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var ok = Host.Params.PushBindCompute(context, PrepParamsBindKey)
                  && RenderHook.PushCallback(context, PrepKey, &RunPrep, prep);
         Host.Params.PushUnbindCompute(context, PrepParamsUnbindKey);
-        ok = ok && Host.Params.PushBindCompute(context, BlurKey)
-                && Host.Params.PushBind(context, BlurKey)
-                && RenderHook.PushCallback(context, BlurKey, &RunBlur, blur);
-        Host.Params.PushUnbind(context, BlurKey);
-        Host.Params.PushUnbindCompute(context, BlurKey);
         if (!ok)
         {
-            state = "could not record (tunables buffer or command memory)";
+            Fail("could not record (tunables buffer or command memory)");
             return;
         }
+        if (hdrMode)
+        {
+            hdrBlur = blur;
+            hdrPost.QueueStageE(HdrPostPipeline.StageEPass.MotionBlur, pushHdrBlur);
+        }
+        else if (!PushBlur(context, blur))
+            return;
         var shown = (displayW, displayH, renderW, renderH, Mode);
         if (shown != stateShown)
         {
@@ -335,6 +341,26 @@ internal sealed unsafe class MotionBlurFeature : Feature
                 : $"{displayW}×{displayH} (from {renderW}×{renderH})";
             state = $"{sizeText}, {constants.TilesX}×{constants.TilesY} tiles of {Tile} px";
         }
+    }
+
+    /// <summary>Pushes the blur pass at <see cref="BlurKey"/>. In HDR mode HdrPostPipeline.Finish calls this.</summary>
+    private bool PushBlur(nint context, in Arg blur)
+    {
+        var ok = Host.Params.PushBindCompute(context, BlurKey)
+                 && Host.Params.PushBind(context, BlurKey)
+                 && RenderHook.PushCallback(context, BlurKey, &RunBlur, blur);
+        Host.Params.PushUnbind(context, BlurKey);
+        Host.Params.PushUnbindCompute(context, BlurKey);
+        if (!ok)
+            Fail("could not record (tunables buffer or command memory)");
+        return ok;
+    }
+
+    /// <summary>Shows a problem in the status and forgets the last good status, so the good one is shown again later.</summary>
+    private void Fail(string text)
+    {
+        state = text;
+        stateShown = default;
     }
 
     /// <summary>
