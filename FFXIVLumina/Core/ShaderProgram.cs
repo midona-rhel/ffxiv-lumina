@@ -93,7 +93,7 @@ internal sealed unsafe class ShaderProgram<T> : IShaderProgram where T : unmanag
         }
         var defines = owner.Host.Defines.ToList();
         if (variantDefines != null)
-            defines.AddRange(variantDefines(variant));
+            defines = ShaderBuilder.Merge(defines, variantDefines(variant).ToArray());
         var key = $"{variant}\n{ShaderSource.Key(source, defines)}";
         if (key == currentKey)
         {
@@ -224,9 +224,14 @@ internal sealed class ShaderBuilder(nint device, string source, string path, IRe
     public nint ConstantBuffer(uint bytes) =>
         Gpu.Check(D3D11.CreateConstantBuffer(device, bytes, out var hr), hr, "CreateBuffer");
 
+    /// <summary>The defines with the extra ones added. An extra define replaces one of the same name.</summary>
+    internal static List<(string Name, string Value)> Merge(IEnumerable<(string Name, string Value)> defines,
+                                                            (string Name, string Value)[] extra) =>
+        defines.Where(d => !extra.Any(e => e.Name == d.Name)).Concat(extra).ToList();
+
     private nint Shader(string entry, string target, int createIndex, (string Name, string Value)[] extra)
     {
-        var all = extra.Length == 0 ? defines : defines.Concat(extra).ToList();
+        var all = Merge(defines, extra);
         var code = D3DCompiler.Compile(source, path, entry, target, all, out var messages)
                    ?? throw new InvalidOperationException($"{entry}{string.Concat(extra.Select(d => $" {d.Name}={d.Value}"))}: {messages}");
         return Gpu.Check(D3D11.CreateShader(device, createIndex, code, out var hr), hr, $"create {entry}");

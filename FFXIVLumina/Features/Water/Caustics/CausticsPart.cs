@@ -6,7 +6,6 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
@@ -24,13 +23,12 @@ namespace FFXIVLumina.Features.Water;
 /// 2 (albedo, RTM+0x30), LightDiffuse (RTM+0x58: the game's direct light, shadowed) and cbuffer CausticsFrame (where
 /// each layer is in its loop, worked out here in double, and the wind's direction).
 /// </summary>
-internal sealed unsafe class CausticsPart : WaterPart
+internal sealed unsafe class CausticsPart(Feature owner) : WaterPart(owner)
 {
     private const uint BindKey = 0xC90403F1;     // after the water's own binds (0x403EC..0x403EF), before its surface
     private const uint UnbindKey = 0xC9FFFFFF;   // end of stage 9
     // layer B: the same animation read at 1/LayerB the size, so its ripples run √LayerB as fast (ω = √(g k))
     private const double LayerB = 1.7;
-    private const long ReleaseMilliseconds = 500;
     // yalms one repeat of the pattern spans (its cells are about a seventh of it)
     private const double CausticSize = 4.0;
 
@@ -43,7 +41,6 @@ internal sealed unsafe class CausticsPart : WaterPart
         public Vector4 Move, Info, Weather;   // the cbuffer, in order (UpdateSubresource copies from Move)
     }
 
-    private readonly IPluginLog log;
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private Task<Half[][][]>? building;
     private readonly CancellationTokenSource cancel = new();
@@ -52,9 +49,6 @@ internal sealed unsafe class CausticsPart : WaterPart
     private Vector2 windDir = new(1, 0);
     private float rain;
     private long buildStart;
-    private long lastRecordTick;
-
-    public CausticsPart(IPluginLog log) => this.log = log;
 
     public override string Name => "caustics";
     public override string Status => Enabled ? state : "off";
@@ -84,14 +78,14 @@ internal sealed unsafe class CausticsPart : WaterPart
             if (done.IsFaulted)
             {
                 state = $"caustic map failed: {done.Exception?.InnerException?.Message}";
-                log.Error(done.Exception!, "caustics: map");
+                Owner.Log.Error(done.Exception!, "caustics: map");
             }
             else
             {
                 var built = Stopwatch.GetElapsedTime(buildStart).TotalMilliseconds;
                 var t0 = Stopwatch.GetTimestamp();
                 Upload(done.Result);
-                log.Info($"caustics: animation made in {built:F0} ms (worker), uploaded in {Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F1} ms (main thread)");
+                Owner.Log.Info($"caustics: animation made in {built:F0} ms (worker), uploaded in {Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F1} ms (main thread)");
             }
         }
         var weather = GameEnvironment.State;
@@ -103,13 +97,12 @@ internal sealed unsafe class CausticsPart : WaterPart
 
     private void Upload(Half[][][] frames)
     {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
+        if (!Gpu.Ready)
         {
             state = "no device";
             return;
         }
-        var dev = (nint)device->D3D11Forwarder;
+        var dev = Gpu.Device();
         texture = CreateImmutable(dev, frames, out var hr);
         srv = texture == 0 ? 0 : D3D11.CreateShaderResourceView(dev, texture, out hr);
         buffer = srv == 0 ? 0 : D3D11.CreateConstantBuffer(dev, (uint)(3 * sizeof(Vector4)), out hr);
@@ -190,7 +183,6 @@ internal sealed unsafe class CausticsPart : WaterPart
         };
         if (RenderHook.PushCallback(context, BindKey, &OnBind, arg))
             RenderHook.PushCallback(context, UnbindKey, &OnBind, new Arg());
-        lastRecordTick = Environment.TickCount64;
     }
 
     private static double Frac(double x) => x - Math.Floor(x);
@@ -236,9 +228,6 @@ internal sealed unsafe class CausticsPart : WaterPart
 
     public override void Dispose()
     {
-        var since = Environment.TickCount64 - lastRecordTick;
-        if (lastRecordTick != 0 && since < ReleaseMilliseconds)
-            Thread.Sleep((int)(ReleaseMilliseconds - since));   // the render thread may still bind them for a frame or two
         cancel.Cancel();
         try
         {
@@ -248,6 +237,9 @@ internal sealed unsafe class CausticsPart : WaterPart
         {
             // cancelled
         }
-        ReleaseAll();
+        Owner.RetireObject(srv);
+        Owner.RetireObject(texture);
+        Owner.RetireObject(buffer);
+        srv = texture = buffer = 0;
     }
 }

@@ -62,7 +62,7 @@ internal abstract unsafe class Feature : IDisposable
 
     /// <summary>Frees a block of D3D objects once the render thread is done with it, and sets the field to null.</summary>
     /// <param name="offset">Where the object pointers start in the block, in bytes. Anything before it is plain data.</param>
-    protected void Retire<T>(ref T* block, int offset = 0) where T : unmanaged
+    protected internal void Retire<T>(ref T* block, int offset = 0) where T : unmanaged
     {
         RetireBlock((nint)block, GpuRetirement.Objects<T>(offset), offset);
         block = null;
