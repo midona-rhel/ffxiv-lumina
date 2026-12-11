@@ -113,7 +113,7 @@ internal sealed unsafe class GpuProfiler : IDisposable
         new("C/B transparents, DoF, motion blur", 0xCB000000, 0xCBFFFFFF),
         new("C/C VFX blur, adaptation", 0xCC000000, 0xCCFFFFFF),
         new("C/D tone map, AA, upscale, post", 0xCD000000, 0xCDFFFFFF),
-        new("C/E+F overlays", 0xCE000000, 0xCF7FFFFE),
+        new("C/E+F HDR post, the game's post when moved, overlays", 0xCE000000, 0xCF7FFFFE),
         new("main view total", 0xC1000000, 0xCF7FFFFE),
     };
 
