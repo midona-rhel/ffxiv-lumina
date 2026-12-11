@@ -111,6 +111,7 @@ internal sealed unsafe class BloomFeature : Feature
         gameSwitch = new GameBloomSwitch(this);
         pushHdrBloom = PushHdrBloom;
         Host.Profiler.Add("bloom", "C/D Lumina bloom", BloomKey - 2, BloomKey + 2);
+        Host.Profiler.Add("bloom", "C/E Lumina bloom (HDR)", HdrPostPipeline.StageEKey, HdrPostPipeline.StageEKey);
     }
 
     public enum BloomPreset { Vanilla, Cinematic, Custom }
@@ -130,6 +131,7 @@ internal sealed unsafe class BloomFeature : Feature
     // with a lens glow of the whole linear HDR image (a 6-level pyramid with a firefly-safe first step, mixed in
     // before the tone map so its light is kept) plus the emissive glare as added light, filtered on its own.
     public override string Summary => "Adds a soft glow around bright lights.";
+    public override bool ChangesGameDraws => true;   // replaces the game's bloom passes
     public override IReadOnlyList<string> TunableFiles => [TunableFile];
     public override bool DefaultOn => true;
 

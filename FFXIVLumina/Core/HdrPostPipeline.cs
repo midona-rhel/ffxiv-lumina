@@ -26,6 +26,10 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private const uint DecodeKey = 0xCE000000;
     /// <summary>Stage E: after SetTarget (0xCE000000), before the UI draws (0xCE000002).</summary>
     public const uint StageEKey = 0xCE000001;
+
+    /// <summary>The owner of this pipeline's own passes in the timings (not a feature id).</summary>
+    public const string ProfilerOwner = "hdrpost";
+    private static readonly string[] StageEOwners = { "motionblur", "bloom" };   // by StageEPass
     private const uint FinalKey = StageEKey;
     private const uint DlssFlagIsHdr = 1 << 0;
     private const uint DlssFlagAutoExposure = 1 << 6;
@@ -447,8 +451,20 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         }
 
         // Stage E passes that work on the HDR image, in a fixed order, before RunFinal.
-        foreach (var push in stageE)
-            push?.Invoke(context);
+        for (var i = 0; i < stageE.Length; i++)
+        {
+            if (stageE[i] is not { } push)
+                continue;
+            var previous = GpuProfiler.SetOwner(StageEOwners[i]);   // the feature's pass, timed as its own
+            try
+            {
+                push(context);
+            }
+            finally
+            {
+                GpuProfiler.SetOwner(previous);
+            }
+        }
 
         // Fill Tonemap and Bloom feature settings (cached references, zero per-frame LINQ)
         tonemapFeature ??= manager.Find("tonemap");

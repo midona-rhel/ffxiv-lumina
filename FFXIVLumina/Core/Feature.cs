@@ -112,6 +112,10 @@ internal abstract class Feature : IDisposable
     /// <summary>On when the plugin loads.</summary>
     public virtual bool DefaultOn => false;
 
+    /// <summary>True when the feature swaps or removes the game's own shaders or passes: the timings measure only its
+    /// own passes, so the window says that the change to the game's work is not in its number.</summary>
+    public virtual bool ChangesGameDraws => false;
+
     public bool Enabled { get; private set; }
 
     /// <summary>Switches the feature; returns what to print. A feature that cannot start stays off.</summary>

@@ -38,6 +38,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
     public override string Id => "upscaling";
     public override string Title => "Upscaling";
     public override string Summary => "Controls the upscaler, fixed quality modes, DLSS model, and FSR 3.1/4 replacement.";
+    public override bool ChangesGameDraws => true;   // replaces the game's FSR 1
 
     public UpscalerChoice Upscaler
     {

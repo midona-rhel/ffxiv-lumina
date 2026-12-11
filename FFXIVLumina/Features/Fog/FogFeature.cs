@@ -89,6 +89,7 @@ internal sealed unsafe class FogFeature : Feature
     // air around lamps. Replaces the game's fog shader; the weather's own fog stays. Indoors (no sky) the game's fog
     // is used.
     public override string Summary => "Adds distance haze, sun shafts and a glow around lamps.";
+    public override bool ChangesGameDraws => true;   // replaces the game's fog shader
     public override IReadOnlyList<string> TunableFiles => [TunableFile];
     public override bool DefaultOn => true;
     public override string Status => Enabled ? $"{state}; volumetric light {volume.State}" : "off (the game's fog)";

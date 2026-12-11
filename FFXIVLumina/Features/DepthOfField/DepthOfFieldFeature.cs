@@ -138,6 +138,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
     // replacing the game's. Focus: the game's own focus while its DoF runs (GPose, cutscenes), else the GPose target
     // or your character.
     public override string Summary => "Blurs what is out of focus, like a camera lens.";
+    public override bool ChangesGameDraws => true;   // replaces the game's depth of field
 
     public override string Status
     {
