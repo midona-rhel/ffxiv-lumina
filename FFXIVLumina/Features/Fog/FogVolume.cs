@@ -20,8 +20,8 @@ namespace FFXIVLumina.Features.Fog;
 /// </summary>
 internal sealed unsafe class FogVolume : IDisposable
 {
-    // Build the volume after water writes its depth. Bind it around the game's fog draw at 0xCA200000.
-    public const uint RunKey = 0xCA1FFFF0, BindKey = 0xCA1FFFFE, UnbindKey = 0xCA200001;
+    // Build the volume after water writes its depth. Bound around the fog draw, wherever FogFeature puts it.
+    public const uint RunKey = 0xCA1FFFF0;
     private const uint ParamsBindKey = 0xCA1FFFEF, ParamsUnbindKey = 0xCA1FFFF1;
     private const string ShaderFile = "Fog/volume.hlsl";
     public const int GridX = 240, GridZ = 64;
@@ -118,10 +118,11 @@ internal sealed unsafe class FogVolume : IDisposable
     private long frameNumber;
 
     // scratch matrices (row-vector convention, as the engine's)
-    private readonly double[] view = new double[16], proj = new double[16], prevView = new double[16],
-                              prevProj = new double[16], vp = new double[16], inv = new double[16], tmp = new double[16],
+    private readonly double[] vp = new double[16], inv = new double[16], tmp = new double[16],
                               tmp2 = new double[16];
     private readonly Matrix4x4[] shadow = new Matrix4x4[5];
+
+    private (uint Bind, uint Unbind) compositeKeys;   // last Record's, for DebugState
 
     public FogVolume(Feature owner)
     {
@@ -146,7 +147,7 @@ internal sealed unsafe class FogVolume : IDisposable
         lights = lightCount,
         sceneLights = $"{inventoryCount} active in range, {SceneLights.Hidden} hidden, {SceneLights.Known} light slots",
         imageScale = scale,
-        keys = $"run 0x{RunKey:X8}, bind 0x{BindKey:X8}..0x{UnbindKey:X8}",
+        keys = $"run 0x{RunKey:X8}, bind 0x{compositeKeys.Bind:X8}..0x{compositeKeys.Unbind:X8}",
     };
 
 #if DEBUG
@@ -217,10 +218,12 @@ internal sealed unsafe class FogVolume : IDisposable
     }
 
     /// <summary>Records this frame's passes and the composite's binds; <paramref name="height"/> = the game fog's
-    /// cExpHeightFogParam[0..2] (last frame).</summary>
-    public void Record(nint context, ReadOnlySpan<Vector4> height)
+    /// cExpHeightFogParam[0..2] (last frame); the composite's binds at <paramref name="bindKey"/> and
+    /// <paramref name="unbindKey"/>, around the fog draw.</summary>
+    public void Record(nint context, ReadOnlySpan<Vector4> height, uint bindKey, uint unbindKey)
     {
         frameNumber++;
+        compositeKeys = (bindKey, unbindKey);
         var shaders = program.Current;
         if (shaders == null)
         {
@@ -233,15 +236,15 @@ internal sealed unsafe class FogVolume : IDisposable
             historyValid = false;   // a new build starts its history again
         }
         var device = Device.Instance();
-        var rtm = (byte*)RenderTargetManager.Instance();
+        var rt = owner.Host.Targets;
         var m = Manager.Instance();
-        var camera = m == null ? null : m->MainCamera;
-        if (device == null || device->D3D11Forwarder == null || rtm == null || camera == null || camera->IsOrtho)
+        var camera = owner.Host.PerspectiveCamera;
+        if (device == null || device->D3D11Forwarder == null || !rt.Ready || m == null || camera == null)
         {
             state = "no device, targets or perspective camera";
             return;
         }
-        var atlas = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.ShadowAtlas);
+        var atlas = rt.ShadowAtlas;
         if (atlas == null || atlas->D3D11ShaderResourceView == null || atlas->AllocatedWidth == 0)
         {
             state = "no cascade atlas (shadows off?)";
@@ -249,20 +252,16 @@ internal sealed unsafe class FogVolume : IDisposable
         }
         var tiles = (int)Math.Clamp(atlas->AllocatedHeight / atlas->AllocatedWidth, 1, 5);
 
-        var aspect = camera->AspectRatio;
+        var aspect = camera.AspectRatio;
         var gy = (uint)Math.Clamp(MathF.Round(GridX / (aspect is > 0.3f and < 6f ? aspect : 16f / 9f)), 40, 200);
         if (!Ensure((nint)device->D3D11Forwarder, GridX, gy, GridZ))
             return;
 
-        // main camera: view (no fourth column kept), jittered projection, last frame's
-        var cam = (byte*)camera;
-        Load((byte*)&camera->ViewMatrix, view, affine: true);
-        Load((byte*)&camera->ProjectionMatrix2, proj, affine: false);
-        Load(cam + KernelOffsets.Camera.PreviousView, prevView, affine: true);
-        Load(cam + KernelOffsets.Camera.PreviousProjection, prevProj, affine: false);
-        var camPos = Position(view);
-        Mul(view, proj, vp);
-        if (!Invert(vp, inv))
+        var view = camera.View;
+        var proj = camera.Projection;
+        var camPos = camera.Position;
+        CameraMatrix.Multiply(view, proj, vp);
+        if (!CameraMatrix.TryInvert(vp, inv))
         {
             state = "singular view-projection";
             return;
@@ -289,9 +288,9 @@ internal sealed unsafe class FogVolume : IDisposable
             var sc = m->Views[KernelOffsets.MainView].SubViews[i].Camera;
             if (sc == null || !Readable(sc))
                 break;
-            Load((byte*)&sc->ViewMatrix, tmp, affine: true);
-            Load((byte*)&sc->ProjectionMatrix2, tmp2, affine: false);
-            Mul(tmp, tmp2, tmp);
+            CameraMatrix.Read((byte*)&sc->ViewMatrix, tmp, affine: true);
+            CameraMatrix.Read((byte*)&sc->ProjectionMatrix2, tmp2, affine: false);
+            CameraMatrix.Multiply(tmp, tmp2, tmp);
             shadow[i] = Relative(tmp, camPos);
             cascades++;
         }
@@ -303,7 +302,9 @@ internal sealed unsafe class FogVolume : IDisposable
         far = CascadeFar(shadow, cascades, ray0, rayU, rayV);
 
         // last frame's clip of this frame's camera-relative points, and the sign of its w in front of the camera
-        Mul(prevView, prevProj, tmp);
+        var prevView = camera.PreviousView;
+        var prevProj = camera.PreviousProjection;
+        CameraMatrix.Multiply(prevView, prevProj, tmp);
         var prevClip = Relative(tmp, camPos);
         var ahead = Vector4.Transform(new Vector4(fwd * 10f, 1f), prevClip);
         var wSign = ahead.W >= 0 ? 1f : -1f;
@@ -407,7 +408,7 @@ internal sealed unsafe class FogVolume : IDisposable
         var bind = new BindArg
         {
             Buffer = shaders->Buffer, IntegratedSrv = volumes.IntegratedSrv, Linear = shaders->Linear, Compare = shaders->Compare,
-            Atlas = debug == 2 ? atlas : null, Mask = debug == 2 ? *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.SunMask) : null,
+            Atlas = debug == 2 ? atlas : null, Mask = debug == 2 ? rt.SunMask : null,
         };
         var paramsBound = owner.Host.Params.PushBindCompute(context, ParamsBindKey);
         var ran = paramsBound && RenderHook.PushCallback(context, RunKey, &Run, run);
@@ -419,8 +420,8 @@ internal sealed unsafe class FogVolume : IDisposable
             historyValid = false;
             return;
         }
-        if (RenderHook.PushCallback(context, BindKey, &Bind, bind))
-            RenderHook.PushCallback(context, UnbindKey, &Bind, new BindArg());
+        if (RenderHook.PushCallback(context, bindKey, &Bind, bind))
+            RenderHook.PushCallback(context, unbindKey, &Bind, new BindArg());
         historyValid = true;
         lastDebugMode = debug;
         lastHistoryTimestamp = historyTimestamp;
@@ -592,42 +593,6 @@ internal sealed unsafe class FogVolume : IDisposable
 
     // ---- matrices (row vectors: clip = (world, 1) · View · Proj) ----
 
-    private static void Load(byte* p, double[] m, bool affine)
-    {
-        var f = (float*)p;
-        for (var i = 0; i < 16; i++)
-            m[i] = f[i];
-        if (affine)
-        {
-            m[3] = m[7] = m[11] = 0;
-            m[15] = 1;
-        }
-    }
-
-    /// <summary>World position of a row-vector view matrix's camera.</summary>
-    private static Vector3 Position(double[] v)
-    {
-        double tx = v[12], ty = v[13], tz = v[14];
-        return new Vector3((float)-(tx * v[0] + ty * v[1] + tz * v[2]), (float)-(tx * v[4] + ty * v[5] + tz * v[6]),
-                           (float)-(tx * v[8] + ty * v[9] + tz * v[10]));
-    }
-
-    /// <summary>r = a · b (r may be a or b).</summary>
-    private static void Mul(double[] a, double[] b, double[] r)
-    {
-        var s = stackalloc double[16];
-        for (var i = 0; i < 4; i++)
-        for (var j = 0; j < 4; j++)
-        {
-            double sum = 0;
-            for (var k = 0; k < 4; k++)
-                sum += a[i * 4 + k] * b[k * 4 + j];
-            s[i * 4 + j] = sum;
-        }
-        for (var i = 0; i < 16; i++)
-            r[i] = s[i];
-    }
-
     /// <summary>The matrix that takes camera-relative points (world − camera) where m takes world points:
     /// Translate(camera) · m, in double, then to float.</summary>
     private static Matrix4x4 Relative(double[] m, Vector3 camera)
@@ -644,52 +609,6 @@ internal sealed unsafe class FogVolume : IDisposable
         for (var j = 0; j < 4; j++)
             r[j] = x * inv[j] + y * inv[4 + j] + z * inv[8 + j] + w * inv[12 + j];
         return new Vector3((float)(r[0] / r[3]), (float)(r[1] / r[3]), (float)(r[2] / r[3]));
-    }
-
-    /// <summary>Gauss-Jordan with partial pivoting; false if singular.</summary>
-    private static bool Invert(double[] a, double[] inv)
-    {
-        var m = stackalloc double[16];
-        for (var i = 0; i < 16; i++)
-        {
-            m[i] = a[i];
-            inv[i] = i % 5 == 0 ? 1 : 0;
-        }
-        for (var c = 0; c < 4; c++)
-        {
-            var pivot = c;
-            for (var r = c + 1; r < 4; r++)
-                if (Math.Abs(m[r * 4 + c]) > Math.Abs(m[pivot * 4 + c]))
-                    pivot = r;
-            if (Math.Abs(m[pivot * 4 + c]) < 1e-12)
-                return false;
-            if (pivot != c)
-                for (var k = 0; k < 4; k++)
-                {
-                    (m[c * 4 + k], m[pivot * 4 + k]) = (m[pivot * 4 + k], m[c * 4 + k]);
-                    (inv[c * 4 + k], inv[pivot * 4 + k]) = (inv[pivot * 4 + k], inv[c * 4 + k]);
-                }
-            var d = m[c * 4 + c];
-            for (var k = 0; k < 4; k++)
-            {
-                m[c * 4 + k] /= d;
-                inv[c * 4 + k] /= d;
-            }
-            for (var r = 0; r < 4; r++)
-            {
-                if (r == c)
-                    continue;
-                var factor = m[r * 4 + c];
-                if (factor == 0)
-                    continue;
-                for (var k = 0; k < 4; k++)
-                {
-                    m[r * 4 + k] -= factor * m[c * 4 + k];
-                    inv[r * 4 + k] -= factor * inv[c * 4 + k];
-                }
-            }
-        }
-        return true;
     }
 
     // ---- render thread ----

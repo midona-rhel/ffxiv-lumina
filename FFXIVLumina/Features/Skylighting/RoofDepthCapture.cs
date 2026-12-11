@@ -55,7 +55,7 @@ internal sealed unsafe class RoofDepthCapture : IDisposable
         depthStateHook!.OriginalDisposeSafe(context, depthState, stencilState);
     }
 
-    public nint Record(nint context, byte* targets, out Matrix4x4 viewProjection, out bool reverseZ)
+    public nint Record(nint context, FrameTargets targets, out Matrix4x4 viewProjection, out bool reverseZ)
     {
         viewProjection = default;
         reverseZ = false;
@@ -67,7 +67,7 @@ internal sealed unsafe class RoofDepthCapture : IDisposable
         ref var roof = ref manager->Views[KernelOffsets.MainView].SubViews[KernelOffsets.Views.Roof];
         Flags = roof.Flags;
         var camera = roof.Camera;
-        var mask = *(KernelTexture**)(targets + KernelOffsets.RenderTargets.RoofMask);
+        var mask = targets.RoofMask;
         if (camera == null || !camera->IsOrtho || mask == null
             || mask->AllocatedWidth != Size || mask->AllocatedHeight != Size)
             return 0;

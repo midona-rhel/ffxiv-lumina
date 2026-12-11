@@ -27,14 +27,14 @@
 
 // ## Hair
 // HAIR_STRENGTH: against the sun's light on a white surface facing it
-#define HAIR_STRENGTH 1.0 // [0, 4] Changes the brightness of light shining through hair.
+#define HAIR_STRENGTH 1.0 // [0, 4] Light strength | Changes the brightness of light shining through hair.
 // HAIR_REACH: centimetres of hair after which 37 % of the light is left
-#define HAIR_REACH 2.0 // [0.2, 6] Changes how deep light gets into hair.
+#define HAIR_REACH 2.0 // [0.2, 6] Light depth | Changes how deep light gets into hair.
 // HAIR_SPREAD: 0: only light from straight behind the strands; 1: light from the side gets through too
-#define HAIR_SPREAD 0.3 // [0, 1] Changes how much light from the side shines through hair.
+#define HAIR_SPREAD 0.3 // [0, 1] Side lighting | Changes how much light from the side shines through hair.
 // ## Debug
 // HAIR_DEBUG: 1 thickness the sun crosses to the opaque hair: green under 3 mm (lit side), yellow = reach, red = 3 × reach, dark red beyond, blue no map (nothing added), grey scenery blocks the sun; 2 the same for the soft-edge layer; 3 the light added to the opaque hair, tinted as the composite will; 4 map check, every opaque pixel in the character map's box: its depth behind the first thing the sun hits there, dark blue 3 mm .. cyan 5 cm .. magenta 1 m in front, green within 3 mm, yellow 1 cm .. red 1 m behind
-#define HAIR_DEBUG 0 // [0, 4] 0 Off; 1 Hair thickness: Green is thin hair, red is thick.; 2 Edge thickness: The same for the soft hair edges.; 3 Light added: Shows the light added to hair.; 4 Shadow check: Checks the sun's shadow map against the hair.
+#define HAIR_DEBUG 0 // [0, 4] Debug view | 0 Off; 1 Hair thickness: Green is thin hair, red is thick.; 2 Edge thickness: The same for the soft hair edges.; 3 Light added: Shows the light added to hair.; 4 Shadow check: Checks the sun's shadow map against the hair.
 
 // HAIR_PASS is defined by HairFeature per compiled entry point.
 #define PASS_APPLY 1

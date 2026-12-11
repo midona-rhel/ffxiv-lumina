@@ -147,19 +147,19 @@ internal sealed unsafe class SsgiFeature : Feature
         var pipeline = program.Current;
         if (pipeline == null)
             return;
-        var rtm = RenderTargetManager.Instance();
-        if (rtm == null)
+        var rt = Host.Targets;
+        if (!rt.Ready)
         {
             state = "waiting for the render targets";
             return;
         }
-        var g0 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G0);
-        var g1 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G1);
-        var g2 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G2);
-        var g4 = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.G4);
-        var diffuse = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.Diffuse);
-        var depth = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.DepthCopy);
-        if (!Ready(g0) || !Ready(g1) || !Ready(g2) || !Ready(g4) || !Ready(diffuse) || !Ready(depth)
+        var g0 = rt.G0;
+        var g1 = rt.G1;
+        var g2 = rt.G2;
+        var g4 = rt.G4;
+        var diffuse = rt.Diffuse;
+        var depth = rt.DepthCopy;
+        if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g4) || !Gpu.HasShaderView(diffuse) || !Gpu.HasShaderView(depth)
             || diffuse->MipRenderTargets == null)
         {
             state = "waiting for the render targets";
@@ -182,15 +182,12 @@ internal sealed unsafe class SsgiFeature : Feature
             return;
         }
         // Render size under dynamic resolution; targets are allocated at display size.
-        uint w = rtm->Resolution_Width, h = rtm->Resolution_Height;
-        if (w == 0 || h == 0 || w > allocW || h > allocH)
-            (w, h) = (Math.Min(diffuse->ActualWidth, allocW), Math.Min(diffuse->ActualHeight, allocH));
+        var (w, h) = Host.Geometry.RenderSizeFor(diffuse);
         if (w == 0 || h == 0)
             return;
 
-        var manager3d = Manager.Instance();
-        var camera = manager3d == null ? null : manager3d->MainCamera;
-        if (camera == null || camera->IsOrtho)
+        var camera = Host.PerspectiveCamera;
+        if (camera == null)
         {
             state = "no perspective main camera";
             return;
@@ -212,15 +209,15 @@ internal sealed unsafe class SsgiFeature : Feature
         }
 
         // Engine matrices are row-vector (v' = v·M): HLSL row i of world→view is column i.
-        var view = (float*)&camera->ViewMatrix;
-        var proj = (float*)&camera->ProjectionMatrix2; // +0x50: this frame's (jittered) projection
-        float m11 = proj[0], m22 = proj[5], m31 = proj[8], m32 = proj[9];
+        var view = camera.ViewMatrix;
+        var proj = camera.ProjectionMatrix;
+        float m11 = proj.M11, m22 = proj.M22, m31 = proj.M31, m32 = proj.M32;
         // view x = (ndc.x + M31)·d / M11 (clip.w = d); half-res texel h is full-res pixel centre 2h + 0.5, so
         // ndc.x = h·4/W + 1/W − 1 and ndc.y = 1 − 1/H − h·4/H (ssgi.hlsl HalfViewPosition).
         var unproj = new Vector4(4f / (w * m11), -4f / (h * m22), (1f / w - 1f + m31) / m11, (1f - 1f / h + m32) / m22);
         // M33, M34, M43, M44: the view depth from the reverse-Z depth copy (ssgi.hlsl ViewDepth)
-        var depthTerms = new Vector4(proj[10], proj[11], proj[14], proj[15]);
-        if (proj[11] == 0 || !float.IsFinite(depthTerms.X + depthTerms.Y + depthTerms.Z + depthTerms.W))
+        var depthTerms = new Vector4(proj.M33, proj.M34, proj.M43, proj.M44);
+        if (proj.M34 == 0 || !float.IsFinite(depthTerms.X + depthTerms.Y + depthTerms.Z + depthTerms.W))
         {
             state = "projection without a perspective divide";
             return;
@@ -233,9 +230,9 @@ internal sealed unsafe class SsgiFeature : Feature
             Replace = debugMode != 0 ? 1 : 0,
             Constants = new Constants
             {
-                View0 = new Vector4(view[0], view[4], view[8], 0),
-                View1 = new Vector4(view[1], view[5], view[9], 0),
-                View2 = new Vector4(view[2], view[6], view[10], 0),
+                View0 = new Vector4(view.M11, view.M21, view.M31, 0),
+                View1 = new Vector4(view.M12, view.M22, view.M32, 0),
+                View2 = new Vector4(view.M13, view.M23, view.M33, 0),
                 Proj = new Vector4(m11, m22, m31, m32),
                 Unproj = unproj,
                 Width = w, Height = h, HalfWidth = (w + 1) / 2, HalfHeight = (h + 1) / 2,
@@ -274,7 +271,6 @@ internal sealed unsafe class SsgiFeature : Feature
         }
     }
 
-    private static bool Ready(KernelTexture* t) => t != null && t->D3D11ShaderResourceView != null;
 
     // ---- render thread ----
 
@@ -372,17 +368,8 @@ internal sealed unsafe class SsgiFeature : Feature
 
     private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
-    /// <summary>Inputs off first (a texture written in the previous dispatch is an input now), then outputs, inputs,
-    /// shader, dispatch.</summary>
-    private static void Dispatch(nint ctx, nint shader, nint* srv, nint* uav, uint gx, uint gy)
-    {
-        var none = stackalloc nint[6];
-        D3D11State.CsSetShaderResources(ctx, 6, none);
-        D3D11State.CsSetUnorderedAccessViews(ctx, 3, uav);
-        D3D11State.CsSetShaderResources(ctx, 6, srv);
-        D3D11State.CsSetShader(ctx, shader);
-        D3D11.Dispatch(ctx, gx, gy, 1);
-    }
+    private static void Dispatch(nint ctx, nint shader, nint* srv, nint* uav, uint gx, uint gy) =>
+        D3D11State.DispatchCompute(ctx, shader, srv, 6, uav, 3, gx, gy);
 
     // ---- creating ----
 

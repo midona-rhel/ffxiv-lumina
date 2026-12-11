@@ -9,18 +9,18 @@
 
 // ## Bloom
 // BLOOM_STRENGTH: share of the light the lens spreads into the glow (0.15 = 15 %; 0 in Vanilla)
-#define BLOOM_STRENGTH 0.15 // [0, 0.2] Changes the brightness of the soft glow around all bright light.
+#define BLOOM_STRENGTH 0.15 // [0, 0.2] Glow strength | Changes the brightness of the soft glow around all bright light.
 // BLOOM_RADIUS: the share of each level's light handed on to the next, twice as wide one
-#define BLOOM_RADIUS 0.6 // [0.3, 0.95] Changes how far the glow around bright light spreads.
+#define BLOOM_RADIUS 0.6 // [0.3, 0.95] Glow radius | Changes how far the glow around bright light spreads.
 // BLOOM_GLARE_*: the game's own glare of glowing materials, in its sqrt encoding.
-#define BLOOM_GLARE_STRENGTH 15.0 // [0, 32] Changes the brightness of the glare around glowing materials.
-#define BLOOM_GLARE_RADIUS 0.9 // [0, 0.95] Changes how far the glare around glowing materials spreads.
+#define BLOOM_GLARE_STRENGTH 15.0 // [0, 32] Glare strength | Changes the brightness of the glare around glowing materials.
+#define BLOOM_GLARE_RADIUS 0.9 // [0, 0.95] Glare radius | Changes how far the glare around glowing materials spreads.
 // BLOOM_GLARE_THRESHOLD: subtracted from the material glare's sqrt luma; keeps ordinary surfaces out
-#define BLOOM_GLARE_THRESHOLD 0.015 // [0, 0.1] Raises how bright a material must glow to glare; keeps ordinary surfaces out.
+#define BLOOM_GLARE_THRESHOLD 0.015 // [0, 0.1] Glare threshold | Raises the brightness needed for a material to produce glare.
 
 // ## Debug
 // BLOOM_DEBUG: drawn here, where the glow is mixed in, inside Lumina's tone map pass
-#define BLOOM_DEBUG 0 // [0, 2] 0 Off; 1 Glow only: Shows only the light the glow adds.; 2 Blurred image: Shows the whole blurred image the glow is taken from.
+#define BLOOM_DEBUG 0 // [0, 2] Debug view | 0 Off; 1 Glow only: Shows only the light the glow adds.; 2 Blurred image: Shows the whole blurred image the glow is taken from.
 
 #ifndef LUMINA_BLOOM_COMPOSITE
 #define LUMINA_BLOOM_COMPOSITE

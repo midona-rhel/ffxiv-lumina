@@ -16,7 +16,7 @@ namespace FFXIVLumina.Features.Tonemap;
 /// original. A graphics setting change can reload the .shcd: an unloaded shader is forgotten without touching its memory
 /// (the game released the slot's reference), and the new one is replaced on the next check.
 /// </summary>
-internal sealed unsafe class TonemapFeature : Feature
+internal sealed class TonemapFeature : Feature
 {
     private const string SourceFile = "Tonemap/tonemap.hlsl";
     private const string ShaderName = "ToneMapping.shcd";
@@ -25,13 +25,8 @@ internal sealed unsafe class TonemapFeature : Feature
     private const uint ParamsUnbindKey = 0xCE000000;
     private const int CheckFrames = 30;
 
-    private struct Pipeline
-    {
-        public nint Ps;
-    }
-
     // The variant is the mode. 1 is the game's curve, used for Bloom. 2 is Lumina's curve.
-    private ShaderProgram<Pipeline> shader = null!;
+    private ShaderProgram<nint> shader = null!;
     private GameShaderSwap swap = null!;
     private int frame;
     private string state = "off";
@@ -61,7 +56,7 @@ internal sealed unsafe class TonemapFeature : Feature
     // Built on request rather than on switch-on, because Bloom needs the game's curve even while the tone map is off.
     protected override void Setup()
     {
-        shader = AddShaders<Pipeline>(SourceFile, (s, p) => p->Ps = s.Pixel("main"), autoBuild: false,
+        shader = AddPixelShader(SourceFile, autoBuild: false,
                                       variantDefines: want => [("TM_LUMINA_CURVE", want == 2 ? "1" : "0")]);
         swap = SwapGameShaders([ShaderName], DxbcSize);
     }
@@ -120,9 +115,9 @@ internal sealed unsafe class TonemapFeature : Feature
             if (build == BuildState.Failed)
                 return state = $"shader failed: {shader.Error}";
             if (build == BuildState.Building)
-                return shader.Current == null ? state = "compiling the shader (the game's tone curve until then)" : null;
+                return shader.Handle() == 0 ? state = "compiling the shader (the game's tone curve until then)" : null;
         }
-        var compiled = shader.Current->Ps;
+        var compiled = shader.Handle();
         if (swap.Apply(_ => compiled) == 0)
             return state = swap.Problem ?? $"{ShaderName} not loaded yet";
         mode = want;

@@ -156,11 +156,9 @@ internal sealed unsafe class CausticsPart(Feature owner) : WaterPart(owner)
     {
         if (srv == 0 || buffer == 0)
             return;
-        var rtm = (byte*)RenderTargetManager.Instance();
-        if (rtm == null)
-            return;
-        var albedo = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.G2);
-        var light = *(KernelTexture**)(rtm + KernelOffsets.RenderTargets.Diffuse);
+        var rt = Owner.Host.Targets;
+        var albedo = rt.G2;
+        var light = rt.Diffuse;
         if (albedo == null || light == null)
             return;
 

@@ -33,8 +33,12 @@ internal sealed class FeatureManager : IDisposable
         this.log = log;
         Profiler.Warn = message => log.Warning(message);
         ShaderDirectory = shaderDirectory;
+        HdrPost = new HdrPostPipeline(this, log);
         Plugin.GameConfig.SystemChanged += OnSystemConfigChanged;
+        Plugin.ClientState.TerritoryChanged += OnTerritoryChanged;
     }
+
+    private static void OnTerritoryChanged(uint territory) => Native.ShcdShaders.Invalidate();
 
     // graphics settings can unload and reload the game's .shcd shaders: their cached lookup walks the graph again
     private static void OnSystemConfigChanged(object? sender, Dalamud.Game.Config.ConfigChangeEvent e) => Native.ShcdShaders.Invalidate();
@@ -58,6 +62,21 @@ internal sealed class FeatureManager : IDisposable
 
     /// <summary>The number of frames since the plugin loaded.</summary>
     public long Frame { get; private set; }
+
+    private readonly FrameCamera camera = new();
+    private bool? hasCamera;
+    internal FrameCamera? PerspectiveCamera => (hasCamera ??= camera.Capture()) ? camera : null;
+
+    private FrameGeometry? recordGeometry;
+
+    /// <summary>Render dimensions and velocity scaling for this main-view recording.</summary>
+    public FrameGeometry Geometry => recordGeometry ??= FrameGeometry.Read();
+
+    /// <summary>Typed accessors for the game's shared render targets.</summary>
+    public FrameTargets Targets => FrameTargets.Current;
+
+    /// <summary>Unified display-resolution linear HDR post-processing pipeline (#67 + #70).</summary>
+    public HdrPostPipeline HdrPost { get; }
 
     /// <summary>GPU time per stage and per feature range (debug bridge /perf, the window).</summary>
     public GpuProfiler Profiler { get; } = new();
@@ -474,6 +493,7 @@ internal sealed class FeatureManager : IDisposable
     {
         shaderFailed.Clear();   // the next retry tries them again
         LoadTunables();
+        HdrPost.ReloadShaders();
         ShadersChanged();
         var errors = features.Where(f => loadErrors.ContainsKey(f)).Select(f => loadErrors[f]).ToList();
         return errors.Count == 0 ? "shader files re-read; recompiling" : "re-read with errors:\n" + string.Join("\n", errors);
@@ -533,8 +553,18 @@ internal sealed class FeatureManager : IDisposable
         Params.Set(ParamBuffer.SwitchIndex, Find("fog")?.Enabled == true ? 1 : 0);
         Params.Set(ParamBuffer.SwitchIndex + 1, Find("sky")?.Enabled == true ? 1 : 0);
         var timing = Profiler.Enabled;   // CPU ms per feature, listed with the GPU ranges (/perf, the window)
+        HdrPostPipeline.SetProfiling(timing);
         if (timing)
+        {
             Profiler.CpuFrame();
+            Profiler.CpuAdd("CPU RT hdrpost decode", HdrPost.TakeRtDecodeMs());
+            Profiler.CpuAdd("CPU RT DLSS NGX eval", HdrPost.TakeRtDlssNgxMs());
+            Profiler.CpuAdd("CPU RT hdrpost final", HdrPost.TakeRtFinalMs());
+        }
+        var tHdrUpd = System.Diagnostics.Stopwatch.GetTimestamp();
+        HdrPost.Update();
+        if (timing)
+            Profiler.CpuAdd("CPU update hdrpost", Ms(tHdrUpd));
         foreach (var f in features)
         {
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -607,9 +637,8 @@ internal sealed class FeatureManager : IDisposable
             0x8007000E => "E_OUTOFMEMORY",
             _ => "unknown",
         };
-        var gm = FFXIVClientStructs.FFXIV.Client.Game.GameMain.Instance();
         var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} GPU device lost: {reason} (0x{hr:X8}); territory "
-                   + $"{(gm == null ? 0 : gm->CurrentTerritoryTypeId)}; on: "
+                   + $"{Plugin.ClientState.TerritoryType}; on: "
                    + string.Join(" | ", features.Where(f => f.Enabled).Select(f => $"{f.Id}: {f.Status}"));
         log.Fatal(line);
         try
@@ -649,23 +678,43 @@ internal sealed class FeatureManager : IDisposable
     /// (by the next Update's <see cref="DrainFaults"/>).</summary>
     public void Record(nint context)
     {
-        foreach (var f in features)
+        recordGeometry = null;
+        hasCamera = null;
+        Native.ModuleInfo.BeginReadScope();
+        try
         {
-            if (!f.Enabled)
-                continue;
-            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            try
+            var tPrep = System.Diagnostics.Stopwatch.GetTimestamp();
+            HdrPost.Prepare(context);
+            if (Profiler.Enabled)
+                Profiler.CpuAdd("CPU record hdrpost.prepare", Ms(tPrep));
+            foreach (var f in features)
             {
-                f.Record(context);
-                var ms = Ms(t0);
-                if (Profiler.Enabled)
-                    Profiler.CpuAdd(TimingNames(f).Record, ms);
-                LogSlow(f, "record", ms);
+                if (!f.Enabled)
+                    continue;
+                var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                try
+                {
+                    f.Record(context);
+                    var ms = Ms(t0);
+                    if (Profiler.Enabled)
+                        Profiler.CpuAdd(TimingNames(f).Record, ms);
+                    LogSlow(f, "record", ms);
+                }
+                catch (Exception e)
+                {
+                    NativeGuard.Fault(f.Id, nameof(Record), e);
+                }
             }
-            catch (Exception e)
-            {
-                NativeGuard.Fault(f.Id, nameof(Record), e);
-            }
+            var tFin = System.Diagnostics.Stopwatch.GetTimestamp();
+            HdrPost.Finish(context);
+            if (Profiler.Enabled)
+                Profiler.CpuAdd("CPU record hdrpost.finish", Ms(tFin));
+        }
+        finally
+        {
+            Native.ModuleInfo.EndReadScope();
+            recordGeometry = null;
+            hasCamera = null;
         }
     }
 
@@ -673,6 +722,7 @@ internal sealed class FeatureManager : IDisposable
     public void Dispose()
     {
         Plugin.GameConfig.SystemChanged -= OnSystemConfigChanged;
+        Plugin.ClientState.TerritoryChanged -= OnTerritoryChanged;
         for (var i = features.Count - 1; i >= 0; i--)
         {
             try
@@ -685,6 +735,7 @@ internal sealed class FeatureManager : IDisposable
                 log.Error(e, $"{features[i].Id}: dispose failed");
             }
         }
+        HdrPost.Dispose();
         Retirement.Drain();   // one wait for all features, then everything they retired is released
         // Params is released by the plugin after the render hook has waited out recorded commands
     }

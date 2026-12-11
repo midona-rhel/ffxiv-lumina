@@ -113,6 +113,43 @@ internal unsafe struct D3D11State
         }
     }
 
+    /// <summary>Lightweight capture for compute-only passes: saves only CS state and OM render targets (~70% fewer COM calls).</summary>
+    public static void CaptureCompute(D3D11State* s, nint ctx)
+    {
+        var v = Vtbl(ctx);
+        ((delegate* unmanaged<nint, nint*, nint*, uint*, void>)v[107])(ctx, &s->csShader, null, null);
+        ((delegate* unmanaged<nint, uint, uint, long*, void>)v[105])(ctx, 0, Slots, s->csSrv);
+        ((delegate* unmanaged<nint, uint, uint, long*, void>)v[106])(ctx, 0, Slots, s->csUav);
+        ((delegate* unmanaged<nint, uint, uint, long*, void>)v[109])(ctx, 0, Slots, s->csCb);
+        ((delegate* unmanaged<nint, uint, uint, long*, void>)v[108])(ctx, 0, Slots, s->csSampler);
+        ((delegate* unmanaged<nint, uint, long*, nint*, void>)v[89])(ctx, Slots, s->rtv, &s->depthStencilView);
+    }
+
+    /// <summary>Restores what <see cref="CaptureCompute"/> saved and releases its COM references.</summary>
+    public static void RestoreCompute(D3D11State* s, nint ctx)
+    {
+        var v = Vtbl(ctx);
+        ((delegate* unmanaged<nint, uint, long*, nint, void>)v[33])(ctx, Slots, s->rtv, s->depthStencilView);
+        var keep = stackalloc uint[Slots];
+        for (var i = 0; i < Slots; i++)
+            keep[i] = uint.MaxValue;
+        ((delegate* unmanaged<nint, uint, uint, long*, uint*, void>)v[68])(ctx, 0, Slots, s->csUav, keep);
+        ((delegate* unmanaged<nint, uint, uint, long*, void>)v[67])(ctx, 0, Slots, s->csSrv);
+        ((delegate* unmanaged<nint, uint, uint, long*, void>)v[71])(ctx, 0, Slots, s->csCb);
+        ((delegate* unmanaged<nint, uint, uint, long*, void>)v[70])(ctx, 0, Slots, s->csSampler);
+        ((delegate* unmanaged<nint, nint, nint*, uint, void>)v[69])(ctx, s->csShader, null, 0);
+        D3DCompiler.Release(s->csShader);
+        D3DCompiler.Release(s->depthStencilView);
+        for (var i = 0; i < Slots; i++)
+        {
+            D3DCompiler.Release((nint)s->csSrv[i]);
+            D3DCompiler.Release((nint)s->csUav[i]);
+            D3DCompiler.Release((nint)s->csCb[i]);
+            D3DCompiler.Release((nint)s->csSampler[i]);
+            D3DCompiler.Release((nint)s->rtv[i]);
+        }
+    }
+
     // ---- setters for a pass's own bindings ----
 
     public static void CsSetShader(nint ctx, nint shader) =>
@@ -128,6 +165,32 @@ internal unsafe struct D3D11State
         for (var i = 0; i < Slots; i++)
             keep[i] = uint.MaxValue;
         ((delegate* unmanaged<nint, uint, uint, nint*, uint*, void>)Vtbl(ctx)[68])(ctx, 0, count, views, keep);
+    }
+
+    /// <summary>Clears CS SRVs first (avoiding SRV/UAV hazards), then binds UAVs, SRVs, and the compute shader.</summary>
+    public static void BindCompute(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount)
+    {
+        if ((uint)srvCount > Slots)
+            throw new System.ArgumentOutOfRangeException(nameof(srvCount));
+        if ((uint)uavCount > Slots)
+            throw new System.ArgumentOutOfRangeException(nameof(uavCount));
+        var s = stackalloc nint[Slots];
+        var u = stackalloc nint[Slots];
+        CsSetShaderResources(ctx, Slots, s);
+        for (var i = 0; i < uavCount; i++)
+            u[i] = uav[i];
+        CsSetUnorderedAccessViews(ctx, Slots, u);
+        for (var i = 0; i < srvCount; i++)
+            s[i] = srv[i];
+        CsSetShaderResources(ctx, Slots, s);
+        CsSetShader(ctx, shader);
+    }
+
+    public static void DispatchCompute(nint ctx, nint shader, nint* srv, int srvCount, nint* uav, int uavCount,
+        uint gx, uint gy, uint gz = 1)
+    {
+        BindCompute(ctx, shader, srv, srvCount, uav, uavCount);
+        D3D11.Dispatch(ctx, gx, gy, gz);
     }
 
     public static void CsSetConstantBuffer(nint ctx, nint buffer) =>

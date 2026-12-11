@@ -208,7 +208,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         if (gc->GraphicsRezoUpscaleType == UpscalerDlss)
         {
             fsr.Stop();
-            if (dlssActive)
+            if (dlssActive && !Host.HdrPost.DlssInFrame)
                 SkipPreDlssAa((Context*)context);
             return;
         }
@@ -379,18 +379,13 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
 
         // Read main-view command list header safely in case of a game patch
         const uint postKey = 0xCDFFFFFF;
-        const int first = KernelOffsets.ViewCommands.First, size = KernelOffsets.ViewCommands.ChunkCount + 4 - first;
-        var header = stackalloc byte[size];
-        if (!ModuleInfo.TryRead((nint)ctx + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride + first, size, header))
-            return;
-        byte* head = *(byte**)header, write = *(byte**)(header + KernelOffsets.ViewCommands.Write - first);
-        var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount - first);
-        if (head == null || write == null || chunks <= 0 || chunks > 4096)
+        if (!RecordedCommands.TryOpen((nint)ctx, KernelOffsets.MainView, true, out var entries))
             return;
 
-        var scene = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.SceneColor);
-        var toneMapped = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.ToneMapped);
-        var scratch = *(KernelTexture**)((byte*)rtm + KernelOffsets.RenderTargets.UpscaleInput);
+        var rt = FrameTargets.Current;
+        var scene = rt.SceneColor;
+        var toneMapped = rt.ToneMapped;
+        var scratch = rt.UpscaleInput;
 
         // Collect all AA commands between Copy(SceneColor <- ToneMapped) and the DLSS evaluate callback
         var aaCmds = stackalloc nint[16];
@@ -398,56 +393,46 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         var overflow = false;
         var inAa = false;
         var foundDlss = false;
-        var chunk = head;
-        for (var c = 0; c < chunks && chunk != null && !foundDlss; c++)
+        foreach (var e in entries)
         {
-            var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
-            var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
-            for (var i = 0; i < end; i++)
-            {
-                var e = chunk + i * KernelOffsets.ViewCommands.EntrySize;
-                var cmd = *(RenderCommandType**)(e + 8);
-                if (*(uint*)e != postKey || cmd == null)
-                    continue;
+            var cmd = *(RenderCommandType**)(e + 2);
+            if (*e != postKey || cmd == null)
+                continue;
 
-                if (*cmd == RenderCommandType.CopySubresourceRegion)
+            if (*cmd == RenderCommandType.CopySubresourceRegion)
+            {
+                var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
+                var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
+                if (dst == scene && src == toneMapped)
                 {
-                    var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
-                    var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
-                    if (dst == scene && src == toneMapped)
-                    {
-                        inAa = true;
-                        aaCount = 0;
-                        overflow = false;
-                    }
-                    else if (inAa && scratch != null && dst == scratch && src == scene)
-                    {
-                        if (aaCount < 16)
-                            aaCmds[aaCount++] = (nint)cmd;
-                        else
-                            overflow = true;
-                    }
+                    inAa = true;
+                    aaCount = 0;
+                    overflow = false;
                 }
-                else if (inAa && *cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect or RenderCommandType.Draw)
+                else if (inAa && scratch != null && dst == scratch && src == scene)
                 {
                     if (aaCount < 16)
                         aaCmds[aaCount++] = (nint)cmd;
                     else
                         overflow = true;
                 }
-                else if (*cmd == RenderCommandType.Callback)
+            }
+            else if (inAa && *cmd is RenderCommandType.Dispatch or RenderCommandType.DispatchIndirect or RenderCommandType.Draw)
+            {
+                if (aaCount < 16)
+                    aaCmds[aaCount++] = (nint)cmd;
+                else
+                    overflow = true;
+            }
+            else if (*cmd == RenderCommandType.Callback)
+            {
+                var cb = (RenderCommandCallback*)cmd;
+                if (cb->Argument != null && *(nint*)((byte*)cb->Argument + KernelOffsets.DlssArgOwner) == (nint)dlss)
                 {
-                    var cb = (RenderCommandCallback*)cmd;
-                    if (cb->Argument != null && *(nint*)((byte*)cb->Argument + KernelOffsets.DlssArgOwner) == (nint)dlss)
-                    {
-                        foundDlss = true;
-                        break;
-                    }
+                    foundDlss = true;
+                    break;
                 }
             }
-            if (last)
-                break;
-            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
         }
 
         if (!foundDlss || overflow)
@@ -735,7 +720,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                 _ => v.ToString(),
             });
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Pick FSR or DLSS directly, or follow the game's System Configuration.");
+                ImGui.SetTooltip("Chooses FSR or DLSS directly, or follows the game's System Configuration.");
         }
 
         if (showingDlss)
@@ -749,7 +734,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             {
                 Combo("FSR version", FsrVersion, v => set(FsrVersionSetting, v), v => v == FsrVersionChoice.Fsr4 ? "FSR 4" : "FSR 3.1");
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Switch between the AMD driver's FSR 4 and bundled FSR 3.1.");
+                    ImGui.SetTooltip("Switches between the AMD driver's FSR 4 and bundled FSR 3.1.");
             }
             Combo("Mode", Mode, v => set(ModeSetting, v), m => Label(m, dlss: false));
             if (Mode == QualityMode.Custom)
@@ -761,7 +746,7 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
                 if (ImGui.IsItemDeactivatedAfterEdit())
                     set(ScaleSetting, scale.ToString("0.##", CultureInfo.InvariantCulture));
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Render resolution as a fraction of display resolution. 1.00x is anti-aliasing only.");
+                    ImGui.SetTooltip("Changes render resolution as a fraction of display resolution (1.00x is anti-aliasing only).");
             }
             DrawFsrSharpness(set);
         }
@@ -834,14 +819,14 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
         if (ImGui.IsItemDeactivatedAfterEdit())
             set(SharpnessSetting, sharpness.ToString("0.##", CultureInfo.InvariantCulture));
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("FSR sharpening in stops (0 = sharpest, higher = softer).");
+            ImGui.SetTooltip("Changes FSR sharpening strength in stops (0 is sharpest, higher is softer).");
         if (!isGame)
         {
             ImGui.SameLine();
             if (ImGui.Button("Reset"))
                 set(SharpnessSetting, "game");
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Return to the game's default sharpening (0.25).");
+                ImGui.SetTooltip("Returns sharpening to the game's default (0.25 stops).");
         }
     }
 

@@ -21,11 +21,11 @@
 
 // ## Tone map
 // TM_EXPOSURE_EV: stops on top of the game's auto exposure
-#define TM_EXPOSURE_EV 0.0 // [-2, 2] Changes the overall brightness.
+#define TM_EXPOSURE_EV 0.0 // [-2, 2] Exposure (stops) | Changes the overall brightness.
 
 // ## Debug
 // TM_DEBUG: drawn in the tone map pass on the exposed image before the curve. Works only with tone mapping on.
-#define TM_DEBUG 0 // [0, 2] 0 Off; 1 Before tone map: Shows the image with exposure but without the curve.; 2 Over white: Red where a colour channel is brighter than white before the curve.
+#define TM_DEBUG 0 // [0, 2] Debug view | 0 Off; 1 Before tone map: Shows the image with exposure but without the curve.; 2 Over white: Red where a colour channel is brighter than white before the curve.
 
 // registers of ToneMapping.shcd's RDEF (the only variant)
 Texture2D<float4> InputTexture : register(t0);     // sInput: sqrt(linear) * cCommonTexParam.x, bloom added

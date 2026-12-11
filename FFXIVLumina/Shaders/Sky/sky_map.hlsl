@@ -20,7 +20,7 @@
 // SKY_DEBUG: drawn in the map's own pass, stage 9 order 0x40301 to 0x40305 (see Features/Sky/SkyMapFeature.cs).
 // - Views 1 and 2 copy the map into the scene colour's top-left corner right after it is built.
 // - View 2 also fills the map with its own directions, to check how water and Sky reflections look it up.
-#define SKY_DEBUG 0 // [0, 2] 0 Off; 1 Sky map: Shows the captured sky map in the top-left corner.; 2 Direction check: Fills the sky map with its directions as colours (red along x, green up, blue along z).
+#define SKY_DEBUG 0 // [0, 2] Debug view | 0 Off; 1 Sky map: Shows the captured sky map in the top-left corner.; 2 Direction check: Fills the sky map with its directions as colours (red along x, green up, blue along z).
 
 cbuffer SkyMap : register(b0)
 {

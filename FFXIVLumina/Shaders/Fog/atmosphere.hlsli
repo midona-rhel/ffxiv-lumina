@@ -18,19 +18,19 @@
 
 // ## Atmosphere
 // FOG_VISIBILITY: metres: distance at which terrain at the haze's base height has faded 98% into the sky
-#define FOG_VISIBILITY 8000.0 // [300, 20000] Changes how far you can see through the haze.
+#define FOG_VISIBILITY 8000.0 // [300, 20000] Visibility (yalms) | Changes how far you can see through the haze.
 // FOG_HEIGHT: metres the haze needs to thin to a third going up: low = it hugs the ground and valleys
-#define FOG_HEIGHT 300.0 // [30, 3000] Changes how high the haze reaches above the ground.
+#define FOG_HEIGHT 300.0 // [30, 3000] Haze height (yalms) | Changes how high the haze reaches above the ground.
 
 // ## Volumetric light
 // VOL_STRENGTH: light the air scatters toward the camera, × the haze and the weather's fog
-#define VOL_STRENGTH 1.0 // [0, 10] Changes the strength of light shafts and lamp glow in the air.
+#define VOL_STRENGTH 1.0 // [0, 10] Shaft strength | Changes the strength of light shafts and lamp glow in the air.
 // VOL_ANISO: forward scattering g: high = shafts bright looking toward the light, faint looking away
-#define VOL_ANISO 0.6 // [0, 0.95] Changes how much brighter the shafts look when you face the light.
+#define VOL_ANISO 0.6 // [0, 0.95] Forward scattering | Changes how much brighter the shafts look when you face the light.
 // VOL_LOCAL: local lights' in-scattering against the sun's shafts
-#define VOL_LOCAL 1.0 // [0, 10] Changes the brightness of the glow around lamps.
+#define VOL_LOCAL 1.0 // [0, 10] Lamp glow | Changes the brightness of the glow around lamps.
 // VOL_DEBUG: debug views: 1 sun shafts only, 2 sun visibility (red ours, green the game's mask), 3 local lights only
-#define VOL_DEBUG 0 // [0, 3] 0 Off; 1 Sun shafts: Shows only the sunlight in the air.; 2 Sun shadow check: Red is Lumina's, green is the game's.; 3 Lamp glow: Shows only the lamps' light in the air.
+#define VOL_DEBUG 0 // [0, 3] Debug view | 0 Off; 1 Sun shafts: Shows only the sunlight in the air.; 2 Sun shadow check: Red is Lumina's, green is the game's.; 3 Lamp glow: Shows only the lamps' light in the air.
 
 #ifndef ATMO_FOG
 cbuffer FogFrame : register(SLOT_FOG_FRAME)

@@ -155,7 +155,7 @@ internal sealed unsafe class WaterFeature : Feature
             if (ImGui.SliderInt("Fetch direction", ref direction, 0, ZoneMap.Directions - 1))
                 set("zonemap", (6 + direction).ToString(CultureInfo.InvariantCulture));
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Which way the open-water distance is measured, in 22.5 degree steps from east toward south.");
+                ImGui.SetTooltip("Changes which direction the open-water fetch distance is shown for.");
         }
         ImGui.TextDisabled(maps.PictureError is { } error ? $"{maps.State}; picture: {error}" : maps.State);
         if (maps.PictureWrap is { } picture)
@@ -338,16 +338,14 @@ internal sealed unsafe class WaterFeature : Feature
     /// <summary>Debug: the sun mask's live size and format (RTM+0xC0: full or the translucent targets' size).</summary>
     private static string SunMaskMap()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.WaterSunMask);
+        var map = FrameTargets.Current.WaterSunMask;
         return map == null ? "none" : $"{map->ActualWidth}x{map->ActualHeight} format {map->TextureFormat}";
     }
 
     /// <summary>Debug: the cloud-shadow map's live size and format (expected 256×256 B8G8R8A8).</summary>
     private static string CloudMap()
     {
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var map = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.CloudShadow);
+        var map = FrameTargets.Current.CloudShadow;
         return map == null ? "none" : $"{map->ActualWidth}x{map->ActualHeight} format {map->TextureFormat}";
     }
 
@@ -473,11 +471,11 @@ internal sealed unsafe class WaterFeature : Feature
     {
         manager.Params.PushBind(context, BindKey);
         manager.Params.PushUnbind(context, UnbindKey);
-        var rtm = (byte*)RenderTargetManager.Instance();
-        var mask = rtm == null ? null : *(Texture**)(rtm + KernelOffsets.RenderTargets.WaterSunMask);
+        var rt = manager.Targets;
+        var mask = rt.WaterSunMask;
         if (mask == null)
             return;
-        var cloud = *(Texture**)(rtm + KernelOffsets.RenderTargets.CloudShadow);
+        var cloud = rt.CloudShadow;
         RenderHook.PushCallback(context, BindKey, &OnCommand, new Arg { SunMask = (nint)mask, CloudShadow = (nint)cloud });
         RenderHook.PushCallback(context, UnbindKey, &OnCommand, new Arg());
     }
@@ -502,10 +500,10 @@ internal sealed unsafe class WaterFeature : Feature
             return;
         var mask = (Texture*)((Arg*)argument)->SunMask;
         var view = mask == null ? 0 : (nint)mask->D3D11ShaderResourceView;
-        ((delegate* unmanaged<nint, uint, uint, nint*, void>)(*(nint**)ctx)[8])(ctx, TextureSlots.SunMask, 1, &view); // PSSetShaderResources
+        D3D11Views.PsSetShaderResource(ctx, TextureSlots.SunMask, view);
         var cloud = (Texture*)((Arg*)argument)->CloudShadow;
         view = cloud == null ? 0 : (nint)cloud->D3D11ShaderResourceView;
-        ((delegate* unmanaged<nint, uint, uint, nint*, void>)(*(nint**)ctx)[8])(ctx, TextureSlots.CloudShadow, 1, &view);
+        D3D11Views.PsSetShaderResource(ctx, TextureSlots.CloudShadow, view);
     }
 
     public override void Dispose()

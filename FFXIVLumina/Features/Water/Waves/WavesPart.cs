@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
@@ -231,7 +230,7 @@ internal sealed unsafe class WavesPart : WaterPart
         windDirection = new { x = shown.Wind.X, z = shown.Wind.Y },
         layers = new[] { (shown.Layer0, shown.Spectrum0), (shown.Layer1, shown.Spectrum1), (shown.Layer2, shown.Spectrum2),
                          (shown.Layer3, shown.Spectrum3) }
-            .Select((l, i) => new { tile = 1 / l.Item1.Y, weight = l.Item1.Z, lw = l.Item2.Y, amplitude = l.Item2.X, rmsHeightYards = layerHeight[i], gain = rms?.Gain[i] ?? 0, exponent = l.Item2.Z }),
+            .Select((l, i) => new { tile = l.Item1.Y == 0 ? (float?)null : 1 / l.Item1.Y, weight = l.Item1.Z, lw = l.Item2.Y, amplitude = l.Item2.X, rmsHeightYards = layerHeight[i], gain = rms?.Gain[i] ?? 0, exponent = l.Item2.Z }),
         displacementMargin = shown.Tess.W,
         debugGeometry = Geometry,
         bedMap = new { source = bedSource, bound = shown.Bed.W > 0 },
@@ -416,16 +415,15 @@ internal sealed unsafe class WavesPart : WaterPart
         var pipeline = program.Current;
         if (pipeline == null || targets == null)
             return;
-        var renderManager = Manager.Instance();
-        var camera = renderManager == null ? null : renderManager->MainCamera;
+        var camera = manager.PerspectiveCamera;
         var rtm = RenderTargetManager.Instance();
-        if (camera == null || camera->IsOrtho || rtm == null)
+        if (camera == null || rtm == null)
         {
             drawState = "no perspective main camera";
             return;
         }
-        var proj = (float*)&camera->ProjectionMatrix2;
-        uint rw = rtm->Resolution_Width, rh = rtm->Resolution_Height;
+        var proj = camera.ProjectionMatrix;
+        var (rw, rh) = manager.Geometry.RenderSize;
         if (rh == 0)
             return;
         // the scene position target: passed as its Kernel texture, its view read on the render thread
@@ -504,8 +502,8 @@ internal sealed unsafe class WavesPart : WaterPart
             Layer0 = layer[0], Layer1 = layer[1], Layer2 = layer[2], Layer3 = layer[3],
             Spectrum0 = spectrum[0], Spectrum1 = spectrum[1], Spectrum2 = spectrum[2], Spectrum3 = spectrum[3],
             Wind = new Vector4(dir.X, dir.Y, spectrumWind, (float)time),
-            Tess = new Vector4(proj[5] * rh * 0.5f, TessPixels, MaxTessFactor, margin),
-            Frustum = new Vector4(proj[0], proj[5], 0, height),
+            Tess = new Vector4(proj.M22 * rh * 0.5f, TessPixels, MaxTessFactor, margin),
+            Frustum = new Vector4(proj.M11, proj.M22, 0, height),
             Time = new Vector4((float)(2 * Math.PI / LoopSeconds), (float)LoopSeconds, MaterialReference, 1),
             Screen = new Vector4(rw, rh, UnitsPerYard, Gravity),
             Rot0 = new Vector4(Cos(0), Sin(0), Cos(1), Sin(1)),

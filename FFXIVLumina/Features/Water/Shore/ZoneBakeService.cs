@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Generic;
+using FFXIVLumina.Core;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -10,9 +10,7 @@ using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
-using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using GameMain = FFXIVClientStructs.FFXIV.Client.Game.GameMain;
 
 namespace FFXIVLumina.Features.Water.Shore;
 
@@ -150,8 +148,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
                 Stop("off");
             return;
         }
-        var gm = GameMain.Instance();
-        var id = gm == null ? 0u : gm->CurrentTerritoryTypeId;
+        var id = Plugin.ClientState.TerritoryType;
         if (id != 0 && id != territory)
             StartBake(id);
         else if (view != 0 && painting == null && report != null && report.Territory == territory

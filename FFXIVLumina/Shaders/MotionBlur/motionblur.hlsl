@@ -50,12 +50,12 @@
 
 // ## Look
 // MB_SHUTTER: exposure as a share of the frame time (0.5 = 180° shutter)
-#define MB_SHUTTER 0.5 // [0, 2] Changes the length of the motion blur.
+#define MB_SHUTTER 0.5 // [0, 2] Blur length | Changes the length of the motion blur.
 // MB_SAMPLES: samples per pixel along the blur (an even count)
-#define MB_SAMPLES 8.0 // [4, 32] Changes how smooth the motion blur is; higher costs more.
+#define MB_SAMPLES 8.0 // [4, 32] Blur samples | Smooths the blur along moving edges.
 // ## Debug
 // MB_DEBUG: 1 blur vector of the chosen mode (black = no motion); 2 neighbour-max tiles; 3 moving objects (white); 4 own blur across the neighbour max (red, 8 px = full)
-#define MB_DEBUG 0 // [0, 4] 0 Off; 1 Blur direction: Shows how each pixel is smeared.; 2 Blur tiles: Shows the largest blur in each tile.; 3 Moving objects: Moving objects show white.; 4 Own blur: Red where a pixel's own blur is large.
+#define MB_DEBUG 0 // [0, 4] Debug view | 0 Off; 1 Blur direction: Shows how each pixel is smeared.; 2 Blur tiles: Shows the largest blur in each tile.; 3 Moving objects: Moving objects show white.; 4 Own blur: Red where a pixel's own blur is large.
 
 // Tile size in display pixels = the longest blur radius (neighbour max reaches one tile). MotionBlurFeature.Tile matches.
 static const int TILE = 40;
@@ -82,7 +82,7 @@ cbuffer MotionBlurFrame : register(b0)
     float4 g_InvProjZ;     // columns 2 and 3 of inverse(Projection): view z and w of float4(ndc, depth, 1)
     float4 g_InvProjW;
     float4 g_Jitter;       // xy: (jitter − previous jitter) in UV, as g_CameraParameter[58].zw
-    uint4 g_Size;             // xy: display size; z: mode (0 both, 1 camera, 2 objects)
+    uint4 g_Size;             // xy: display size; z: mode (0 both, 1 camera, 2 objects); w: 1 when tColor is already linear HDR
     uint4 g_Tiles;            // xy: tile count; z: capacity of each tile list
     uint4 g_RenderSize;       // xy: active render size (RTM+0x428)
     float4 g_VelocityUnscale; // xy: 1 / RTM+0x728 (undoes ScreenSpaceVelocity's prev Actual/Allocated scale)
@@ -344,11 +344,8 @@ ByteAddressBuffer tLists : register(t3);
 RWTexture2D<float4> uOut : register(u0);        // copied back over the image (PASS_COPY)
 SamplerState sLinear : register(s0);            // linear, clamped: colour taps at their exact offsets
 
-// Post-upscale UiComposite is gamma-encoded sRGB LDR. Linearizing and applying a reversible inverse-Reinhard boost
-// before gathering preserves linear-light mixing and bright highlight streaks, and round-trips identically on
-// unblurred pixels.
-static const float MB_HDR_BOOST = 0.85;
-
+// Post-upscale UiComposite is gamma-encoded sRGB LDR. Converting to linear sRGB before gathering preserves
+// linear-light mixing without boosting undersampled bright glare/VFX taps into isolated dots.
 float3 SrgbToLinear(float3 c)
 {
     float3 lo = c / 12.92;
@@ -366,17 +363,12 @@ float3 LinearToSrgb(float3 c)
 
 float4 ToBlurSpace(float4 c)
 {
-    float3 lin = SrgbToLinear(saturate(c.rgb));
-    float peak = max(lin.r, max(lin.g, lin.b));
-    return float4(lin / (1.0 - MB_HDR_BOOST * peak), c.a);
+    return g_Size.w != 0 ? float4(max(c.rgb, 0.0), c.a) : float4(SrgbToLinear(saturate(c.rgb)), c.a);
 }
 
 float4 FromBlurSpace(float4 c)
 {
-    float3 hdr = max(c.rgb, 0.0);
-    float peak = max(hdr.r, max(hdr.g, hdr.b));
-    float3 lin = hdr / (1.0 + MB_HDR_BOOST * peak);
-    return float4(LinearToSrgb(lin), c.a);
+    return g_Size.w != 0 ? float4(max(c.rgb, 0.0), c.a) : float4(LinearToSrgb(c.rgb), c.a);
 }
 
 // Jimenez 2014: (x) the sample is behind the centre and the centre's blur covers it; (y) the sample is in front and its
@@ -486,7 +478,8 @@ void CSBlur(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float centerSpread = length(center.xy);
     float2 dirC = centerSpread >= 0.5 ? center.xy / centerSpread : dirN;
     float depthScale = 1.0 / (center.z * SOFT_Z_RELATIVE + 0.05);
-    float dither = ((px.x ^ px.y) & 1) ? -0.25 : 0.25; // a 2×2 pattern, in sample units
+    // Interleaved gradient noise (Jimenez 2014), [-0.5, 0.5] in sample units: breaks up 2x2 scanline combing.
+    float dither = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715)))) - 0.5;
     float2 colorSize;
     tColor.GetDimensions(colorSize.x, colorSize.y);   // allocated size; the image covers its top-left render size
 
