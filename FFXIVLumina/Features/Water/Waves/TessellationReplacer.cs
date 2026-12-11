@@ -34,7 +34,6 @@ internal sealed unsafe class TessellationReplacer : IDisposable
     private const string DsPath = "shader/sm5/shcd/WaterDS.shcd";
     // DXBC sizes of this build's WaterHS/WaterDS, used when the game data cannot be read
     private const uint HsSizeKnown = 3008, DsSizeKnown = 5256;
-    private const int ReleaseDelay = 8;
     private const int CheckFrames = 30;
     private static readonly string[] Names = ["WaterHS.shcd", "WaterDS.shcd"];
     private int checkFrame;
@@ -42,7 +41,7 @@ internal sealed unsafe class TessellationReplacer : IDisposable
     private readonly FeatureManager manager;
     private readonly IDataManager data;
     private readonly IPluginLog log;
-    private readonly List<(nint Object, int Frames)> releases = new();
+    private readonly Feature owner;   // frees our shaders once the render thread is done with them
     private nint hsKernel, dsKernel, hsOriginal, dsOriginal, hsMine, dsMine;
     private string? compiledSource;   // the key (source + defines) of the shaders in the slots
     private uint? hsExpected, dsExpected;
@@ -53,8 +52,9 @@ internal sealed unsafe class TessellationReplacer : IDisposable
     private string? compilingKey;
     private Built? ready;             // compiled, not in the slots yet
 
-    public TessellationReplacer(FeatureManager manager, IDataManager data, IPluginLog log)
+    public TessellationReplacer(Feature owner, FeatureManager manager, IDataManager data, IPluginLog log)
     {
+        this.owner = owner;
         this.manager = manager;
         this.data = data;
         this.log = log;
@@ -176,17 +176,6 @@ internal sealed unsafe class TessellationReplacer : IDisposable
             if (!Loaded(hsKernel, dsKernel))
                 ForgetReloaded();
         }
-        for (var i = releases.Count - 1; i >= 0; i--)
-        {
-            var (obj, frames) = releases[i];
-            if (frames > 1)
-            {
-                releases[i] = (obj, frames - 1);
-                continue;
-            }
-            D3DCompiler.Release(obj);
-            releases.RemoveAt(i);
-        }
     }
 
     private void Swap(nint newHs, nint newDs, string key)
@@ -199,8 +188,8 @@ internal sealed unsafe class TessellationReplacer : IDisposable
         foreach (var old in new[] { hsMine, dsMine })
             if (old != 0)
             {
-                releases.Add((old, ReleaseDelay));   // the slot's reference
-                releases.Add((old, ReleaseDelay));   // ours
+                owner.RetireObject(old);   // the slot's reference
+                owner.RetireObject(old);   // ours
             }
         hsMine = newHs;
         dsMine = newDs;
@@ -213,11 +202,11 @@ internal sealed unsafe class TessellationReplacer : IDisposable
         if (*slot == mine)
         {
             Interlocked.Exchange(ref *slot, original);   // the original's reference goes back to the game
-            releases.Add((mine, ReleaseDelay));          // the slot's reference
+            owner.RetireObject(mine);          // the slot's reference
         }
         else
-            releases.Add((original, ReleaseDelay));      // recreated: the game released the slot's reference
-        releases.Add((mine, ReleaseDelay));              // ours
+            owner.RetireObject(original);      // recreated: the game released the slot's reference
+        owner.RetireObject(mine);              // ours
     }
 
     /// <summary>Are these still the Kernel shaders of the loaded WaterHS.shcd and WaterDS.shcd?</summary>
@@ -240,10 +229,10 @@ internal sealed unsafe class TessellationReplacer : IDisposable
     {
         if (hsMine == 0)
             return;
-        releases.Add((hsMine, ReleaseDelay));
-        releases.Add((dsMine, ReleaseDelay));
-        releases.Add((hsOriginal, ReleaseDelay));
-        releases.Add((dsOriginal, ReleaseDelay));
+        owner.RetireObject(hsMine);
+        owner.RetireObject(dsMine);
+        owner.RetireObject(hsOriginal);
+        owner.RetireObject(dsOriginal);
         hsMine = dsMine = hsOriginal = dsOriginal = hsKernel = dsKernel = 0;
         compiledSource = null;
         State = "WaterHS/WaterDS were reloaded by the game; replacing again";
@@ -367,15 +356,16 @@ internal sealed unsafe class TessellationReplacer : IDisposable
         {
         }
         if (compiling is { IsCompletedSuccessfully: true } last && last.Result.Error == null)
-            releases.AddRange([(last.Result.Hs, 0), (last.Result.Ds, 0)]);
+        {
+            owner.RetireObject(last.Result.Hs);
+            owner.RetireObject(last.Result.Ds);
+        }
         if (ready is { } unused)
-            releases.AddRange([(unused.Hs, 0), (unused.Ds, 0)]);
+        {
+            owner.RetireObject(unused.Hs);
+            owner.RetireObject(unused.Ds);
+        }
         compiling = null;
         ready = null;
-        if (releases.Count > 0)
-            Thread.Sleep(150);
-        foreach (var (obj, _) in releases)
-            D3DCompiler.Release(obj);
-        releases.Clear();
     }
 }

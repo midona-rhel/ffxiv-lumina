@@ -170,7 +170,7 @@ internal sealed unsafe class WavesPart : WaterPart
         this.manager = manager;
         this.log = log;
         this.tunable = tunable;
-        tess = new TessellationReplacer(manager, data, log);
+        tess = new TessellationReplacer(owner, manager, data, log);
         ZoneMaps = new ZoneBakeService(data, Plugin.Textures, log, Plugin.PluginInterface.GetPluginConfigDirectory());
         manager.Profiler.Add("water", "Waves FFT (compute + mips)", ComputeKey - 1, ComputeKey + 1);
     }
