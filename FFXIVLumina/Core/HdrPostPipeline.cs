@@ -139,6 +139,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private (uint W, uint H, int Mode) statusKey;
     private int cachedShaderGen = -1;
     private nint cachedTmPs, cachedSatPs, cachedCfPs;
+    private int stageDMissFrames;
     private nint lastUiTex;
     private uint lastUiFormat;
 
@@ -330,9 +331,13 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         if (!InspectStageD((Context*)context, cachedTmPs, cachedSatPs, cachedCfPs, scene, toneMapped, upscaleInput, uiComposite,
                 out var invScale, out var tmLut, out var cfLut, out var finalParams, out var foundDlss))
         {
+            // The game can reload its tone map shader without a change Lumina hears about: look it up again about once a second.
+            if (stageDMissFrames++ % 60 == 0)
+                cachedShaderGen = -1;
             SetStatus("Stage D ToneMapping not in frame");
             return;
         }
+        stageDMissFrames = 0;
 
         if (foundDlss && (!dlssHooked || !dlssFeatureIsHdr))
         {
