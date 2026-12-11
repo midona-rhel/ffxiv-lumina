@@ -703,7 +703,10 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         if (FsrPass.Submit(p, slot))
         {
             if (a->HdrOutput != 0)
+            {
                 D3D11.CopyResource(ctx, a->HdrOutput, p->Output11);
+                HdrPostPipeline.MarkHdrWrittenOnRenderThread();
+            }
             else if (d.Width == p->DisplayWidth && d.Height == p->DisplayHeight)
                 D3D11.CopyResource(ctx, display, p->Output11);
             else
