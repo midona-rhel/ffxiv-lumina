@@ -80,17 +80,21 @@ internal static class TextureSlots
     public const uint CloudShadow = 30;
 
     /// <summary>
-    /// The Fog feature's volumetric light (Features/Fog/FogVolume.cs), bound for the game's fog draw (0xCA1FFFFE..
-    /// 0xCA200001; Fog_GU.shcd uses t0..t3, s0..s3, b0..b3): PS b8 cbuffer VolumeFrame (also CS b8 in its own passes),
-    /// t4 the integrated volume, s4 its linear clamp sampler; for the sun-visibility debug view (VOL_DEBUG 2) t5 the
-    /// cascade atlas (RTM+0x128), t6 the game's sun mask (RTM+0x48), s5 a comparison sampler.
+    /// The Fog feature's volumetric light (Features/Fog/FogFeature.cs, FogVolume.cs), bound for the game's fog draw
+    /// (moved after the VFX: 0xCBFFFFF8..0xCBFFFFFB, else 0xCA1FFFFF..0xCA200001; Fog_GU.shcd uses t0..t3, s0..s3,
+    /// b0..b3): PS b12 cbuffer VolumeFrame (also CS b12 in its own passes), t23 the integrated volume, s12 its linear
+    /// clamp sampler; for the sun-visibility debug view (VOL_DEBUG 2) t25 the cascade atlas (RTM+0x128), t31 the game's
+    /// sun mask (RTM+0x48), s13 a comparison sampler.
+    /// High slots: when the engine binds the fog draw it nulls the slots the previous draw's shader used that Fog_GU
+    /// does not, and after the move that previous draw is a VFX (seen binding t0..t6, b0..b8, s0..s6), which would wipe
+    /// low slots bound before it.
     /// </summary>
-    public const uint VolumeFrame = 8;
-    public const uint Volume = 4;
-    public const uint VolumeSampler = 4;
-    public const uint VolumeAtlas = 5;
-    public const uint VolumeMask = 6;
-    public const uint VolumeCompare = 5;
+    public const uint VolumeFrame = 12;
+    public const uint Volume = 23;
+    public const uint VolumeSampler = 12;
+    public const uint VolumeAtlas = 25;
+    public const uint VolumeMask = 31;
+    public const uint VolumeCompare = 13;
 
     [Flags]
     private enum Stage { Pixel = 1, Hull = 2, Domain = 4, Compute = 8 }
@@ -98,7 +102,7 @@ internal static class TextureSlots
 
     private const uint WaterStart = 0xC90403EC, WaterEnd = 0xCA000000;
     private const uint WaveStart = 0xC3FFFFF0, WaveEnd = 0xCA0000F1;
-    private const uint FogStart = 0xCA1FFFEF, FogEnd = 0xCA200002;
+    private const uint FogStart = 0xCA1FFFEF, FogEnd = 0xCBFFFFFC;
     private const uint BloomStart = 0xCDFFFFF8, BloomEnd = 0xCE000002;
     private const Stage WaterStages = Stage.Pixel | Stage.Domain;
 

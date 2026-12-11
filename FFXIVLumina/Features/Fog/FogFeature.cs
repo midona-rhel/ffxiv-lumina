@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 
@@ -10,6 +11,11 @@ namespace FFXIVLumina.Features.Fog;
 /// Aerial perspective: replaces the pixel shader of the game's fog (Fog_GU.shcd, PostEffectManager+0x3E0, one
 /// full-screen alpha-blended draw at 0xCA200000, after the water) with Shaders/Fog/fog.hlsl. Draw, targets, blend,
 /// constants and textures stay the game's, so this adds no pass: the cost is the difference between the two shaders.
+/// Order: while ours is in, the fog's SetTarget and Draw are re-keyed in the frame's recorded commands from
+/// <see cref="GameDrawKey"/> to <see cref="AfterVfxDrawKey"/>, after the character transparents and the VFX (B/0x80…,
+/// which write no depth), so those get the haze of the depth behind them; the game's dispatches at its key stay. The
+/// draw keeps its own state and constant snapshot, so moving it adds no pass. When it is not found (or the game's own
+/// fog is in) it stays where the game put it, and our binds go around it there.
 /// The in-scatter colour is the sky at the horizon-clamped view direction from the Sky feature's map (bound at
 /// t<see cref="TextureSlots.SkyMap"/> around the fog draw; without it the weather fog's colour), never a screen lookup.
 /// Indoors: when the last checked frame (every 30th) had no sky draw (Sky.shcd / Sky2.shcd / Clear.shcd at stage 7)
@@ -26,9 +32,11 @@ internal sealed unsafe class FogFeature : Feature
     private const string SourceFile = "Fog/fog.hlsl";
     private const string TunableFile = "Fog/atmosphere.hlsli";
     private const string ShaderName = "Fog_GU.shcd";
-    private const uint FogKey = 0xCA200000;
-    private const uint ParamsBindKey = 0xCA1FFFFF;
-    private const uint ParamsUnbindKey = 0xCA200001;
+    // where the game draws its fog, and our binds (params, sky map, volume) around it there
+    private const uint GameBindKey = 0xCA1FFFFF, GameDrawKey = 0xCA200000, GameUnbindKey = 0xCA200001;
+    // where the draw is moved: after the last VFX layer, before the game's stage-B tail (0xCBFFFFFF: view depth, DoF)
+    private const uint AfterVfxBindKey = 0xCBFFFFF8, AfterVfxTargetKey = 0xCBFFFFF9, AfterVfxDrawKey = 0xCBFFFFFA,
+                       AfterVfxUnbindKey = 0xCBFFFFFB;
     private const uint FrameBindKey = 0xC90403EE;   // after the water's LuminaParams bind (0x403EC), before its surface
     private const uint FrameUnbindKey = 0xC9FFFFFF;
     private const int CheckFrames = 30;
@@ -39,7 +47,8 @@ internal sealed unsafe class FogFeature : Feature
     private ShaderProgram<nint> program = null!;
     private GameShaderSwap swap = null!;
     private int frame;
-    private bool skyDrawn, fogDrawn;
+    private bool skyDrawn, fogDrawn, drawAfterVfx;
+    private nint fogShader;   // the game's Kernel::PixelShader of Fog_GU (compared, never dereferenced)
     private readonly Vector4[] fogParam = new Vector4[8];
     private readonly Vector4[] heightParam = new Vector4[3];
     private readonly Vector4[] clipToWorld = new Vector4[4];
@@ -88,6 +97,7 @@ internal sealed unsafe class FogFeature : Feature
     {
         state,
         replaced = Replaced,
+        drawAfterVfx,
         compileError = program.Error,
         skyDrawn,
         fogDrawn,
@@ -136,26 +146,68 @@ internal sealed unsafe class FogFeature : Feature
     public override void Record(nint context)
     {
         PushFrame(context);
+        drawAfterVfx = Replaced && MoveDrawAfterVfx(context);
+        var (bindKey, unbindKey) = drawAfterVfx ? (AfterVfxBindKey, AfterVfxUnbindKey) : (GameBindKey, GameUnbindKey);
         // the volumetric light only where ours replaces the game's fog and the game draws it (not under water)
         if (Replaced && fogDrawn && haveParams)
-            volume.Record(context, heightParam);
+            volume.Record(context, heightParam, bindKey, unbindKey);
         else
             volume.Stop(!Replaced ? "off with the game's fog" : !fogDrawn ? "off: the game drew no fog last check" : "waiting for the fog's constants");
         if (!Replaced)
             return;
-        Host.Params.PushBind(context, ParamsBindKey);
-        Host.Params.PushUnbind(context, ParamsUnbindKey);
-        PushSkyMap(context);
+        Host.Params.PushBind(context, bindKey);
+        Host.Params.PushUnbind(context, unbindKey);
+        PushSkyMap(context, bindKey, unbindKey);
+    }
+
+    /// <summary>Re-keys the game's fog SetTarget + Draw from <see cref="GameDrawKey"/> to after the VFX, in this frame's
+    /// recorded main-view commands (unsorted chunks of {u32 key, cmd*}, sorted at PostTick, so a new key is all it takes).
+    /// False when the draw is not there.</summary>
+    private bool MoveDrawAfterVfx(nint context)
+    {
+        if (fogShader == 0)
+            return false;
+        var header = (byte*)context + KernelOffsets.MainView * KernelOffsets.ViewCommands.ViewStride;
+        var chunk = *(byte**)(header + KernelOffsets.ViewCommands.First);
+        var write = *(byte**)(header + KernelOffsets.ViewCommands.Write);
+        var chunks = *(int*)(header + KernelOffsets.ViewCommands.ChunkCount);
+        if (chunk == null || write == null || chunks <= 0 || chunks > 4096)
+            return false;
+        uint* setTargetKey = null;
+        for (var c = 0; c < chunks && chunk != null; c++)
+        {
+            var last = write >= chunk && write < chunk + KernelOffsets.ViewCommands.ChunkBytes;
+            var end = last ? (int)((write - chunk) / KernelOffsets.ViewCommands.EntrySize) : KernelOffsets.ViewCommands.EntriesPerChunk;
+            for (var i = 0; i < end; i++)
+            {
+                var key = (uint*)(chunk + i * KernelOffsets.ViewCommands.EntrySize);
+                var cmd = *(nint*)(key + 2);
+                if (*key != GameDrawKey || cmd == 0)
+                    continue;
+                if (*(RenderCommandType*)cmd == RenderCommandType.SetTarget)   // the fog's, recorded just before it
+                    setTargetKey = key;
+                else if (setTargetKey != null && PixelShaderOfDraw(cmd) == fogShader)
+                {
+                    *setTargetKey = AfterVfxTargetKey;
+                    *key = AfterVfxDrawKey;
+                    return true;
+                }
+            }
+            if (last)
+                break;
+            chunk = *(byte**)(chunk + KernelOffsets.ViewCommands.NextChunk);
+        }
+        return false;
     }
 
     /// <summary>The Sky feature's map for fog.hlsl's horizon colour, at t<see cref="TextureSlots.SkyMap"/> around the fog
     /// draw; the slot is emptied when there is none, so the shader falls back to the weather fog's colour.</summary>
-    private void PushSkyMap(nint context)
+    private void PushSkyMap(nint context, uint bindKey, uint unbindKey)
     {
         var sky = (Host.Find("sky") as Sky.SkyMapFeature)?.SkyMapSrvForRecord() ?? 0;
         RetireObject(sky);   // our reference, released after the frames that may draw with it
-        if (RenderHook.PushCallback(context, ParamsBindKey, &OnSkyMap, new SkyArg { Srv = sky }))
-            RenderHook.PushCallback(context, ParamsUnbindKey, &OnSkyMap, new SkyArg());
+        if (RenderHook.PushCallback(context, bindKey, &OnSkyMap, new SkyArg { Srv = sky }))
+            RenderHook.PushCallback(context, unbindKey, &OnSkyMap, new SkyArg());
     }
 
     [System.Runtime.InteropServices.UnmanagedCallersOnly]
@@ -262,11 +314,11 @@ internal sealed unsafe class FogFeature : Feature
               : fogDrawn ? "on: the game's fog shader replaced" : "on (the game drew no fog last frame)";
     }
 
-    /// <summary>The stage-7 draws (a sky shader drawn?) and the fog draw at <see cref="FogKey"/> (its constants), by
-    /// binary search in the published main-view list.</summary>
+    /// <summary>The stage-7 draws (a sky shader drawn?) and the fog draw at <see cref="GameDrawKey"/> or
+    /// <see cref="AfterVfxDrawKey"/> (its constants), by binary search in the published main-view list.</summary>
     private void ReadFrame(List<(string Path, nint Shader)> found)
     {
-        nint fogShader = 0;
+        fogShader = 0;
         Span<nint> sky = stackalloc nint[8];
         var skyCount = 0;
         foreach (var (path, shader) in found)
@@ -284,22 +336,27 @@ internal sealed unsafe class FogFeature : Feature
                 for (var k = 0; k < skyCount && ps != 0; k++)
                     skyDrawn |= ps == sky[k];
             }
-        if (fogShader == 0 || !CommandLists.Range(KernelOffsets.MainView, FogKey, FogKey + 1, out list, out first, out end))
+        if (fogShader == 0)
             return;
-        for (var i = first; i < end; i++)
+        foreach (var key in (ReadOnlySpan<uint>)[GameDrawKey, AfterVfxDrawKey])
         {
-            var cmd = CommandLists.Command(list, i);
-            if (PixelShaderOfDraw(cmd) != fogShader)
+            if (!CommandLists.Range(KernelOffsets.MainView, key, key + 1, out list, out first, out end))
                 continue;
-            fogDrawn = true;
-            ModuleInfo.BeginReadScope();   // its guarded reads share VirtualQuery results
-            try
+            for (var i = first; i < end; i++)
             {
-                ReadConstants(CommandLists.DrawState(cmd));
-            }
-            finally
-            {
-                ModuleInfo.EndReadScope();
+                var cmd = CommandLists.Command(list, i);
+                if (PixelShaderOfDraw(cmd) != fogShader)
+                    continue;
+                fogDrawn = true;
+                ModuleInfo.BeginReadScope();   // its guarded reads share VirtualQuery results
+                try
+                {
+                    ReadConstants(CommandLists.DrawState(cmd));
+                }
+                finally
+                {
+                    ModuleInfo.EndReadScope();
+                }
             }
         }
     }
