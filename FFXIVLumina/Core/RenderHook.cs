@@ -54,6 +54,7 @@ internal sealed unsafe class RenderHook : IDisposable
                                     void* arg, bool resetState)
     {
         ctx->SortKey = key;
+        GpuProfiler.Wrap(ctx, key, ref fn, ref arg);   // while timing is on: timed as the recording feature's pass
         cmd->Type = RenderCommandType.Callback;
         cmd->Function = fn;
         cmd->Argument = arg;

@@ -39,6 +39,7 @@ internal sealed class TonemapFeature : Feature
     // smoothly and never clip, and bright fire still goes orange -> yellow -> white. Keeps the game's auto exposure
     // and works with Lumina's bloom; the UI is not touched.
     public override string Summary => "Makes bright highlights fade softly instead of clipping to white.";
+    public override bool ChangesGameDraws => true;   // replaces the game's ToneMapping shader
     public override bool DefaultOn => true;
     public override string Status => Enabled ? state
         : mode == 1 ? "off (the game's tone curve, run in Lumina's shader so Bloom can mix in linear)"

@@ -83,6 +83,7 @@ internal sealed unsafe class WaterFeature : Feature
     public override string Id => "water";
     public override string Title => "Water";
     public override string Summary => "Replaces the water with clearer, physically lit water and real waves.";
+    public override bool ChangesGameDraws => true;   // replaces the game's water shaders
     public override IReadOnlyList<string> TunableFiles => ["Water/water_surface.hlsl"];
 
     public override string Status => !Enabled ? "off (the game's water)"

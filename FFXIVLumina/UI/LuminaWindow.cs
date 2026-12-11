@@ -124,7 +124,7 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
             {
                 if (name == "main view total")
                     total = ms;
-                else if (features.Profiler.OwnerOf(name) != null)
+                else if (!IsCpu(name) && features.Profiler.OwnerOf(name) != null)
                     lumina += ms;
             }
             ImGui.TextDisabled($"GPU {total:0.00} ms per frame, {lumina:0.00} ms of it in Lumina's passes");
@@ -165,13 +165,17 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         return results;
     }
 
-    // right-aligned GPU ms of the feature's passes; the hover lists them and its main-thread time
+    private static bool IsCpu(string name) => name.StartsWith("CPU ", StringComparison.Ordinal);
+
+    // right-aligned GPU ms of the feature's own passes (nothing while it is off); the hover lists them and its CPU time
     private void DrawFeatureTime(Feature f, List<(string Name, double Ms)> results)
     {
+        if (!f.Enabled)
+            return;
         double gpu = 0;
         var any = false;
         foreach (var (name, ms) in results)
-            if (features.Profiler.OwnerOf(name) == f.Id)
+            if (!IsCpu(name) && features.Profiler.OwnerOf(name) == f.Id)
             {
                 gpu += ms;
                 any = true;
@@ -187,6 +191,8 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         foreach (var (name, ms) in results)
             if (features.Profiler.OwnerOf(name) == f.Id || name == "CPU update " + f.Id || name == "CPU record " + f.Id)
                 tip.AppendLine($"{ms,7:0.000} ms  {name}");
+        if (f.ChangesGameDraws)
+            tip.AppendLine("Also changes the game's own drawing, which this number doesn't include.");
         Tooltip(tip.ToString().TrimEnd());
     }
 

@@ -70,7 +70,11 @@ Slider tooltips and feature summaries are one short sentence about what visibly 
 - `/lumina` opens the window. Each feature has a tab with its switch, sliders, status and debug views.
 - **Debug views** show a feature's intermediate data (wave normals, rain coverage, fog volume and so on) on screen.
 - **Slow-call log.** Any feature update, record or recompile that takes longer than 50 ms is written to the Dalamud log as `slow update/record/recompile`.
-- **GPU timing.** The window's "GPU time" checkbox turns per-stage GPU timing on. It has a cost of its own, so turn it off again when you're done measuring.
+- **GPU timing.** The window's "GPU time" checkbox turns timing on. It has a cost of its own, so turn it off again when you're done measuring.
+  - Each feature's number is the GPU time of its own passes. Hovering it lists each pass, with its render-thread and main-thread time.
+  - A switched-off feature shows no number.
+  - Some features also change the game's own drawing, such as the water or tone map shaders. That part isn't in their number; their tooltip says so.
+  - The details window also lists the game's own stages.
 - **Debug bridge.**
   - Debug builds open a local HTTP port (127.0.0.1:47998) for scripting tests: switching features, setting tunables, taking screenshots, reading GPU cost.
   - `python tools/lumina.py help` lists the commands.

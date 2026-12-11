@@ -70,8 +70,8 @@ public sealed partial class Plugin : IDalamudPlugin
             features.Add(new Features.SkyReflect.SkyReflectFeature());
             window = new LuminaWindow(features, Log);
             renderHook = new RenderHook(Interop, Log);
+            renderHook.MainViewRecorders += features.Profiler.Record;   // first: opens the frame the features' passes are timed in
             renderHook.MainViewRecorders += features.Record;
-            renderHook.MainViewRecorders += features.Profiler.Record;
             renderHook.MainViewRecorders += probe.Record;
             Commands.AddHandler(Command, new CommandInfo(OnCommand)
             {

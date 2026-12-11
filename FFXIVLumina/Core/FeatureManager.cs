@@ -32,6 +32,7 @@ internal sealed class FeatureManager : IDisposable
         this.save = save;
         this.log = log;
         Profiler.Warn = message => log.Warning(message);
+        Profiler.Add(HdrPostPipeline.ProfilerOwner, "Lumina HDR pipeline (decode, tone map)", 0xC0000000, 0xCFFFFFFF);
         ShaderDirectory = shaderDirectory;
         HdrPost = new HdrPostPipeline(this, log);
         Plugin.GameConfig.SystemChanged += OnSystemConfigChanged;
@@ -684,6 +685,7 @@ internal sealed class FeatureManager : IDisposable
         try
         {
             var tPrep = System.Diagnostics.Stopwatch.GetTimestamp();
+            GpuProfiler.SetOwner(HdrPostPipeline.ProfilerOwner);
             HdrPost.Prepare(context);
             if (Profiler.Enabled)
                 Profiler.CpuAdd("CPU record hdrpost.prepare", Ms(tPrep));
@@ -692,6 +694,7 @@ internal sealed class FeatureManager : IDisposable
                 if (!f.Enabled)
                     continue;
                 var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                GpuProfiler.SetOwner(f.Id);
                 try
                 {
                     f.Record(context);
@@ -706,12 +709,14 @@ internal sealed class FeatureManager : IDisposable
                 }
             }
             var tFin = System.Diagnostics.Stopwatch.GetTimestamp();
+            GpuProfiler.SetOwner(HdrPostPipeline.ProfilerOwner);
             HdrPost.Finish(context);
             if (Profiler.Enabled)
                 Profiler.CpuAdd("CPU record hdrpost.finish", Ms(tFin));
         }
         finally
         {
+            GpuProfiler.SetOwner(null);
             Native.ModuleInfo.EndReadScope();
             recordGeometry = null;
             hasCamera = null;
