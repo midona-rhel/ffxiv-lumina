@@ -34,6 +34,7 @@ internal sealed class FeatureManager : IDisposable
         Profiler.Warn = message => log.Warning(message);
         Profiler.Add(HdrPostPipeline.ProfilerOwner, "Lumina HDR pipeline (decode, tone map)", 0xC0000000, 0xCFFFFFFF);
         ShaderDirectory = shaderDirectory;
+        GameTextures.Start(Retirement);
         HdrPost = new HdrPostPipeline(this, log);
         Plugin.GameConfig.SystemChanged += OnSystemConfigChanged;
         Plugin.ClientState.TerritoryChanged += OnTerritoryChanged;
@@ -527,6 +528,7 @@ internal sealed class FeatureManager : IDisposable
     public void Update()
     {
         Retirement.Collect(++Frame);
+        GameTextures.NextFrame(Frame);
         DrainFaults();
         CheckDeviceLost();
         if (config.LuminaOn && ++retryFrame >= RetryFrames)
@@ -741,6 +743,7 @@ internal sealed class FeatureManager : IDisposable
             }
         }
         HdrPost.Dispose();
+        GameTextures.Stop();
         Retirement.Drain();   // one wait for all features, then everything they retired is released
         // Params is released by the plugin after the render hook has waited out recorded commands
     }

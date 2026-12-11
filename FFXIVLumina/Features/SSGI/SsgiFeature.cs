@@ -7,7 +7,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.SSGI;
 
@@ -80,7 +79,7 @@ internal sealed unsafe class SsgiFeature : Feature
     {
         public Pipeline* Pipeline;
         public Targets* Targets;
-        public KernelTexture* G0, G1, G2, G4, LightDiffuse, DepthCopy;
+        public HeldTexture* G0, G1, G2, G4, LightDiffuse, DepthCopy;
         public int Pass;
         public int Replace;
         public Constants Constants;
@@ -160,7 +159,7 @@ internal sealed unsafe class SsgiFeature : Feature
         var diffuse = rt.Diffuse;
         var depth = rt.DepthCopy;
         if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g4) || !Gpu.HasShaderView(diffuse) || !Gpu.HasShaderView(depth)
-            || diffuse->MipRenderTargets == null)
+            || diffuse->RenderTargetView == null)
         {
             state = "waiting for the render targets";
             return;
@@ -297,8 +296,7 @@ internal sealed unsafe class SsgiFeature : Feature
         var t = a->Targets;
         nint g0 = Srv(a->G0), g1 = Srv(a->G1), g2 = Srv(a->G2), g4 = Srv(a->G4);
         nint diffuse = Srv(a->LightDiffuse), depth = Srv(a->DepthCopy);
-        var rtvs = (nint*)a->LightDiffuse->MipRenderTargets;
-        var diffuseRtv = rtvs == null ? 0 : rtvs[0];
+        var diffuseRtv = (nint)a->LightDiffuse->RenderTargetView;
         if (g0 == 0 || g1 == 0 || g2 == 0 || g4 == 0 || diffuse == 0 || depth == 0 || diffuseRtv == 0)
             return;
 
@@ -366,7 +364,7 @@ internal sealed unsafe class SsgiFeature : Feature
         }
     }
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     private static void Dispatch(nint ctx, nint shader, nint* srv, nint* uav, uint gx, uint gy) =>
         D3D11State.DispatchCompute(ctx, shader, srv, 6, uav, 3, gx, gy);

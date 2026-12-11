@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.InteropServices;
 
 namespace FFXIVLumina.Native;
@@ -128,8 +129,19 @@ internal static unsafe class D3D11
         return hr < 0 ? 0 : view;
     }
 
-    public static void CopyResource(nint context, nint destination, nint source) =>
+    /// <summary>ID3D11DeviceContext::CopyResource (47) between two 2D textures, checked when it runs: nothing is copied
+    /// unless both have the same size, sample count and format family. False when nothing was copied.</summary>
+    public static bool CopyResource(nint context, nint destination, nint source)
+    {
+        if (context == 0 || destination == 0 || source == 0)
+            return false;
+        var d = GetDesc(destination);
+        var s = GetDesc(source);
+        if (d.Width != s.Width || d.Height != s.Height || !CanCopy(d, s))
+            return false;
         ((delegate* unmanaged<nint, nint, nint, void>)Vtbl(context)[47])(context, destination, source);
+        return true;
+    }
 
 
     /// <summary>A UAV of mip 0 in the resource's format (null desc; CreateUnorderedAccessView, 8).</summary>
@@ -237,13 +249,53 @@ internal static unsafe class D3D11
         ((delegate* unmanaged<nint, nint, uint, void>)Vtbl(ctx)[42])(ctx, args, offset);
 
     /// <summary>ID3D11DeviceContext::CopySubresourceRegion (46): the top-left width × height of subresource 0 of
-    /// <paramref name="source"/> to (0, 0) of subresource 0 of <paramref name="destination"/> (same format family).
+    /// <paramref name="source"/> to (0, 0) of subresource 0 of <paramref name="destination"/> (2D textures).
     /// A copy changes no pipeline bindings.</summary>
-    public static void CopyTopLeft(nint ctx, nint destination, nint source, uint width, uint height)
+    /// <remarks>Checked when it runs, because either texture may have been made for another render size than the one
+    /// recorded: the box is cut to both textures, and nothing is copied between different sample counts or format
+    /// families, or from part of a depth-stencil texture. False when nothing was copied.</remarks>
+    public static bool CopyTopLeft(nint ctx, nint destination, nint source, uint width, uint height)
     {
+        if (ctx == 0 || destination == 0 || source == 0)
+            return false;
+        var d = GetDesc(destination);
+        var s = GetDesc(source);
+        width = System.Math.Min(width, System.Math.Min(d.Width, s.Width));
+        height = System.Math.Min(height, System.Math.Min(d.Height, s.Height));
+        if (width == 0 || height == 0 || !CanCopy(d, s))
+            return false;
+        var depth = ((d.BindFlags | s.BindFlags) & BindDepthStencil) != 0;
+        if (depth && (d.Width != s.Width || d.Height != s.Height || width != s.Width || height != s.Height))
+            return false;   // a depth-stencil texture is copied whole
         var box = stackalloc uint[6] { 0, 0, 0, width, height, 1 }; // D3D11_BOX left, top, front, right, bottom, back
         ((delegate* unmanaged<nint, nint, uint, uint, uint, uint, nint, uint, uint*, void>)Vtbl(ctx)[46])(
-            ctx, destination, 0, 0, 0, 0, source, 0, box);
+            ctx, destination, 0, 0, 0, 0, source, 0, depth ? null : box);
+        return true;
+    }
+
+    private const uint BindDepthStencil = 0x40;
+
+    private static bool CanCopy(in Texture2DDesc d, in Texture2DDesc s) =>
+        d.SampleCount == s.SampleCount && CopyFamily(d.Format) == CopyFamily(s.Format);
+
+    // The first DXGI_FORMAT of each family CopySubresourceRegion copies within (a TYPELESS format and its typed
+    // ones), R32G32B32A32 to A8. Later formats must match exactly, except within B8G8R8A8 and within B8G8R8X8.
+    private static ReadOnlySpan<byte> FamilyStarts => [1, 5, 9, 15, 19, 23, 26, 27, 33, 39, 44, 48, 53, 60, 65];
+
+    private static uint CopyFamily(uint format)
+    {
+        switch (format)
+        {
+            case 87 or 90 or 91: return 87;   // B8G8R8A8 UNORM, TYPELESS, UNORM_SRGB
+            case 88 or 92 or 93: return 88;   // B8G8R8X8
+        }
+        if (format == 0 || format > 65)
+            return format;
+        var family = 0u;
+        foreach (var start in FamilyStarts)
+            if (start <= format)
+                family = start;
+        return family;
     }
 
     /// <summary>ID3D11DeviceContext::UpdateSubresource (48), whole subresource 0.</summary>

@@ -9,6 +9,8 @@ internal static unsafe class Gpu
 {
     public static bool HasShaderView(KernelTexture* texture) => texture != null && texture->D3D11ShaderResourceView != null;
 
+    public static bool HasShaderView(HeldTexture* texture) => texture != null && texture->D3D11ShaderResourceView != null;
+
     /// <summary>The game's D3D11 device. Throws if the game has not created it yet.</summary>
     public static nint Device()
     {

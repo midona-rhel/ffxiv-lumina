@@ -11,7 +11,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.Water;
 
@@ -38,7 +37,7 @@ internal sealed unsafe class CausticsPart : WaterPart
     {
         public nint Buffer;                   // 0: unbind
         public nint Map;                      // the map's SRV
-        public KernelTexture* Albedo, Light;  // their views are read on the render thread (a resize re-creates them)
+        public HeldTexture* Albedo, Light;
         public Vector4 Move, Info, Weather;   // the cbuffer, in order (UpdateSubresource copies from Move)
     }
 

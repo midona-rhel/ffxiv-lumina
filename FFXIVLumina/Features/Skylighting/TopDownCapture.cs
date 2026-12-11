@@ -11,7 +11,6 @@ using FFXIVLumina.Core;
 using FFXIVLumina.Features.EnvProbe;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.Skylighting;
 
@@ -49,7 +48,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
     /// <summary>What a sky shot captured (main thread, valid in the frame it is taken).</summary>
     public struct SkyShot
     {
-        public KernelTexture* Depth;
+        public HeldTexture* Depth;   // held for this frame's callbacks only
         public Vector3 Eye, Right, Up, Forward, Direction;
         public Vector4 Proj, DepthTerms;
     }
@@ -158,7 +157,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
     {
         public Pipeline* Pipeline;
         public Staging* Staging;
-        public KernelTexture* Depth;
+        public HeldTexture* Depth;
         public nint BedTexture;
         public int Tile, Resolve;
         public ResolveConstants Constants;
@@ -364,7 +363,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
         var p = (float*)&s->Camera->ProjectionMatrix2;
         shot = new SkyShot
         {
-            Depth = s->Depth, Eye = s->Centre, Right = s->Right, Up = s->Up, Forward = s->Forward,
+            Depth = GameTextures.Hold(s->Depth), Eye = s->Centre, Right = s->Right, Up = s->Up, Forward = s->Forward,
             Direction = skyDirection,
             Proj = new Vector4(p[0], p[5], p[12], p[13]), DepthTerms = s->DepthTerms,
         };
@@ -387,7 +386,7 @@ internal sealed unsafe class TopDownCapture : IDisposable
             {
                 var p = (float*)&s->Camera->ProjectionMatrix2;
                 int tx = lastBedTile % Tiles, tz = lastBedTile / Tiles;
-                arg.Depth = s->Depth;
+                arg.Depth = GameTextures.Hold(s->Depth);
                 arg.Tile = lastBedTile;
                 arg.Resolve = slot;
                 arg.Constants = new ResolveConstants

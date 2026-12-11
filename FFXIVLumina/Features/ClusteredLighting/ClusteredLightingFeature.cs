@@ -9,7 +9,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.ClusteredLighting;
 
@@ -83,7 +82,7 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
     private struct Work
     {
         public Pipeline* Pipeline;
-        public KernelTexture* Normal, Depth, Target;
+        public HeldTexture* Normal, Depth, Target;
         public nint MaskSrv, MaskUav;
         public nint GridSrv, GridUav;
         public DiffuseCopies Copies;
@@ -319,18 +318,14 @@ internal sealed unsafe class ClusteredLightingFeature : Feature
             ? "could not record clustered lighting" : grid ? "cluster grid overlay" : "clustered opaque diffuse";
     }
 
-    private static bool SameSize(KernelTexture* a, KernelTexture* b) =>
+    private static bool SameSize(HeldTexture* a, HeldTexture* b) =>
         a->AllocatedWidth == b->AllocatedWidth && a->AllocatedHeight == b->AllocatedHeight;
     private static bool UsesStockDiffuse(int view) => view is ClusteredView or ReferenceView;
-    private static bool ReadyTarget(KernelTexture* t, uint width, uint height, TextureFormat format) =>
+    private static bool ReadyTarget(HeldTexture* t, uint width, uint height, TextureFormat format) =>
         Rtv(t) != 0 && width <= t->AllocatedWidth && height <= t->AllocatedHeight
         && t->TextureFormat == format;
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
-    private static nint Rtv(KernelTexture* t)
-    {
-        var views = t == null ? null : (nint*)t->MipRenderTargets;
-        return views == null ? 0 : views[0];
-    }
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Rtv(HeldTexture* t) => t == null ? 0 : (nint)t->RenderTargetView;
 
     [UnmanagedCallersOnly]
     private static void CaptureDiffuse(void* arg)
