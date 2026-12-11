@@ -404,7 +404,8 @@ internal sealed unsafe class MotionBlurFeature : Feature
         {
             ClipToPrev0 = Column(m, 0), ClipToPrev1 = Column(m, 1), ClipToPrev2 = Column(m, 2), ClipToPrev3 = Column(m, 3),
             InvProjZ = Column(invProj, 2), InvProjW = Column(invProj, 3),
-            Jitter = new Vector4((jitter.X - prevJitter.X) * 0.5f, (jitter.Y - prevJitter.Y) * -0.5f, 0, 0),
+            Jitter = new Vector4((jitter.X - prevJitter.X) * 0.5f, (jitter.Y - prevJitter.Y) * -0.5f,
+                jitter.X * 0.5f, jitter.Y * -0.5f),
             Width = displayW, Height = displayH, Mode = (uint)Mode,
             TilesX = tilesX, TilesY = tilesY,
             RenderWidth = renderW, RenderHeight = renderH,
