@@ -34,6 +34,9 @@ internal unsafe struct HeldTexture
     public uint ActualWidth, ActualHeight, AllocatedWidth, AllocatedHeight;
     public TextureFormat TextureFormat;
 
+    /// <summary>False for the swap chain's back buffer: copied, not held (see <see cref="GameTextures"/>).</summary>
+    public bool Referenced;
+
     /// <summary>True when <paramref name="held"/> was taken from <paramref name="texture"/> (both may be null).</summary>
     public static bool Is(HeldTexture* held, KernelTexture* texture) =>
         held == null ? texture == null : held->Kernel == (nint)texture;
@@ -55,8 +58,8 @@ internal unsafe struct HeldTexture
 /// <item>At the next frame the frame's copies go to <see cref="GpuRetirement"/>, which releases them on the main
 /// thread once the render thread is done with that frame (four frames and half a second). The release does not
 /// depend on the callback running, so a skipped or faulted callback releases what it held too.</item>
-/// <item>The swap chain's back buffer is never held: DXGI refuses to resize a swap chain while anyone holds its
-/// buffers.</item>
+/// <item>The swap chain's back buffer is copied but never held: DXGI refuses to resize a swap chain while anyone holds
+/// its buffers. With DLSS the game composites into the back buffer (RTM UiComposite), so it is still handed out.</item>
 /// </list>
 /// </remarks>
 internal static unsafe class GameTextures
@@ -89,7 +92,8 @@ internal static unsafe class GameTextures
     }
 
     /// <summary>The texture as it is now, held for this frame's callbacks; null if <paramref name="texture"/> is null,
-    /// is the swap chain's back buffer, or this frame already holds 512 textures, and before the first frame.</summary>
+    /// or this frame already holds 512 textures, and before the first frame. The swap chain's back buffer comes copied
+    /// without a reference.</summary>
     /// <exception cref="InvalidOperationException">Called off the main thread.</exception>
     public static HeldTexture* Hold(KernelTexture* texture)
     {
@@ -110,8 +114,7 @@ internal static unsafe class GameTextures
                     return e;
             }
         }
-        if (IsBackBuffer(texture))
-            return null;
+        var referenced = !IsBackBuffer(texture);
         var held = Allocate();
         if (held == null)
             return null;
@@ -127,7 +130,10 @@ internal static unsafe class GameTextures
             AllocatedWidth = texture->AllocatedWidth,
             AllocatedHeight = texture->AllocatedHeight,
             TextureFormat = texture->TextureFormat,
+            Referenced = referenced,
         };
+        if (!referenced)
+            return held;
         D3DCompiler.AddRef((nint)held->D3D11Texture2D);
         D3DCompiler.AddRef((nint)held->D3D11ShaderResourceView);
         D3DCompiler.AddRef((nint)held->RenderTargetView);
@@ -173,6 +179,8 @@ internal static unsafe class GameTextures
         var entries = (HeldTexture*)(chunk + EntriesOffset);
         for (var i = 0; i < count; i++)
         {
+            if (!entries[i].Referenced)
+                continue;
             D3DCompiler.Release((nint)entries[i].RenderTargetView);
             D3DCompiler.Release((nint)entries[i].D3D11ShaderResourceView);
             D3DCompiler.Release((nint)entries[i].D3D11Texture2D);
