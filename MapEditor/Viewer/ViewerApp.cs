@@ -491,6 +491,7 @@ internal sealed unsafe partial class ViewerApp : IDisposable
     /// <summary>The next frame as PNG.</summary>
     public Task<byte[]> Capture(bool withPanel, int shrink = 1) => Invoke(() =>
     {
+        // A request made while another is pending waits for it; replacing it would leave the first caller waiting forever.
         if (capture != null)
             return capture.Task.ContinueWith(_ => Capture(withPanel, shrink), TaskScheduler.Default).Unwrap();
         captureWithPanel = withPanel;
