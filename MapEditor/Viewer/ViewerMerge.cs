@@ -146,15 +146,16 @@ internal sealed partial class ViewerApp
         var entry = Entry(sources[s]);
         if (shape != null && shape != "point" && shape != "keep")
             throw new ArgumentException("shape is 'point' or omitted (keep the kept light's shape)");
-        // Sources the previous merge marked as merged are no longer merged, whether it is undone or replaced.
+        // Sources the previous merge marked as merged are no longer merged, whether it is undone or replaced. Every
+        // change saves at once, so nothing is cleared until the new merge has been checked.
         var folded = Enumerable.Range(0, lights.Count)
             .Where(i => lights[i].MergedInto != null && entry.Edits != null
                         && (entry.Edits.ContainsKey(TypeKey(lights[i])) || entry.Edits.ContainsKey(PlacedKey(lights[i].Instance))))
             .Select(SourceOf).Distinct().Select(Entry).Where(e => e.MergedInto != null).ToList();
-        foreach (var other in folded)
-            review.SetMerged(other, null, "agent", "merge undone");
         if (mergeKeys.Length == 0)
         {
+            foreach (var other in folded)
+                review.SetMerged(other, null, "agent", "merge undone");
             review.SetEdits(entry, null, "agent", "undid the merge");
             ReloadLights();
             return "merge undone.";
@@ -180,6 +181,8 @@ internal sealed partial class ViewerApp
         };
         foreach (var i in merged)
             set[KeyOf(i)] = new() { Into = lights[keep].Instance.Key.ToString() };
+        foreach (var other in folded)
+            review.SetMerged(other, null, "agent", "merge replaced");
         var what = $"merged {merged.Count} light(s) into {keepKey}: energy x{factor:0.##}{(shape == "point" ? ", now a point light" : "")}";
         review.SetEdits(entry, set, "agent", what);
 
