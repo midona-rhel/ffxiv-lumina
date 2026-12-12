@@ -25,7 +25,21 @@ internal static class KernelOffsets
     public const int DrawStateVs = 0x20;
     public const int DrawStatePs = 0x28;
     public const int DrawStateGsBlock = 0x80;
+    // HS/DS block (0x14022D8A0 binds it when non-null; Draw/DrawIndexed then use topology table[cmd+4 + 8], 0x142150B80:
+    // a triangle list becomes a 3-control-point patch list): {HS kernel, DS kernel, HS CB list, DS CB list,
+    // HS resource list, DS resource list}, the lists laid out as the PS's (+0x70, +0x78) for the shader's descriptors.
     public const int DrawStateHsDsBlock = 0x88;
+    public const int HsDsBlockSize = 0x30;
+    public const int DrawStateIndexBuffer = 0x30;       // Kernel index buffer (IASetIndexBuffer)
+    // vertex declaration, vertex buffer count and array (0x14022BFC0 sets them with the VS's input layout), VS resources
+    public const int DrawStateVertexDeclaration = 0x38;
+    public const int DrawStateVertexBufferCount = 0x50;
+    public const int DrawStateVertexBuffers = 0x58;
+    public const int DrawStateVsResources = 0x68;
+    // DrawIndexed(Instanced) command: base vertex, start index, index count (per instance)
+    public const int DrawIndexedBaseVertex = 0x08;
+    public const int DrawIndexedStart = 0x14;
+    public const int DrawIndexedCount = 0x18;
     public const int DrawState = 0x10;
     public const int DrawIndexedState = 0x20;
     // PS constant-buffer snapshot list in the state block: one 16-byte {u64 src, u32 sizeVec4, u32 nameId} per entry of
@@ -47,6 +61,11 @@ internal static class KernelOffsets
     public const int ShaderConstantBufferCount = 0x40;
     public const int ShaderResources = 0x30;
     public const int ShaderResourceCount = 0x44;
+    // of the resources, the last this many are textures (SRV only) and the ones before them samplers only (0: every
+    // entry both); then the mask of the slots they use (slots bound before and not in it are cleared). Byte 0 of a CB
+    // or resource descriptor is its slot, the u32 at +4 an engine-wide name index. (0x14022F370, 0x14022EF70)
+    public const int ShaderTextureCount = 0x48;
+    public const int ShaderResourceSlotMask = 0x50;
     // Kernel::PixelShader (CS): size of the DXBC it was created from, and the ID3D11PixelShader the render thread binds.
     public const int PixelShaderDxbcSize = 0x58;
     public const int PixelShaderDirectXObject = 0x60;
@@ -172,6 +191,9 @@ internal static class KernelOffsets
 
     public static class Signatures
     {
+        // the render thread's frame: (renderer, the published main-view list {u32 key, u32 pad, cmd*}[], its count),
+        // called by the render loop after the main thread's PostTick (0x1402348A0)
+        public const string ExecuteFrame = "40 53 57 41 57 48 83 EC 30 48 8B 01 48 8B D9 48 89 6C 24 58";
         public const string RendererUtility = "48 8B 05 ?? ?? ?? ?? F3 0F 11 44 24 44 F3 0F 10 80 D4 8D 00 00";
         // mov rax, [ShadowManager]; test rax, rax; jz +4; mov byte [rax+0x60], … (the cascade "snap" flag)
         public const string ShadowManager = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 04 C6 40 60";

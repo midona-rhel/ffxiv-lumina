@@ -281,8 +281,8 @@ internal sealed unsafe class TessellationReplacer : IDisposable
             var dsCode = D3DCompiler.Compile(source, path, "DSMain", "ds_5_0", defines, out var dsMessages);
             if (hsCode == null || dsCode == null)
                 return new Built(0, 0, key, hsCode == null ? $"HSMain: {hsMessages}" : $"DSMain: {dsMessages}");
-            var hs = D3D11.CreateShader(dev, OceanResources.CreateHullShaderIndex, hsCode, out var hr);
-            var ds = hs == 0 ? 0 : D3D11.CreateShader(dev, OceanResources.CreateDomainShaderIndex, dsCode, out hr);
+            var hs = D3D11.CreateShader(dev, D3D11.CreateHullShaderIndex, hsCode, out var hr);
+            var ds = hs == 0 ? 0 : D3D11.CreateShader(dev, D3D11.CreateDomainShaderIndex, dsCode, out hr);
             if (hs == 0 || ds == 0)
             {
                 D3DCompiler.Release(hs);

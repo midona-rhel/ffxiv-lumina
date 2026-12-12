@@ -192,6 +192,8 @@ internal static unsafe class D3D11
 
     public const int CreateVertexShaderIndex = 12;
     public const int CreatePixelShaderIndex = 15;
+    public const int CreateHullShaderIndex = 16;
+    public const int CreateDomainShaderIndex = 17;
     public const int CreateComputeShaderIndex = 18;
 
     public static nint CreateBlendState(nint device, in BlendDesc desc, out int hr)

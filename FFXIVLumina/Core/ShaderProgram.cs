@@ -209,6 +209,12 @@ internal sealed class ShaderBuilder(nint device, string source, string path, IRe
     public nint Pixel(string entry, params (string Name, string Value)[] extra) =>
         Shader(entry, "ps_5_0", D3D11.CreatePixelShaderIndex, extra);
 
+    public nint Hull(string entry, params (string Name, string Value)[] extra) =>
+        Shader(entry, "hs_5_0", D3D11.CreateHullShaderIndex, extra);
+
+    public nint Domain(string entry, params (string Name, string Value)[] extra) =>
+        Shader(entry, "ds_5_0", D3D11.CreateDomainShaderIndex, extra);
+
     public nint Blend(in D3D11.BlendDesc desc) =>
         Gpu.Check(D3D11.CreateBlendState(device, desc, out var hr), hr, "CreateBlendState");
 

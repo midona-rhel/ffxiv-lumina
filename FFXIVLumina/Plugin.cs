@@ -68,6 +68,7 @@ public sealed partial class Plugin : IDalamudPlugin
             features.Add(new Features.Wetness.WetnessFeature());
             features.Add(new Features.Hair.HairFeature());
             features.Add(new Features.SkyReflect.SkyReflectFeature());
+            features.Add(new Features.Parallax.ParallaxFeature());
             window = new LuminaWindow(features, Log);
             renderHook = new RenderHook(Interop, Log);
             renderHook.MainViewRecorders += features.Profiler.Record;   // first: opens the frame the features' passes are timed in

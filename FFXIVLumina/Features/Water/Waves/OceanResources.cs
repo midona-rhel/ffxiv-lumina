@@ -18,8 +18,6 @@ internal static unsafe class OceanResources
     private const uint BindShaderResource = 0x8, BindRenderTarget = 0x20, BindUnorderedAccess = 0x80;
     private const uint MiscGenerateMips = 0x1;
 
-    public const int CreateHullShaderIndex = 16, CreateDomainShaderIndex = 17;
-
     [StructLayout(LayoutKind.Sequential)]
     private struct Texture2DDesc
     {
