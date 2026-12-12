@@ -57,7 +57,7 @@ int lp_sites_apply(LpSite* sites, int n);
 int lp_sites_revert(LpSite* sites, int n);
 
 // Builds machine code into a buffer.
-typedef struct LpAsm { uint8_t* p; uint8_t* at; } LpAsm;
+typedef struct LpAsm { uint8_t* at; } LpAsm;
 void lp_emit(LpAsm* a, const char* hex);           // "48 81 EC B8 00 00 00"
 void lp_emit_u32(LpAsm* a, uint32_t v);
 void lp_emit_u64(LpAsm* a, uint64_t v);

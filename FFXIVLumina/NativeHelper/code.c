@@ -102,23 +102,30 @@ typedef struct ThreadState
     ULONG switches, state, wait_reason;
 } ThreadState;
 #define STATE_WAITING 5
+#define WAIT_FREE_PAGE 1
 #define WAIT_PAGE_IN 2
 #define WAIT_SUSPENDED 5
+#define WAIT_WR_FREE_PAGE 8
 #define WAIT_WR_PAGE_IN 9
+#define STATUS_NO_MORE_ENTRIES ((LONG)0x8000001AL)
 
 // A suspended thread stops only once it is back in user mode. One that waits in the kernel stays there until it is
 // resumed and cannot run any code of the process before then, and the place it returns to is the system call it made,
 // never the game's code; graphics driver threads often wait like this for seconds. A page fault is the exception: the
 // thread returns to the faulting instruction, which may be one being changed. So a suspended thread is outside the
 // changed bytes if it waits in the kernel for anything but a page; once it has stopped, its instruction pointer
-// decides. One that is neither within STOP_WAIT_MS fails the attempt (all threads run again) and the write is
-// retried, for at most WRITE_WAIT_MS.
+// decides. If every thread is not one or the other within STOP_WAIT_MS, the attempt fails (all threads run again) and
+// the write is retried, for at most WRITE_WAIT_MS.
 #define STOP_WAIT_MS 50
 #define WRITE_WAIT_MS 100
 
-static BOOL suspended_outside(QueryThreadFn query, HANDLE thread, const LpSite* sites, int n)
+static int waits_for_page(ULONG reason)
 {
-    ULONGLONG start = GetTickCount64();
+    return reason == WAIT_FREE_PAGE || reason == WAIT_PAGE_IN || reason == WAIT_WR_FREE_PAGE || reason == WAIT_WR_PAGE_IN;
+}
+
+static BOOL suspended_outside(QueryThreadFn query, HANDLE thread, const LpSite* sites, int n, ULONGLONG deadline)
+{
     do
     {
         ThreadState t;
@@ -135,11 +142,11 @@ static BOOL suspended_outside(QueryThreadFn query, HANDLE thread, const LpSite* 
                         return FALSE;
                 return TRUE;
             }
-            if (t.wait_reason != WAIT_PAGE_IN && t.wait_reason != WAIT_WR_PAGE_IN)
+            if (!waits_for_page(t.wait_reason))
                 return TRUE;
         }
-        YieldProcessor();
-    } while (GetTickCount64() - start < STOP_WAIT_MS);
+        SwitchToThread();
+    } while (GetTickCount64() < deadline);
     return FALSE;
 }
 
@@ -160,10 +167,17 @@ static BOOL stop_outside(Quiet* q, const LpSite* sites, int n)
     q->count = 0;
     DWORD self = GetCurrentThreadId();
     BOOL clear = TRUE;
+    ULONGLONG deadline = GetTickCount64() + STOP_WAIT_MS;
     HANDLE h = NULL, next;
-    while (clear && next_thread(GetCurrentProcess(), h, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
-                                | THREAD_QUERY_INFORMATION, 0, 0, &next) >= 0)
+    while (clear)
     {
+        LONG status = next_thread(GetCurrentProcess(), h, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
+                                      | THREAD_QUERY_INFORMATION, 0, 0, &next);
+        if (status < 0)
+        {
+            clear = status == STATUS_NO_MORE_ENTRIES;   // any other failure may have left threads unwalked
+            break;
+        }
         // the previous handle is kept while the thread it names is stopped, closed otherwise
         if (h && (q->count == 0 || q->threads[q->count - 1] != h))
             CloseHandle(h);
@@ -177,13 +191,25 @@ static BOOL stop_outside(Quiet* q, const LpSite* sites, int n)
             continue;
         }
         q->threads[q->count++] = h;
-        clear = suspended_outside(query, h, sites, n);
+        clear = suspended_outside(query, h, sites, n, deadline);
     }
     if (h && (q->count == 0 || q->threads[q->count - 1] != h))
         CloseHandle(h);
     if (!clear)
         resume_all(q);
     return clear;
+}
+
+// Whether every site holds its original or patched bytes: no other tool has changed one.
+static int held_by_us(const LpSite* sites, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        uint64_t now = *(volatile uint64_t*)sites[i].word;
+        if (now != sites[i].original && now != sites[i].patched)
+            return 0;
+    }
+    return 1;
 }
 
 // Writes every site's patched bytes (on) or original bytes, all under one stop of the other threads: every site or,
@@ -196,9 +222,11 @@ static int write_sites(LpSite* sites, int n, int on)
     if (n > 8)
         return LP_ERR_STATE;
     AcquireSRWLockExclusive(&lock);   // also keeps two writes to one page from setting its protection under each other
-    int result = LP_OK, protected_ = 0;
+    int result = held_by_us(sites, n) ? LP_OK : LP_ERR_STATE, protected_ = 0;
     while (result == LP_OK && protected_ < n)
-        if (!VirtualProtect(sites[protected_].word, 8, PAGE_EXECUTE_READWRITE, &old[protected_++]))
+        if (VirtualProtect(sites[protected_].word, 8, PAGE_EXECUTE_READWRITE, &old[protected_]))
+            protected_++;
+        else
             result = LP_ERR_STATE;
     if (result == LP_OK)
     {
@@ -208,13 +236,7 @@ static int write_sites(LpSite* sites, int n, int on)
         {
             if (stop_outside(&q, sites, n))
             {
-                result = LP_OK;
-                for (int i = 0; i < n; i++)
-                {
-                    uint64_t now = *(volatile uint64_t*)sites[i].word;
-                    if (now != sites[i].original && now != sites[i].patched)
-                        result = LP_ERR_STATE;
-                }
+                result = held_by_us(sites, n) ? LP_OK : LP_ERR_STATE;   // again: it may have changed since
                 for (int i = 0; i < n && result == LP_OK; i++)
                 {
                     *(volatile uint64_t*)sites[i].word = on ? sites[i].patched : sites[i].original;   // one store

@@ -24,12 +24,13 @@ internal sealed unsafe class EngineFeature : Feature
         public required string Label { get; init; }
         public required string Tooltip { get; init; }
         public required string[] Counters { get; init; } // what lp_<Name>_stats writes
-        public Func<string?>? Install { get; init; }     // when lp_<Name>_install needs more than the game's address
+        public Func<int>? Install { get; init; }         // when lp_<Name>_install needs more than the game's address
         public bool Wanted = true;
         public NativeHelper.Controls Controls;
         public bool Active;
         public bool Removing;                            // switched off, but not all of it is back yet
         public string? Error;
+        public bool Retry;                               // the install failed only because the game was busy
     }
 
     private readonly List<Patch> patches =
@@ -108,7 +109,7 @@ internal sealed unsafe class EngineFeature : Feature
         var wanted = patches.Where(p => p.Wanted).ToList();
         foreach (var p in wanted)
             Apply(p);
-        return wanted.Count > 0 && wanted.All(p => !p.Active)
+        return wanted.Count > 0 && wanted.All(p => !p.Active && !p.Retry)
             ? string.Join("; ", wanted.Select(p => $"{p.Name}: {p.Error}"))
             : null;
     }
@@ -119,8 +120,7 @@ internal sealed unsafe class EngineFeature : Feature
             Remove(p);
     }
 
-    // Once a second: a removal the game was too busy for, and a wanted patch that could not start (the game not
-    // ready yet, or busy), are tried again.
+    // Once a second: a removal or install the game was too busy for is tried again.
     private long nextRetry;
 
     public override void Update()
@@ -134,7 +134,7 @@ internal sealed unsafe class EngineFeature : Feature
                 p.Controls.Tick();
             else if (retry && p.Removing)
                 Remove(p);
-            else if (retry && Enabled && p.Wanted)
+            else if (retry && Enabled && p.Wanted && p.Retry)
                 Apply(p);
         }
     }
@@ -145,10 +145,12 @@ internal sealed unsafe class EngineFeature : Feature
             return;
         p.Controls = new NativeHelper.Controls(p.Name);
         p.Controls.SetVerify(verify);
-        var error = p.Install != null ? p.Install() : NativeHelper.Describe(p.Controls.Install());
+        var result = p.Install != null ? p.Install() : p.Controls.Install();
+        var error = NativeHelper.Describe(result);
         if (error != null && error != p.Error)
             Log.Warning($"{Id}: {p.Name} not applied: {error}");
         p.Error = error;
+        p.Retry = result == NativeHelper.Busy;
         p.Active = error == null;
         p.Removing &= !p.Active;
     }
@@ -168,13 +170,25 @@ internal sealed unsafe class EngineFeature : Feature
         p.Removing = result == NativeHelper.Busy;
     }
 
-    private static string? InstallMemory()
+    private static int InstallMemory()
     {
         var manager = AllocatorManager.Instance();
         if (manager == null || manager->TempAllocator == null || manager->CommonAllocator == null)
-            return "not ready";
+            return NativeHelper.Busy;   // not made yet
         var install = (delegate* unmanaged<byte*, byte*, int>)NativeHelper.Export("lp_memory_install");
-        return NativeHelper.Describe(install((byte*)manager->TempAllocator, (byte*)manager->CommonAllocator));
+        return install((byte*)manager->TempAllocator, (byte*)manager->CommonAllocator);
+    }
+
+    // On unload there is no later frame to try again in, so a busy removal is tried a few more times now: a change left
+    // in place stays until the game restarts.
+    public override void Dispose()
+    {
+        for (var i = 0; i < 10 && patches.Any(p => p.Removing); i++)
+            foreach (var p in patches)
+                if (p.Removing)
+                    Remove(p);
+        foreach (var p in patches.Where(p => p.Removing))
+            Log.Error($"{Id}: {p.Name} is still in the game until it restarts");
     }
 
     public override string Status => !Enabled

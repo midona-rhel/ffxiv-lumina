@@ -455,7 +455,7 @@ static int prepare(uint8_t* game)
     uint8_t* page = lp_stub_page(load);
     if (!page)
         return LP_ERR_MEMORY;
-    LpAsm a = { page, page };
+    LpAsm a = { page };
     uint8_t* slot = page + 0x800;   // the stubs' addresses for the redirected calls
     int result = prepare_walk(&sites[0], load, 0x10, &a);
     if (result == LP_OK)

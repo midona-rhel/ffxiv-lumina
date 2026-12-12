@@ -1,7 +1,8 @@
 // Memory for staging copies, outside the game's allocator and its locks: each thread takes them from its own chunk of a
 // reserved range by moving a pointer, and a free only marks the block. A chunk is reused two frames after its last
 // block is freed, so a late write into a freed copy lands in memory no one else holds yet. A second free of a block
-// does nothing. Blocks are recognised by address, so any free, size query or reallocation of one comes here.
+// before its chunk is reused does nothing. Blocks are recognised by address, so any free, size query or reallocation
+// of one comes here.
 #include "lumina_native.h"
 
 #define ARENA_BYTES (1024ull << 20)

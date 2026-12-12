@@ -386,6 +386,7 @@ static void __fastcall our_cleanup(uint8_t* self)
             unlock(c);
         }
         ReleaseSRWLockShared(&caches_lock);
+        spinning = 0;        // its locks go with it
         state = STATE_OFF;   // the allocator is gone with this call: nothing to put back
     }
     ((CleanupFn)game_vtable[SLOT_CLEANUP])(self);
@@ -457,7 +458,8 @@ static void switch_off(void)
     }
 }
 
-// The game's table goes back once no arena block is out: their frees must find the arena.
+// The game's table goes back once no arena block is out: their frees must find the arena. Once leaving, the count only
+// falls (no new arena blocks, and no install until off), so a count of 0 stays 0.
 static void leave_if_done(void)
 {
     if (arena_outstanding() == 0 && InterlockedCompareExchange(&state, STATE_OFF, STATE_LEAVING) == STATE_LEAVING)
@@ -468,12 +470,13 @@ static void leave_if_done(void)
 // (another tool that replaced it is left alone).
 LP_API int lp_memory_install(uint8_t* allocator, uint8_t* sibling)
 {
-    LONG was = InterlockedCompareExchange(&state, STATE_ON, STATE_LEAVING);
-    if (was != STATE_OFF)
+    if (state == STATE_LEAVING)
+        return LP_ERR_BUSY;   // until the last arena block is back
+    if (state == STATE_ON)
     {
         if (allocator != object)
             return LP_ERR_STATE;
-        switch_on();   // still in place from before
+        switch_on();   // still in place from a reload of the same build
         return LP_OK;
     }
     void** vtable = *(void***)sibling;

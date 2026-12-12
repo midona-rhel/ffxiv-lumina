@@ -122,11 +122,12 @@ LP_API int lp_pacing_install(uint8_t* game)
         timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!timer)
             timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
-        // the stub: pace() with rcx kept, then the five bytes the jump replaces, and back after them
+        // the stub: pace() with rcx (the present's only argument) kept, then the five bytes the jump replaces, and back
+        // after them
         uint8_t* page = lp_stub_page(entry);
         if (!page)
             return LP_ERR_MEMORY;
-        LpAsm a = {page, page};
+        LpAsm a = {page};
         lp_emit(&a, "51 48 83 EC 20 48 B8");
         lp_emit_u64(&a, (uint64_t)(uintptr_t)pace);
         lp_emit(&a, "FF D0 48 83 C4 20 59 4C 8B DC 53 57 E9");
