@@ -52,8 +52,6 @@ cbuffer SkyFrame : register(b0)
     float4 g_PreviousCaptureCentre;
     float4 g_ProbeUpdate; // x fade blend, y publish flag, z first-capture flag
     float4 g_DebugOptions;
-    row_major float4x4 g_RoofViewProjection;
-    float4 g_RoofDepthOptions; // x roof depth available, y reversed depth, z depth margin
 };
 
 float3 ToWorld(float3 v)
@@ -212,7 +210,6 @@ Texture2D<float4> tViewPosition : register(t1);
 Texture2D<uint> tProbes : register(t2);
 Texture2D<float> tCapture : register(t3);
 Texture2D<float> tBed : register(t4);
-Texture2D<float> tRoof : register(t5);
 
 void VSFull(uint vertex : SV_VertexID, out float4 position : SV_Position)
 {
@@ -220,36 +217,6 @@ void VSFull(uint vertex : SV_VertexID, out float4 position : SV_Position)
     position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
-float StandardRoofDepth(float z)
-{
-    return g_RoofDepthOptions.y != 0.0 ? 1.0 - z : z;
-}
-
-void RoofCoverage(float3 p, out float4 depths, out float4 covered)
-{
-    depths = 1.0;
-    covered = 0.0;
-    if (g_RoofDepthOptions.x == 0.0)
-        return;
-    float3 clip = mul(float4(p, 1), g_RoofViewProjection).xyz;
-    float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
-    if (any(uv <= 0.0) || any(uv >= 1.0) || clip.z <= 0.0 || clip.z >= 1.0)
-        return;
-    uint width, height;
-    tRoof.GetDimensions(width, height);
-    float2 texel = uv * float2(width, height) - 0.5;
-    int2 base = int2(floor(texel));
-    float2 f = frac(texel);
-    float margin = g_RoofDepthOptions.z;
-    float receiver = StandardRoofDepth(clip.z);
-    [unroll] for (int k = 0; k < 4; k++)
-    {
-        int2 offset = int2(k & 1, k >> 1);
-        float2 w = lerp(1.0 - f, f, float2(offset));
-        depths[k] = StandardRoofDepth(tRoof.Load(int3(clamp(base + offset, 0, int2(width, height) - 1), 0)));
-        covered[k] = w.x * w.y * smoothstep(margin, 3.0 * margin, receiver - depths[k]);
-    }
-}
 
 // Use the camera position for a smooth fade as the probe grid scrolls.
 float SkyVisibility(float3 p, float3 n)
@@ -270,9 +237,6 @@ float SkyVisibility(float3 p, float3 n)
     float4 c = 0;
     float wsum = 0;
     float blend = smoothstep(0.0, 1.0, g_ProbeUpdate.x);
-    float4 roofDepths, roofCoverage;
-    RoofCoverage(p, roofDepths, roofCoverage);
-    bool covered = any(roofCoverage > 0.0);
     [unroll] for (int k = 0; k < 27; k++)
     {
         int3 o = int3(k % 3, (k / 3) % 3, k / 9);
@@ -284,14 +248,6 @@ float SkyVisibility(float3 p, float3 n)
         float3 probe = (cell + 0.5) * CELL;
         float side = dot(probe - p, n);
         w *= lerp(0.02, 1.0, smoothstep(-0.5, 0.5, side));
-        if (covered)
-        {
-            // An open probe above the roof should contribute little to a surface underneath.
-            float probeDepth = StandardRoofDepth(mul(float4(probe, 1), g_RoofViewProjection).z);
-            float margin = g_RoofDepthOptions.z;
-            float acrossRoof = dot(roofCoverage, smoothstep(-margin, margin, roofDepths - probeDepth));
-            w *= lerp(1.0, 0.001, saturate(acrossRoof));
-        }
         float4 published = Unpack(tProbes.Load(int3(Atlas(cell, PUBLISHED), 0)),
                                   tProbes.Load(int3(Atlas(cell, PUBLISHED + 1), 0)));
         if (blend < 1.0)
