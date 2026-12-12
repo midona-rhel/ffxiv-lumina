@@ -36,7 +36,13 @@ internal sealed class FeatureManager : IDisposable
         HdrPost = new HdrPostPipeline(this, log);
         Plugin.GameConfig.SystemChanged += OnSystemConfigChanged;
         Plugin.ClientState.TerritoryChanged += OnTerritoryChanged;
+        Plugin.ClientState.Login += OnLogin;
+        Plugin.ClientState.Logout += OnLogout;
     }
+
+    private void OnLogin() => ApplyRunning();
+
+    private void OnLogout(int type, int code) => ApplyRunning();
 
     private static void OnTerritoryChanged(uint territory) => Native.ShcdShaders.Invalidate();
 
@@ -84,6 +90,10 @@ internal sealed class FeatureManager : IDisposable
     /// <summary>The master switch (saved): off, every feature is off and the game renders as vanilla.</summary>
     public bool LuminaOn => config.LuminaOn;
 
+    /// <summary>Features run: the master switch is on and a character is logged in. The title screen and character
+    /// select are drawn through the same main view, and get the game's own rendering.</summary>
+    public bool Running => config.LuminaOn && Plugin.ClientState.IsLoggedIn;
+
     public string? SelectedFeature
     {
         get => config.SelectedFeature;
@@ -102,6 +112,17 @@ internal sealed class FeatureManager : IDisposable
             return $"Lumina already {(on ? "on" : "off")}";
         config.LuminaOn = on;
         save();
+        ApplyRunning();
+        if (!on)
+            return "Lumina off: the game's own rendering";
+        return Running ? "Lumina on: " + string.Join(", ", features.Where(f => f.Enabled).Select(f => f.Id))
+                       : "Lumina on: starts when a character is logged in";
+    }
+
+    /// <summary>Switches the wanted features on, or every feature off, to match <see cref="Running"/>.</summary>
+    private void ApplyRunning()
+    {
+        var on = Running;
         var changed = false;
         foreach (var f in features)
         {
@@ -120,8 +141,6 @@ internal sealed class FeatureManager : IDisposable
         }
         if (changed)
             ShadersChanged();
-        return on ? "Lumina on: " + string.Join(", ", features.Where(f => f.Enabled).Select(f => f.Id))
-                  : "Lumina off: the game's own rendering";
     }
 
     /// <summary>FEATURE_&lt;ID&gt; 1/0 for every feature, and the texture slots.</summary>
@@ -157,7 +176,7 @@ internal sealed class FeatureManager : IDisposable
         if (dropped)
             save();
         foreach (var f in added)
-            if (config.LuminaOn && Wanted(f))
+            if (Running && Wanted(f))
                 TryEnable(f);
     }
 
@@ -477,8 +496,8 @@ internal sealed class FeatureManager : IDisposable
     {
         config.Enabled[f.Id] = on;
         save();
-        if (!config.LuminaOn)
-            return $"{f.Id} will be {(on ? "on" : "off")} when Lumina is switched on";
+        if (!Running)
+            return $"{f.Id} will be {(on ? "on" : "off")} when Lumina is on and a character is logged in";
         var was = f.Enabled;
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var result = f.SetEnabled(on);
@@ -528,7 +547,7 @@ internal sealed class FeatureManager : IDisposable
         Retirement.Collect(++Frame);
         DrainFaults();
         CheckDeviceLost();
-        if (config.LuminaOn && ++retryFrame >= RetryFrames)
+        if (Running && ++retryFrame >= RetryFrames)
         {
             retryFrame = 0;
             DateTime? stamp = null;
@@ -723,6 +742,8 @@ internal sealed class FeatureManager : IDisposable
     {
         Plugin.GameConfig.SystemChanged -= OnSystemConfigChanged;
         Plugin.ClientState.TerritoryChanged -= OnTerritoryChanged;
+        Plugin.ClientState.Login -= OnLogin;
+        Plugin.ClientState.Logout -= OnLogout;
         for (var i = features.Count - 1; i >= 0; i--)
         {
             try

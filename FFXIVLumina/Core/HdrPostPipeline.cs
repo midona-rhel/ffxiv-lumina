@@ -250,7 +250,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             }
         }
 
-        var wantDlssHdr = manager.LuminaOn && pipeline != null && dlssHooked;
+        var wantDlssHdr = manager.Running && pipeline != null && dlssHooked;
         if (wantDlssHdr != dlssHdrEnabled)
         {
             dlssHdrEnabled = wantDlssHdr;
@@ -281,9 +281,9 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         postToneMapNopCount = 0;
         Array.Clear(stageE);
 
-        if (!manager.LuminaOn || pipeline == null)
+        if (!manager.Running || pipeline == null)
         {
-            SetStatus(!manager.LuminaOn ? "off (master switch)" : "compiling shaders");
+            SetStatus(!manager.LuminaOn ? "off (master switch)" : !manager.Running ? "off (not logged in)" : "compiling shaders");
             return;
         }
 
