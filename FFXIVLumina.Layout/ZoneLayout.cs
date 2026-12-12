@@ -108,6 +108,18 @@ public sealed class ZoneLayout
     public List<PlacedInstance> Instances { get; } = new();
     public List<string> Problems { get; } = new();
     public int Duplicates { get; private set; }
+    /// <summary>The level's light clipping boxes (.lcb). Each limits where one light reaches, in the light's own space.</summary>
+    public Dictionary<(uint Key, uint Member), (Vector3 Min, Vector3 Max)> LightClips { get; } = new();
+    public string LightClipPath { get; private set; } = "";
+
+    /// <summary>A light's clipping box: top-level lights by (own id, 0), lights in a shared group by (top-level key,
+    /// own id). Null when the level has none for it; deeper lights are not matched yet.</summary>
+    public (Vector3 Min, Vector3 Max)? LightClip(PlacedInstance light) => light.Depth switch
+    {
+        0 => LightClips.TryGetValue((light.FileId, 0), out var a) ? a : null,
+        1 => LightClips.TryGetValue((light.Key.InstanceKey, light.FileId), out var b) ? b : null,
+        _ => null,
+    };
 
     private readonly HashSet<ulong> keys = new();
     private readonly Dictionary<string, LayoutFile?> files = new(StringComparer.Ordinal);
@@ -140,6 +152,10 @@ public sealed class ZoneLayout
         var embeddedCount = lvb.I32(scene + 0x04);
         for (var i = 0; i < embeddedCount; i++)
             zone.AddLayerGroup(gd, lvb, scene + embedded + i * 0x10, level);
+        var general = scene + lvb.I32(scene + 0x08);
+        zone.LightClipPath = lvb.Str(general + lvb.I32(general + 0x34));
+        if (zone.LightClipPath.Length > 0)
+            zone.ReadLightClips(gd);
         var resources = lvb.I32(scene + 0x14);
         var resourceCount = lvb.I32(scene + 0x18);
         for (var i = 0; i < resourceCount; i++)
@@ -155,6 +171,25 @@ public sealed class ZoneLayout
             zone.AddLayerGroup(gd, lgb, group, path);
         }
         return zone;
+    }
+
+    private void ReadLightClips(GameData gd)
+    {
+        var data = gd.GetFile(LightClipPath)?.Data;
+        if (data == null || data.Length < 0x20 || BitConverter.ToUInt32(data, 0) != 0x3142434C || BitConverter.ToUInt32(data, 0x0C) != 0x3143434C)
+        {
+            Problems.Add($"cannot read {LightClipPath}");
+            return;
+        }
+        var block = 0x0C;
+        var entries = block + 0x08 + BitConverter.ToInt32(data, block + 0x0C);
+        var count = BitConverter.ToInt32(data, block + 0x10);
+        for (var i = 0; i < count && entries + (i + 1) * 0x20 <= data.Length; i++)
+        {
+            var e = entries + i * 0x20;
+            Vector3 V(int o) => new(BitConverter.ToSingle(data, o), BitConverter.ToSingle(data, o + 4), BitConverter.ToSingle(data, o + 8));
+            LightClips[(BitConverter.ToUInt32(data, e), BitConverter.ToUInt32(data, e + 4))] = (V(e + 8), V(e + 0x14));
+        }
     }
 
     /// <summary>The key this territory's layer filters test against. Entry layout from FFXIVClientStructs (FileSceneFilter).</summary>

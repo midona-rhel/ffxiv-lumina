@@ -1,9 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-	<!-- The map editor: reads a zone from the game's files without the game running. -->
+	<!-- The map editor: reads a zone from the game's files without the game running, and shows it in a window. -->
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net10.0-windows</TargetFramework>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<Platforms>x64</Platforms>
+		<PlatformTarget>x64</PlatformTarget>
 		<Nullable>enable</Nullable>
 		<LangVersion>preview</LangVersion>
 		<RootNamespace>FFXIVLumina.MapEditor</RootNamespace>
@@ -12,6 +15,16 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\FFXIVLumina.Layout\FFXIVLumina.Layout.csproj" />
+		<PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+		<PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
+		<PackageReference Include="Hexa.NET.ImGui" Version="2.2.9" />
+		<PackageReference Include="Hexa.NET.ImGui.Backends" Version="1.0.18" />
+		<PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
+		<FrameworkReference Include="Microsoft.AspNetCore.App" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<None Update="Viewer\Viewer.hlsl" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
 </Project>
