@@ -12,6 +12,8 @@ namespace FFXIVLumina.MapEditor;
 
 /// <summary>
 /// <c>LuminaMapEditor lights &lt;territory&gt;</c> lists every light of a zone with its key, placement and fixture.
+/// <c>LuminaMapEditor view &lt;territory&gt;</c> shows the zone lit by its lights in a window, with an MCP server on
+/// http://127.0.0.1:47821/mcp so the view can be driven by scripts (<c>--port</c> changes the port).
 /// <c>--all</c> also lists lights on layers that are off; <c>--game &lt;folder&gt;</c> overrides XIVLauncher's game folder.
 /// </summary>
 internal static class Program
@@ -21,19 +23,22 @@ internal static class Program
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
         var rest = new List<string>();
         string? game = null;
+        var port = 47821;
         var all = false;
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i] == "--game" && i + 1 < args.Length)
                 game = args[++i];
+            else if (args[i] == "--port" && i + 1 < args.Length)
+                port = int.Parse(args[++i]);
             else if (args[i] == "--all")
                 all = true;
             else
                 rest.Add(args[i]);
         }
-        if (rest.Count < 2 || !uint.TryParse(rest[1], out var territory) || rest[0] != "lights")
+        if (rest.Count < 2 || !uint.TryParse(rest[1], out var territory) || rest[0] is not ("lights" or "view"))
         {
-            Console.Error.WriteLine("usage: LuminaMapEditor lights <territory> [--all] [--game <folder>]");
+            Console.Error.WriteLine("usage: LuminaMapEditor lights|view <territory> [--all] [--port <mcp port>] [--game <folder>]");
             return 2;
         }
         game ??= LauncherGamePath();
@@ -43,6 +48,15 @@ internal static class Program
             return 2;
         }
         var gd = new GameData(Path.Combine(game, "game", "sqpack"));
+        if (rest[0] == "view")
+        {
+            using var viewer = new Viewer.ViewerApp(gd);
+            var web = Viewer.EditorTools.Start(viewer, port);
+            Console.WriteLine($"MCP server: http://127.0.0.1:{port}/mcp");
+            viewer.Run(territory);
+            web.StopAsync().Wait(2000);
+            return 0;
+        }
         var zone = ZoneLayout.Load(gd, territory);
         return Lights(zone, all);
     }
