@@ -50,32 +50,13 @@ internal static unsafe class BgObjects
         var list = new List<(float Dist, object Row)>();
         var counts = new Dictionary<string, int>();
         var visited = 0;
-        Walk((Object*)world, 0, ref visited, centre, radius, near, list, counts);
+        Visit((Object*)world, 0, ref visited, bg => Add((byte*)bg, centre, radius, near, list, counts));
         list.Sort((a, b) => a.Dist.CompareTo(b.Dist));
         var rows = new List<object>();
         foreach (var (_, row) in list)
             rows.Add(row);
         var fwd = CameraForward() ?? default;
         return new { centre = $"{centre.X:0.0} {centre.Y:0.0} {centre.Z:0.0}", forward = $"{fwd.X:0.00} {fwd.Y:0.00} {fwd.Z:0.00}", radius, near, visited, rejectedBy = counts, objects = rows };
-    }
-
-    private static void Walk(Object* parent, int depth, ref int visited, Vector3 centre, float radius, float near,
-                             List<(float, object)> list, Dictionary<string, int> counts)
-    {
-        var first = parent->ChildObject;
-        if (first == null || depth > 8)
-            return;
-        var o = first;
-        do
-        {
-            if (++visited > MaxNodes)
-                return;
-            if (o->GetObjectType() == ObjectType.BgObject)
-                Add((byte*)o, centre, radius, near, list, counts);
-            Walk(o, depth + 1, ref visited, centre, radius, near, list, counts);
-            o = o->NextSiblingObject;
-        }
-        while (o != null && o != first);
     }
 
     private static int CullType(byte* entry)
@@ -118,5 +99,61 @@ internal static unsafe class BgObjects
             flags88 = $"0x{o->Flags:X2}",
             verdict = key,
         }));
+    }
+
+    private static readonly HashSet<nint> hidden = [];
+
+    /// <summary>Hides (or shows again) the BG objects whose model file name contains <paramref name="match"/>, through
+    /// the game's own visibility flag, so they leave every view (main, shadows, captures). Showing again only touches
+    /// objects this hid and still finds in the live scene, so a zone change never leaves a stale pointer written.
+    /// For profiling what those objects cost. Main thread.</summary>
+    public static object Hide(string match, bool hide)
+    {
+        var world = World.Instance();
+        if (world == null)
+            return new { error = "no scene world" };
+        var changed = 0;
+        var visited = 0;
+        Visit((Object*)world, 0, ref visited, bg =>
+        {
+            var o = (BgObject*)bg;
+            if (hide)
+            {
+                var mdl = o->ModelResourceHandle;
+                var name = mdl == null ? "" : ((ResourceHandle*)mdl)->FileName.ToString();
+                if (o->DrawObject.IsVisible && name[(name.LastIndexOf('/') + 1)..].Contains(match, StringComparison.Ordinal))
+                {
+                    o->DrawObject.IsVisible = false;
+                    hidden.Add((nint)bg);
+                    changed++;
+                }
+            }
+            else if (hidden.Contains((nint)bg))
+            {
+                o->DrawObject.IsVisible = true;
+                changed++;
+            }
+        });
+        if (!hide)
+            hidden.Clear();
+        return new { hide, match, changed, hiddenNow = hidden.Count };
+    }
+
+    private static void Visit(Object* parent, int depth, ref int visited, Action<nint> bg)
+    {
+        var first = parent->ChildObject;
+        if (first == null || depth > 8)
+            return;
+        var o = first;
+        do
+        {
+            if (++visited > MaxNodes)
+                return;
+            if (o->GetObjectType() == ObjectType.BgObject)
+                bg((nint)o);
+            Visit(o, depth + 1, ref visited, bg);
+            o = o->NextSiblingObject;
+        }
+        while (o != null && o != first);
     }
 }

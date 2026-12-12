@@ -184,6 +184,13 @@ internal sealed class DebugBridge : IDisposable
         }
     });
 
+    private static unsafe string Peek(nint addr, int len)
+    {
+        var bytes = new byte[len];
+        fixed (byte* b = bytes)
+            return Native.ModuleInfo.TryRead(addr, len, b) ? Convert.ToHexString(bytes) : "";
+    }
+
     private static string Json(object value) => JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true });
 
     private static string? Get(List<(string Key, string Value)> query, string key) =>
@@ -214,6 +221,8 @@ internal sealed class DebugBridge : IDisposable
                         "/dump   (runs /lumina dump, waits for the files)",
                         "/screenshot?ui=0   (PNG of the game, saved to the output folder; ui=1 keeps plugin windows)",
                         "/bgobjects?radius=60&near=25   (BG objects around the camera: model, radius, scale, skeleton, moved flags, what the env cube's static filter does with each)",
+                        "/peek?addr=0x1234&len=256   (raw game memory as hex, at most 64 KiB; empty when unreadable)",
+                        "/hide?match=tre&on=1   (hide BG objects whose model file name contains match, in every view; on=0 shows them again; for profiling)",
                         "/alc   (leak check: 3 full GCs, then the loaded copies of this plugin's assembly; 1 when old ones unloaded; blocks the game for the GCs)",
                     },
                 });
@@ -389,6 +398,15 @@ internal sealed class DebugBridge : IDisposable
                         : Json(Diagnostics.BgObjects.Around(camera.Value, radius, near));
                 });
             }
+            case "/peek":
+            {
+                if (!nint.TryParse((Get(query, "addr") ?? "").Replace("0x", ""), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var addr))
+                    return Json(new { error = "addr= must be a hex address" });
+                var len = Math.Clamp(int.TryParse(Get(query, "len"), out var l) ? l : 256, 1, 0x10000);
+                return Json(new { addr = $"0x{addr:X}", hex = Peek(addr, len) });
+            }
+            case "/hide":
+                return await OnMain(() => Json(Diagnostics.BgObjects.Hide(Get(query, "match") is { Length: > 0 } m ? m : "tre", Get(query, "on") != "0")));
             default:
                 return Json(new { error = $"unknown route {path}; see /help" });
         }
