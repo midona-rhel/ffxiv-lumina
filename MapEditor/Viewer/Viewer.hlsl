@@ -35,6 +35,7 @@ struct MeshOut
     float4 Position : SV_Position;
     float3 Normal : NORMAL;
     float2 Uv : TEXCOORD0;
+    float3 World : TEXCOORD1;
 };
 
 MeshOut MeshVS(MeshIn i)
@@ -44,7 +45,43 @@ MeshOut MeshVS(MeshIn i)
     o.Position = mul(float4(world, 1.0), ViewProj);
     o.Normal = i.Normal.x * i.Row0 + i.Normal.y * i.Row1 + i.Normal.z * i.Row2;
     o.Uv = i.Uv;
+    o.World = world;
     return o;
+}
+
+// Depth seen from a light, without the light's own lamp. The leak check also needs the farthest surface the light reaches.
+
+cbuffer Probe : register(b2)
+{
+    float4 BoxMin[16];
+    float4 BoxMax[16];
+    uint BoxCount;      uint ProbeMode;     // 0: nearest surface; 1: only surfaces the light reaches (range, clip box, facing it)
+    float2 ProbePad;
+    float4 LightPosRange;
+    float4 LightRight;
+    float4 LightUp;
+    float4 LightForward;
+    float4 LightClipMin;    // w: 1 when the light has a clipping box
+    float4 LightClipMax;
+};
+
+void ProbePS(MeshOut i)
+{
+    float4 albedo = Albedo.Sample(Linear, i.Uv);
+    if (AlphaThreshold > 0.0)
+        clip(albedo.a - AlphaThreshold);
+    for (uint b = 0; b < BoxCount; b++)
+        if (all(i.World >= BoxMin[b].xyz) && all(i.World <= BoxMax[b].xyz))
+            discard;
+    if (ProbeMode == 1)
+    {
+        float3 d = i.World - LightPosRange.xyz;
+        if (length(d) > LightPosRange.w || dot(i.Normal, -d) <= 0.0)
+            discard;
+        float3 local = float3(dot(d, LightRight.xyz), dot(d, LightUp.xyz), dot(d, LightForward.xyz));
+        if (LightClipMin.w > 0.5 && (any(local < LightClipMin.xyz) || any(local > LightClipMax.xyz)))
+            discard;
+    }
 }
 
 struct GBufferOut

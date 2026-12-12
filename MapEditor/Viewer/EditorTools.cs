@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using System.ComponentModel;
 using System.Numerics;
 using System.Threading.Tasks;
@@ -62,6 +63,11 @@ internal sealed class EditorTools(ViewerApp app)
     public Task<string> CameraFocus(string key, float distance = 6f, float? yaw_deg = null, float? pitch_deg = null, bool solo = false) =>
         app.Invoke(() => app.FocusLight(key, distance, yaw_deg, pitch_deg, solo));
 
+    [McpServerTool(Name = "camera_auto"), Description("Select a light and put the camera where the view of it is open: on the side with the most "
+                                                       + "free space (in front of a wall lamp, not behind the wall), a little above, as far back as its range "
+                                                       + "suggests and the space allows. review_show already does this.")]
+    public Task<string> CameraAuto(string key) => app.Invoke(() => app.CameraAuto(key));
+
     [McpServerTool(Name = "view_set"), Description("Viewer settings; omitted values stay. sun/ambient are viewer-only fill light (0 = night). "
                                                     + "solo: a light key to draw alone, \"\" for all. clips: apply clipping boxes.")]
     public Task<string> ViewSet(float? sun = null, float? ambient = null, float? exposure = null, bool? lights = null, bool? markers = null,
@@ -70,12 +76,91 @@ internal sealed class EditorTools(ViewerApp app)
 
     [McpServerTool(Name = "screenshot"), Description("The current view as PNG. The selected light shows its range circles (cyan), "
                                                       + "clipping box and line segment (yellow) and lines to its fixture's meshes and effects (white).")]
-    public async Task<IEnumerable<ContentBlock>> Screenshot(bool panel = false)
+    public async Task<IEnumerable<ContentBlock>> Screenshot(bool panel = false, [Description("1 full size, 2 half, 3 a third")] int shrink = 1)
     {
-        var png = await app.Capture(panel);
+        var png = await app.Capture(panel, shrink);
         var camera = await app.Invoke(app.CameraText);
         return [ImageContentBlock.FromBytes(png, "image/png"), new TextContentBlock { Text = camera }];
     }
+
+    [McpServerTool(Name = "review_status"), Description("Review progress in the open zone: light sources, whose turn each is, how many are ok, moved, hidden.")]
+    public Task<string> ReviewStatus() => app.Invoke(app.ReviewStatus);
+
+    [McpServerTool(Name = "review_claim"), Description("Claim the next light source waiting for an agent (each agent gets a different one; a claim lasts "
+                                                        + "10 minutes or until your verdict). Returns its data, nearby meshes/effects, other lights nearby with "
+                                                        + "their sources, the thread, and ONE image of four views of it, its lights drawn alone: 1 best view, "
+                                                        + "2 and 3 from 90 degrees to either side, 4 close-up. Does not move the window's camera.")]
+    public async Task<IEnumerable<ContentBlock>> ReviewClaim([Description("Your name, e.g. agent-1")] string agent,
+                                                             [Description("false: simple sources (one light, one physical thing). true: sources for the "
+                                                                          + "second reviewer (several lights, a lamp that already carries a light, or handed on); "
+                                                                          + "adds a leak check.")] bool second = false)
+    {
+        var (text, png) = await app.Invoke(() => app.ReviewClaim(agent, second));
+        return png == null ? [new TextContentBlock { Text = text }] : [ImageContentBlock.FromBytes(png, "image/png"), new TextContentBlock { Text = text }];
+    }
+
+    [McpServerTool(Name = "review_views"), Description("The same four views of a source again (e.g. after review_move: the moved light, with a grey dot "
+                                                        + "where the layout had it), or of another copy of it. Does not move the window's camera.")]
+    public async Task<IEnumerable<ContentBlock>> ReviewViews(string source_key, int copy = 0)
+    {
+        var (text, png) = await app.Invoke(() => app.ReviewViews(source_key, copy));
+        return [ImageContentBlock.FromBytes(png, "image/png"), new TextContentBlock { Text = text }];
+    }
+
+    [McpServerTool(Name = "review_show"), Description("Show a light source by its source key, optionally another copy of it.")]
+    public Task<string> ReviewShow(string source_key, int copy = 0) => app.Invoke(() => app.ReviewShow(source_key, copy));
+
+    [McpServerTool(Name = "review_move"), Description("Move a source's lights, every copy: x/y/z metres; world=true: world axes (+Y up), applied in each "
+                                                       + "light's own frame so rotated copies move alike; world=false: the light's own right/up/forward. "
+                                                       + "relative=true adds to the current move, false replaces it; all zero with relative=false undoes it. "
+                                                       + "The editor draws the moved light and a grey dot where the layout had it. copy: the copy the offsets were measured on (default 0, the one review_claim describes).")]
+    public Task<string> ReviewMove(string source_key, float x, float y, float z, bool world = true, bool relative = true, int copy = 0) =>
+        app.Invoke(() => app.ReviewMove(source_key, copy, new Vector3(x, y, z), world, relative));
+
+    [McpServerTool(Name = "review_verdict"), Description("Settle a light source, with a note the user can read. ok: it sits on a physical source "
+                                                          + "(lamp, flame, brazier, crystal, lit window, glowing effect), after review_move if it was off it; done, "
+                                                          + "the user never sees it. hide: no physical source near it; done: normal mode keeps it out of atmosphere, "
+                                                          + "real-light mode turns it off. question: you are not sure; ask the user in the note. It goes to the "
+                                                          + "user's queue. To answer a user comment, give a new verdict or use review_comment.")]
+    public Task<string> ReviewVerdict(string source_key, string verdict, string note) =>
+        app.Invoke(() => app.ReviewVerdict(source_key, verdict, note));
+
+    [McpServerTool(Name = "review_merge"), Description("Second reviewer: fold several lights on ONE physical source into one. keep: the light key that stays; "
+                                                        + "merge: the light keys folded into it (no longer drawn; within 1.5 m of it; snap them onto the same glowing "
+                                                        + "part first if needed). The kept light carries the summed energy of all of them unless energy (a factor on its "
+                                                        + "own layout energy) is given; shape 'point' turns it into a point light. Lights of one source change in every "
+                                                        + "copy, lights of different sources only here. Returns a leak check. merge = [] undoes this source's merge.")]
+    public Task<string> ReviewMerge(string source_key, string keep, string[] merge, string? shape = null, float? energy = null) =>
+        app.Invoke(() => app.ReviewMerge(source_key, keep, merge, shape, energy));
+
+    [McpServerTool(Name = "review_leak"), Description("Leak check for one light as it is drawn now: in what share of its output it lights surfaces it cannot "
+                                                       + "see (through walls, inside its range and clipping box), and the same as a point light. 0% is no leak.")]
+    public Task<string> ReviewLeak(string light_key) => app.Invoke(() => app.ReviewLeak(light_key));
+
+    [McpServerTool(Name = "review_escalate"), Description("First reviewer: hand a source to the second reviewer instead of settling it: several lights on one "
+                                                           + "thing, a lamp that already carries a light, a light standing in for two lamps, or a real doubt. Say why.")]
+    public Task<string> ReviewEscalate(string source_key, string why) => app.Invoke(() => app.ReviewEscalate(source_key, why));
+
+    [McpServerTool(Name = "review_reopen"), Description("Organizer: send a settled source back for review (escalate: to the second reviewer).")]
+    public Task<string> ReviewReopen(string source_key, string why, bool escalate = false) =>
+        app.Invoke(() => app.ReviewReopen(source_key, why, escalate));
+
+    [McpServerTool(Name = "review_snap"), Description("Move a source's light onto one of the glowing parts listed for it: into a lamp's middle, or "
+                                                       + "onto the nearest glowing point of a bigger surface (part_key: the instance key in brackets, "
+                                                       + "material: its material name when a part has several). All copies move; the clipping box stays. "
+                                                       + "Returns the measured distance after the move. copy: the copy the offsets were measured on (default 0, the one review_claim describes).")]
+    public Task<string> ReviewSnap(string source_key, string part_key, string? material = null, int copy = 0) =>
+        app.Invoke(() => app.ReviewSnap(source_key, copy, part_key, material));
+
+    [McpServerTool(Name = "review_split"), Description("One light standing in for several physical sources (e.g. between two lamp posts): split it into "
+                                                        + "one light per source. offsets: one [x, y, z] per source, world metres from where the light is now "
+                                                        + "(e.g. the 'its centre is' offsets of the glowing parts). Every copy of the source splits alike. Each part "
+                                                        + "gets energy_each of the light's energy (default 1/n, total unchanged). An empty list undoes it. copy: the copy the offsets were measured on (default 0, the one review_claim describes).")]
+    public Task<string> ReviewSplit(string source_key, float[][] offsets, float? energy_each = null, int copy = 0) =>
+        app.Invoke(() => app.ReviewSplit(source_key, copy, offsets.Select(o => new Vector3(o[0], o[1], o[2])).ToArray(), energy_each));
+
+    [McpServerTool(Name = "review_comment"), Description("Add a comment to a source's thread without changing its verdict, e.g. to answer the user.")]
+    public Task<string> ReviewComment(string source_key, string text) => app.Invoke(() => app.ReviewComment(source_key, text));
 
     [McpServerTool(Name = "editor_close"), Description("Close the editor window and stop this server.")]
     public Task<string> EditorClose() => app.Invoke(() =>

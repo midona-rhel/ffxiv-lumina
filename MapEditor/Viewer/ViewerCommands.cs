@@ -55,7 +55,7 @@ internal sealed partial class ViewerApp
     public string LightText(string key) => Describe(Find(key));
 
     /// <summary>Meshes and effects near a light, closest first: meshes by distance to their bounds, effects to their origin.</summary>
-    public string Nearby(string key, float radius, int limit)
+    public string Nearby(string key, float radius, int limit, float maxSize = float.MaxValue)
     {
         var l = lights[Find(key)];
         var near = zone.Instances
@@ -63,7 +63,7 @@ internal sealed partial class ViewerApp
             .Select(m =>
             {
                 if (m.Type == InstanceType.BgPart && scene.WorldBounds(m.Asset, m.World) is { } b)
-                    return (m, d: Vector3.Distance(Vector3.Clamp(l.Position, b.Min, b.Max), l.Position));
+                    return (m, d: Vector3.Distance(b.Max, b.Min) > maxSize ? float.MaxValue : Vector3.Distance(Vector3.Clamp(l.Position, b.Min, b.Max), l.Position));
                 return (m, d: Vector3.Distance(m.Position, l.Position));
             })
             .Where(x => x.d <= radius).OrderBy(x => x.d).Take(limit).ToList();
@@ -89,6 +89,7 @@ internal sealed partial class ViewerApp
         selected = i;
         stack.Clear();
         solo = soloLight ? i : -1;
+        soloGroup = null;
         if (yawDeg != null)
             yaw = yawDeg.Value * MathF.PI / 180f;
         if (pitchDeg != null)
@@ -115,7 +116,10 @@ internal sealed partial class ViewerApp
         if (clips != null)
             applyClips = clips.Value;
         if (soloKey != null)
+        {
             solo = soloKey.Length == 0 ? -1 : Find(soloKey);
+            soloGroup = null;
+        }
         return $"sun {sun}, ambient {ambient}, exposure {exposure}, lights {drawLights}, markers {drawMarkers} (within {markerDistance} m), "
                + $"attached {showAttached}, not in a fixture group {showFloating}, panel {showPanel}, clipping boxes {applyClips}, solo {(solo >= 0 ? lights[solo].Instance.Key.ToString() : "none")}";
     }

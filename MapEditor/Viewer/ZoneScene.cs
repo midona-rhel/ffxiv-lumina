@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -50,8 +51,11 @@ internal sealed class ZoneScene : IDisposable
         public uint InstanceCount { get; set; }
     }
 
-    // The material constant g_AlphaThreshold.
-    private const uint AlphaThresholdId = 0x29AC0223;
+    // The material constants g_AlphaThreshold and g_EmissiveColor.
+    private const uint AlphaThresholdId = 0x29AC0223, EmissiveColorId = 0x38A64362;
+
+    /// <summary>The pieces of each model whose material glows (non-zero emissive colour): box and triangles in model space, with that colour.</summary>
+    public Dictionary<string, List<(Vector3 Min, Vector3 Max, Vector3[] Triangles, Vector3 Emissive, string Material)>> GlowParts { get; } = new(StringComparer.Ordinal);
 
     public List<ModelGroup> Groups { get; } = new();
     public ID3D11Buffer? InstanceBuffer { get; private set; }
@@ -143,14 +147,16 @@ internal sealed class ZoneScene : IDisposable
                 if (!mesh.Types.Contains(Mesh.MeshType.Main) || mesh.Vertices.Length == 0 || mesh.Indices.Length == 0)
                     continue;
                 var verts = new Vertex[mesh.Vertices.Length];
+                var mmin = new Vector3(float.MaxValue);
+                var mmax = new Vector3(float.MinValue);
                 for (var v = 0; v < verts.Length; v++)
                 {
                     var src = mesh.Vertices[v];
                     var p = src.Position ?? Vector4.Zero;
                     var uv = src.UV ?? Vector4.Zero;
                     verts[v] = new Vertex { Position = new Vector3(p.X, p.Y, p.Z), Normal = src.Normal ?? Vector3.UnitY, Uv = new Vector2(uv.X, uv.Y) };
-                    bmin = Vector3.Min(bmin, verts[v].Position);
-                    bmax = Vector3.Max(bmax, verts[v].Position);
+                    mmin = Vector3.Min(mmin, verts[v].Position);
+                    mmax = Vector3.Max(mmax, verts[v].Position);
                 }
                 var texture = white;
                 var threshold = 0f;
@@ -170,7 +176,17 @@ internal sealed class ZoneScene : IDisposable
                         texture = textures[diffuse.TexturePath];
                     }
                     threshold = AlphaThreshold(material.File);
+                    if (Emissive(material.File) is { } glow)
+                    {
+                        if (!scene.GlowParts.TryGetValue(path, out var list))
+                            scene.GlowParts[path] = list = new();
+                        // One box per connected piece: a lantern glass each, not one box over every lantern of the mesh.
+                        foreach (var (pmin, pmax, tris) in Pieces(verts, mesh.Indices))
+                            list.Add((pmin, pmax, tris, glow, Path.GetFileNameWithoutExtension(material.MaterialPath)));
+                    }
                 }
+                bmin = Vector3.Min(bmin, mmin);
+                bmax = Vector3.Max(bmax, mmax);
                 var vb = device.CreateBuffer(verts.AsSpan(), BindFlags.VertexBuffer);
                 var ib = device.CreateBuffer(mesh.Indices.AsSpan(), BindFlags.IndexBuffer);
                 scene.owned.Add(vb);
@@ -203,6 +219,87 @@ internal sealed class ZoneScene : IDisposable
         log($"  scene: {placements.Count} models, {instances.Count} placements, {textures.Count} textures, "
             + $"{scene.Triangles / 1e6:0.0} M triangles, {scene.Failed.Count} failures, {sw.ElapsedMilliseconds / 1000.0:0.0} s");
         return scene;
+    }
+
+    /// <summary>
+    /// The connected pieces of a mesh, each with its box and triangles (model space, three corners each): triangles join
+    /// their vertices, vertices at one spot (seams) are one, and pieces whose boxes touch (panes of one lamp) join too.
+    /// </summary>
+    private static List<(Vector3 Min, Vector3 Max, Vector3[] Triangles)> Pieces(Vertex[] verts, ushort[] indices)
+    {
+        var parent = new int[verts.Length];
+        for (var i = 0; i < parent.Length; i++)
+            parent[i] = i;
+        int Root(int i)
+        {
+            while (parent[i] != i)
+                i = parent[i] = parent[parent[i]];
+            return i;
+        }
+        void Join(int a, int b) => parent[Root(a)] = Root(b);
+        var at = new Dictionary<(int, int, int), int>();
+        for (var v = 0; v < verts.Length; v++)
+        {
+            var p = verts[v].Position;
+            var cell = ((int)MathF.Round(p.X * 1000), (int)MathF.Round(p.Y * 1000), (int)MathF.Round(p.Z * 1000));
+            if (at.TryGetValue(cell, out var w))
+                Join(v, w);
+            else
+                at[cell] = v;
+        }
+        for (var t = 0; t + 2 < indices.Length; t += 3)
+        {
+            Join(indices[t], indices[t + 1]);
+            Join(indices[t], indices[t + 2]);
+        }
+        var pieces = new Dictionary<int, (Vector3 Min, Vector3 Max, List<Vector3> Tris)>();
+        for (var t = 0; t + 2 < indices.Length; t += 3)
+        {
+            var r = Root(indices[t]);
+            if (!pieces.TryGetValue(r, out var piece))
+                pieces[r] = piece = (new Vector3(float.MaxValue), new Vector3(float.MinValue), new List<Vector3>());
+            for (var k = 0; k < 3; k++)
+            {
+                var p = verts[indices[t + k]].Position;
+                piece.Tris.Add(p);
+                piece.Min = Vector3.Min(piece.Min, p);
+                piece.Max = Vector3.Max(piece.Max, p);
+            }
+            pieces[r] = piece;
+        }
+        var list = pieces.Values.ToList();
+        const float touch = 0.05f;
+        bool Touch((Vector3 Min, Vector3 Max, List<Vector3>) x, (Vector3 Min, Vector3 Max, List<Vector3>) y) =>
+            x.Min.X - touch <= y.Max.X && y.Min.X - touch <= x.Max.X && x.Min.Y - touch <= y.Max.Y && y.Min.Y - touch <= x.Max.Y
+            && x.Min.Z - touch <= y.Max.Z && y.Min.Z - touch <= x.Max.Z;
+        for (var changed = true; changed && list.Count > 1;)
+        {
+            changed = false;
+            for (var x = 0; x < list.Count; x++)
+                for (var y = list.Count - 1; y > x; y--)
+                    if (Touch(list[x], list[y]))
+                    {
+                        list[x].Tris.AddRange(list[y].Tris);
+                        list[x] = (Vector3.Min(list[x].Min, list[y].Min), Vector3.Max(list[x].Max, list[y].Max), list[x].Tris);
+                        list.RemoveAt(y);
+                        changed = true;
+                    }
+        }
+        return list.Select(x => (x.Min, x.Max, x.Tris.ToArray())).ToList();
+    }
+
+    private static Vector3? Emissive(Lumina.Data.Files.MtrlFile? file)
+    {
+        if (file == null)
+            return null;
+        foreach (var c in file.Constants)
+            if (c.ConstantId == EmissiveColorId && c.ValueSize >= 12)
+            {
+                var at = c.ValueOffset / 4;
+                var e = new Vector3(file.ShaderValues[at], file.ShaderValues[at + 1], file.ShaderValues[at + 2]);
+                return e.X > 0 || e.Y > 0 || e.Z > 0 ? e : null;
+            }
+        return null;
     }
 
     private static float AlphaThreshold(MtrlFile? file)
