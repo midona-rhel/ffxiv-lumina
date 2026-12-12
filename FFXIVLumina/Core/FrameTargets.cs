@@ -42,7 +42,6 @@ internal readonly unsafe struct FrameTargets(RenderTargetManager* manager)
     public KernelTexture* StageDOrSceneColor => StageD != null ? StageD : SceneColor;
     public KernelTexture* UiComposite => At(KernelOffsets.RenderTargets.UiComposite);
     public KernelTexture* UpscaleInput => At(KernelOffsets.RenderTargets.UpscaleInput);
-    public KernelTexture* RoofMask => At(KernelOffsets.RenderTargets.RoofMask);
     public KernelTexture* AmbientOcclusion => At(KernelOffsets.RenderTargets.AmbientOcclusion);
     public KernelTexture* GlareSourceA => At(KernelOffsets.RenderTargets.GlareSourceA);
     public KernelTexture* GlareSourceB => At(KernelOffsets.RenderTargets.GlareSourceB);

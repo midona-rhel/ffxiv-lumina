@@ -81,7 +81,6 @@ internal sealed unsafe class CaptureViews : IDisposable
     private double captureAccum;
 
     public int Active => active;
-    public bool RenderMainRoof { get; set; }
     public uint Size => size;
     public long Frame => frame;
     public Slot* Slots => slots;
@@ -546,20 +545,7 @@ internal sealed unsafe class CaptureViews : IDisposable
     {
         var start = Stopwatch.GetTimestamp();
         captureAccum = 0;
-        var roofFlags = SubFlags(manager, KernelOffsets.MainView, ViewLayout.Roof);
-        var savedRoofFlags = *roofFlags;
-        var renderRoof = RenderMainRoof;
-        if (renderRoof)
-            *roofFlags = savedRoofFlags | ViewLayout.Enabled | ViewLayout.IncludeInCulling;
-        try
-        {
-            renderHook!.OriginalDisposeSafe(manager);
-        }
-        finally
-        {
-            if (renderRoof)
-                *roofFlags = savedRoofFlags;
-        }
+        renderHook!.OriginalDisposeSafe(manager);
         try
         {
             var ms = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
