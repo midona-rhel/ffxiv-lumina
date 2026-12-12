@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!-- Reads a zone's layout from the game's files. A library, so the plugin can apply the editor's fixes later. -->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<Nullable>enable</Nullable>
+		<LangVersion>preview</LangVersion>
+		<RootNamespace>FFXIVLumina.Layout</RootNamespace>
+		<AssemblyName>FFXIVLumina.Layout</AssemblyName>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<!-- The versions Dalamud ships (its Lumina.Excel 7.5.1 is not on NuGet), so the plugin can use this library unchanged. -->
+		<PackageReference Include="Lumina" Version="7.7.0" />
+		<PackageReference Include="Lumina.Excel" Version="7.5.0" />
+	</ItemGroup>
+
+</Project>
