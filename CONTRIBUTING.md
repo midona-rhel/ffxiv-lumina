@@ -61,6 +61,7 @@ Technically, that means:
 - no managed allocations every frame;
 - no blocking the main thread on shader compiles or file reads;
 - game memory reads are validated before use (see `Native/ModuleInfo.TryRead`), and render callbacks report faults through `Core/NativeGuard`;
+- a callback reaches a game texture only through a `HeldTexture*` (from `Host.Targets`, or `Core/GameTextures.Hold` for one found in game memory), never a `Kernel::Texture*` or a D3D pointer read from one: the game can remake its targets before the callback runs;
 - every hook and patch is undone on unload.
 
 Slider tooltips and feature summaries are one short sentence about what visibly changes. Code comments explain why the code is the way it is.

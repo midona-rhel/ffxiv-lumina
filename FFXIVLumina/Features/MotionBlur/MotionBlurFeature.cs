@@ -9,7 +9,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.MotionBlur;
 
@@ -87,7 +86,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
     {
         public Pipeline* Pipeline;
         public Targets* Targets;
-        public KernelTexture* A, B, C; // prep: velocity, depth copy, G3; blur: A = UiComposite (RTM+0x4E0)
+        public HeldTexture* A, B, C; // prep: velocity, depth copy, G3; blur: A = UiComposite (RTM+0x4E0)
         public nint ImageSrv;          // blur: non-zero when reading/writing Core HdrPostPipeline's linear HDR target
         public nint ImageRtv;          // blur: RTV of HdrPostPipeline (HDR mode) or UiComposite (SDR fallback)
         public nint ImageTexture;      // blur: expected ID3D11Texture2D for UiComposite RTV (guards mid-flight resize)
@@ -420,7 +419,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
 
     // ---- render thread ----
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     [UnmanagedCallersOnly]
     private static void RunPrep(void* argument)

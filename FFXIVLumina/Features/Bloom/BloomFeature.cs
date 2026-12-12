@@ -74,7 +74,7 @@ internal sealed unsafe class BloomFeature : Feature
     {
         public Pipeline* Pipeline;
         public Targets* Targets;
-        public KernelTexture* Color;
+        public HeldTexture* Color;
         public nint HdrSrv;          // non-zero in display-res linear HDR mode (Host.HdrPost)
         public nint* Glare;
         public uint Width, Height;   // active region (display size in HDR mode, render size in fallback)
@@ -86,8 +86,8 @@ internal sealed unsafe class BloomFeature : Feature
 
     private struct GlareCapture
     {
-        public KernelTexture* A;
-        public KernelTexture* B;
+        public HeldTexture* A;
+        public HeldTexture* B;
         public nint* Source;
     }
 
@@ -338,7 +338,7 @@ internal sealed unsafe class BloomFeature : Feature
             return false;
         }
         uint allocW, allocH, w, h;
-        KernelTexture* color = null;
+        HeldTexture* color = null;
         if (hdrMode)
         {
             w = allocW = Host.HdrPost.Width;

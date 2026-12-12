@@ -66,7 +66,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     {
         public Block* Block;
         public PackShader* Shader;
-        public KernelTexture* Color, Depth, Velocity, Display;
+        public HeldTexture* Color, Depth, Velocity, Display;
         public nint HdrOutput; // when non-zero, FSR writes display-res linear HDR here instead of Display (UiComposite)
         public PackConstants Pack;
         public Native.FidelityFx.DispatchUpscale Dispatch;
@@ -432,9 +432,12 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     /// Locates the game's AA and FSR 1 commands, moves our callback ahead of them, and stores their pointers in Arg
     /// so the render thread can nop them only if FSR succeeds (leaving native FSR 1 intact as a fallback).
     /// </summary>
-    private static bool PlaceCapture(Context* ctx, KernelTexture* scene, KernelTexture* toneMapped,
-        KernelTexture* scratch, KernelTexture* display, bool upscaling)
+    private static bool PlaceCapture(Context* ctx, HeldTexture* heldScene, HeldTexture* heldToneMapped,
+        HeldTexture* heldScratch, HeldTexture* heldDisplay, bool upscaling)
     {
+        // The game's commands name Kernel::Textures: compare those, and hold the one the callback reads.
+        KernelTexture* scene = HeldTexture.Identity(heldScene), toneMapped = HeldTexture.Identity(heldToneMapped);
+        KernelTexture* scratch = HeldTexture.Identity(heldScratch), display = HeldTexture.Identity(heldDisplay);
         if (!RecordedCommands.TryOpen((nint)ctx, KernelOffsets.MainView, true, out var entries))
             return false;
 
@@ -545,7 +548,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         // Record fallback commands and rotate our callback to the front of the captured range
         var arg = (Arg*)capture->Argument;
         if (arg->HdrOutput == 0)
-            arg->Color = input;
+            arg->Color = GameTextures.Hold(input);
         arg->NativeAaCopy = (nint)aaCopy;
         arg->NativeInputCopy = (nint)inputCopy;
         arg->NativeOutput = (nint)output;
@@ -560,8 +563,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         return true;
     }
 
-    private static nint D3D(KernelTexture* t) => (nint)t->D3D11Texture2D;
-    private static nint Srv(KernelTexture* t) => (nint)t->D3D11ShaderResourceView;
+    private static nint D3D(HeldTexture* t) => (nint)t->D3D11Texture2D;
+    private static nint Srv(HeldTexture* t) => (nint)t->D3D11ShaderResourceView;
 
     // ---- asynchronous D3D12 resource creation and retirement ----
 

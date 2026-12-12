@@ -404,13 +404,13 @@ internal sealed unsafe partial class UpscalingFeature(IPluginLog log) : Feature
             {
                 var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
                 var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
-                if (dst == scene && src == toneMapped)
+                if (HeldTexture.Is(scene, dst) && HeldTexture.Is(toneMapped, src))
                 {
                     inAa = true;
                     aaCount = 0;
                     overflow = false;
                 }
-                else if (inAa && scratch != null && dst == scratch && src == scene)
+                else if (inAa && scratch != null && HeldTexture.Is(scratch, dst) && HeldTexture.Is(scene, src))
                 {
                     if (aaCount < 16)
                         aaCmds[aaCount++] = (nint)cmd;

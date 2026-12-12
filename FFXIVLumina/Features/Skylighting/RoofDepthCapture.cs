@@ -88,9 +88,8 @@ internal sealed unsafe class RoofDepthCapture : IDisposable
             depth = KernelTexture.CreateTexture2D(dimensions, 1, TextureFormat.D24_UNORM_S8_UINT_3,
                 TextureFlags.TextureDepthStencil | TextureFlags.UserManaged, 3);
         }
-        if (depth == null)
-            return 0;
-        var srv = (nint)depth->D3D11ShaderResourceView;
+        var held = GameTextures.Hold(depth);   // the caller's callback reads its view
+        var srv = held == null ? 0 : (nint)held->D3D11ShaderResourceView;
         if (srv == 0)
             return 0;
         var ctx = (Context*)context;
@@ -105,7 +104,8 @@ internal sealed unsafe class RoofDepthCapture : IDisposable
             return 0;
         *clear = reverseZ ? 0f : 1f;
         ctx->SortKey = DepthKey;
-        ctx->SetRenderTargets(1, &mask, depth, 0, 0, 0, 0);
+        var maskTexture = HeldTexture.Identity(mask);
+        ctx->SetRenderTargets(1, &maskTexture, depth, 0, 0, 0, 0);
         RenderHook.PushCallback(ctx, DepthKey + 1, callback, &ClearDepth, clear, resetState: false);
         Attached = true;
         return srv;

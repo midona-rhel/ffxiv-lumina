@@ -13,7 +13,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.DepthOfField;
 
@@ -100,7 +99,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
         public Pipeline* Pipeline;
         public Targets* Targets;
         public Views* Views;
-        public KernelTexture* Image, Depth, DepthMain;
+        public HeldTexture* Image, Depth, DepthMain;
         public Constants Constants;
     }
 
@@ -413,7 +412,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     // ---- render thread ----
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     [UnmanagedCallersOnly]
     private static void Run(void* argument)
@@ -528,7 +527,7 @@ internal sealed unsafe class DepthOfFieldFeature : Feature
 
     /// <summary>The image's RTV (RGBA16F, mip 0) and the two depths' stencil SRVs (X24_TYPELESS_G8_UINT), for these
     /// D3D textures; kept while they stay the same.</summary>
-    private bool EnsureViews(KernelTexture* image, KernelTexture* depth, KernelTexture* depthMain)
+    private bool EnsureViews(HeldTexture* image, HeldTexture* depth, HeldTexture* depthMain)
     {
         var keys = ((nint)image->D3D11Texture2D, (nint)depth->D3D11Texture2D,
                     (nint)depthMain->D3D11Texture2D);

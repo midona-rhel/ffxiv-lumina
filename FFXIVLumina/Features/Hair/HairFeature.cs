@@ -7,7 +7,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.Hair;
@@ -73,7 +72,7 @@ internal sealed unsafe class HairFeature : Feature
     [StructLayout(LayoutKind.Sequential)]
     private struct Layer
     {
-        public KernelTexture* G0, G1, G2, G4, ViewPosition, Atlas, Target;
+        public HeldTexture* G0, G1, G2, G4, ViewPosition, Atlas, Target;
         public nint Map;             // the copy of the special-shadow map
         public uint Width, Height;   // the target's viewport
         public Constants Constants;
@@ -83,7 +82,7 @@ internal sealed unsafe class HairFeature : Feature
     private struct CopyArg
     {
         public nint Destination;
-        public KernelTexture* Source;
+        public HeldTexture* Source;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -399,8 +398,8 @@ internal sealed unsafe class HairFeature : Feature
     }
 
     /// <summary>One layer's inputs and viewport; null when its targets are not there or not of one size.</summary>
-    private static Layer? MakeLayer(KernelTexture* opaque, KernelTexture* g0, KernelTexture* g1, KernelTexture* g2, KernelTexture* g4,
-                                    KernelTexture* vp, KernelTexture* target, KernelTexture* atlas, nint map,
+    private static Layer? MakeLayer(HeldTexture* opaque, HeldTexture* g0, HeldTexture* g1, HeldTexture* g2, HeldTexture* g4,
+                                    HeldTexture* vp, HeldTexture* target, HeldTexture* atlas, nint map,
                                     uint renderW, uint renderH, int layer, Constants c)
     {
         if (!Gpu.HasShaderView(g0) || !Gpu.HasShaderView(g1) || !Gpu.HasShaderView(g2) || !Gpu.HasShaderView(g4) || !Gpu.HasShaderView(vp) || Rtv(target) == 0 || map == 0)
@@ -438,7 +437,7 @@ internal sealed unsafe class HairFeature : Feature
         return ok;
     }
 
-    private static bool PushCopy(nint context, nint destination, KernelTexture* source) =>
+    private static bool PushCopy(nint context, nint destination, HeldTexture* source) =>
         RenderHook.PushCallback(context, CopyKey, &RunCopy, new CopyArg { Destination = destination, Source = source });
 
     /// <summary>A type-0xE callback with Flags 0: the engine neither saves nor resets state around it, so each body
@@ -461,13 +460,9 @@ internal sealed unsafe class HairFeature : Feature
     }
 
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
-    private static nint Rtv(KernelTexture* t)
-    {
-        var rtvs = t == null ? null : (nint*)t->MipRenderTargets;
-        return rtvs == null ? 0 : rtvs[0];
-    }
+    private static nint Rtv(HeldTexture* t) => t == null ? 0 : (nint)t->RenderTargetView;
 
     // ---- render thread ----
 
@@ -493,8 +488,7 @@ internal sealed unsafe class HairFeature : Feature
             var a = (CopyArg*)argument;
             var ctx = RenderHook.D3DContext();
             var source = a->Source == null ? 0 : (nint)a->Source->D3D11Texture2D;
-            if (ctx != 0 && source != 0 && a->Destination != 0)
-                ((delegate* unmanaged<nint, nint, nint, void>)(*(void***)ctx)[47])(ctx, a->Destination, source);
+            D3D11.CopyResource(ctx, a->Destination, source);   // checked: the map may have been resized since
         }
         catch (System.Exception e)
         {

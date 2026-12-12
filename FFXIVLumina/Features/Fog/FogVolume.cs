@@ -9,7 +9,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.Fog;
@@ -57,7 +56,7 @@ internal sealed unsafe class FogVolume : IDisposable
         public nint HistorySrv, LightUav, LightSrv, IntegratedUav;
         public nint LocalLightBuffer, LocalLightSrv;
         public GpuLight* LocalLights;
-        public KernelTexture* Atlas;
+        public HeldTexture* Atlas;
         public uint X, Y, Z, Pad;
         public Frame Frame;
     }
@@ -66,7 +65,7 @@ internal sealed unsafe class FogVolume : IDisposable
     private struct BindArg
     {
         public nint Buffer, IntegratedSrv, Linear, Compare;   // Buffer 0: unbind
-        public KernelTexture* Atlas, Mask;                     // debug view 2 only
+        public HeldTexture* Atlas, Mask;                     // debug view 2 only
     }
 
     /// <summary>The GPU objects of one grid size; released together, some frames after they are last recorded.</summary>

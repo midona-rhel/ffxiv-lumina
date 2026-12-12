@@ -110,7 +110,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private struct DecodeArg
     {
         public Pipeline* Pipeline;
-        public KernelTexture* Scene;
+        public HeldTexture* Scene;
         public nint DstUav;
         public DecodeParams Params;
         public uint OnlyIfUpscalerFailed;
@@ -120,7 +120,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private struct FinalArg
     {
         public Pipeline* Pipeline;
-        public KernelTexture* ToneMapLut, ColorFilterLut, Target, Scene;
+        public HeldTexture* ToneMapLut, ColorFilterLut, Target, Scene;
         public nint HdrSrv, BloomSrv, GlareSrv, TargetRtv, TargetTexture;
         public uint Width, Height;
         public FinalParams Params;
@@ -130,7 +130,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     private struct DlssArmArg
     {
         public Pipeline* Pipeline;
-        public KernelTexture* Scene;
+        public HeldTexture* Scene;
         public nint LinearTexture, LinearUav, HdrTexture;
         public DecodeParams Params;
     }
@@ -196,10 +196,10 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     public string Status { get; private set; } = "starting";
 
     // Captured Stage D state for Finish()
-    private KernelTexture* frameScene;
-    private KernelTexture* frameToneMapLut;
-    private KernelTexture* frameColorFilterLut;
-    private KernelTexture* frameUiComposite, frameToneMapped;
+    private HeldTexture* frameScene;
+    private HeldTexture* frameToneMapLut;
+    private HeldTexture* frameColorFilterLut;
+    private HeldTexture* frameUiComposite, frameToneMapped;
     private FinalParams frameFinal;
     private uint frameRenderW, frameRenderH, frameDisplayW, frameDisplayH;
     private nint frameBloomSrv, frameGlareSrv;
@@ -575,7 +575,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     }
 
     /// <summary>A render target view of a game target, made again only when its texture changes.</summary>
-    private bool EnsureRtv(ref CachedRtv rtv, KernelTexture* target, ref nint lastTexture, ref uint lastFormat)
+    private bool EnsureRtv(ref CachedRtv rtv, HeldTexture* target, ref nint lastTexture, ref uint lastFormat)
     {
         var texture = target == null ? 0 : (nint)target->D3D11Texture2D;
         if (texture == 0)
@@ -651,8 +651,8 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
     }
 
     private bool InspectStageD(Context* ctx,
-        KernelTexture* scene, KernelTexture* toneMapped, KernelTexture* upscaleInput, KernelTexture* uiComposite,
-        out float invScale, out KernelTexture* tmLut, out KernelTexture* cfLut, out FinalParams fp, out bool foundDlss)
+        HeldTexture* scene, HeldTexture* toneMapped, HeldTexture* upscaleInput, HeldTexture* uiComposite,
+        out float invScale, out HeldTexture* tmLut, out HeldTexture* cfLut, out FinalParams fp, out bool foundDlss)
     {
         invScale = 0;
         tmLut = null;
@@ -761,12 +761,12 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
                 {
                     var dst = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopyDestination);
                     var src = *(KernelTexture**)((byte*)cmd + KernelOffsets.ViewCommands.CopySource);
-                    if (dst == scene && src == toneMapped)
+                    if (HeldTexture.Is(scene, dst) && HeldTexture.Is(toneMapped, src))
                     {
                         sceneCopyNop = (nint)cmd;
                         afterColorFilter = true;
                     }
-                    else if (suppressPost && ((upscaleInput != null && dst == upscaleInput) || dst == uiComposite))
+                    else if (suppressPost && ((upscaleInput != null && HeldTexture.Is(upscaleInput, dst)) || HeldTexture.Is(uiComposite, dst)))
                     {
                         AddPostNop((nint)cmd);
                     }
@@ -817,7 +817,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
             postToneMapNops[postToneMapNopCount++] = cmd;
     }
 
-    private static bool ReadToneMapState(byte* state, out float invScale, out Vector4 p0, out Vector4 p1, out KernelTexture* lut)
+    private static bool ReadToneMapState(byte* state, out float invScale, out Vector4 p0, out Vector4 p1, out HeldTexture* lut)
     {
         invScale = 0;
         p0 = p1 = default;
@@ -841,11 +841,11 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         p1 = tmParams[1];
         var t0 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntryTexture);
         var t1 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntrySize + KernelOffsets.ResourceEntryTexture);
-        lut = t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1;
+        lut = GameTextures.Hold(t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1);
         return true;
     }
 
-    private static bool ReadColorFilterState(byte* state, ref FinalParams fp, out KernelTexture* lut)
+    private static bool ReadColorFilterState(byte* state, ref FinalParams fp, out HeldTexture* lut)
     {
         lut = null;
         var cbList = *(nint*)(state + KernelOffsets.DrawStatePsConstants);
@@ -870,7 +870,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         fp.DarkParam = darkParam;
         var t0 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntryTexture);
         var t1 = *(KernelTexture**)(resList + KernelOffsets.ResourceEntrySize + KernelOffsets.ResourceEntryTexture);
-        lut = t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1;
+        lut = GameTextures.Hold(t1 != null && t1->AllocatedHeight == 1 ? t1 : t0 != null && t0->AllocatedHeight == 1 ? t0 : t1);
         return Gpu.HasShaderView(lut);
     }
 
@@ -905,7 +905,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         return true;
     }
 
-    private static DecodeParams MakeDecodeParams(uint dstW, uint dstH, uint srcW, uint srcH, KernelTexture* scene, float invScale) => new()
+    private static DecodeParams MakeDecodeParams(uint dstW, uint dstH, uint srcW, uint srcH, HeldTexture* scene, float invScale) => new()
     {
         DstW = dstW,
         DstH = dstH,
@@ -1113,7 +1113,7 @@ internal sealed unsafe class HdrPostPipeline : IDisposable
         }
     }
 
-    private static void RunDecodeOnContext(nint ctx, Pipeline* p, KernelTexture* scene, nint dstUav, DecodeParams* dp)
+    private static void RunDecodeOnContext(nint ctx, Pipeline* p, HeldTexture* scene, nint dstUav, DecodeParams* dp)
     {
         var srv = (nint)scene->D3D11ShaderResourceView;
         if (srv == 0)
