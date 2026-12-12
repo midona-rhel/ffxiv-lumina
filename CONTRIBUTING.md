@@ -6,7 +6,8 @@ Thanks for helping. This page covers building, how the code is laid out, how a f
 
 You need:
 - Windows, FFXIV and [XIVLauncher](https://goatcorp.github.io/) with Dalamud;
-- the [.NET 10 SDK](https://dotnet.microsoft.com/download).
+- the [.NET 10 SDK](https://dotnet.microsoft.com/download);
+- for the engine speed-ups, Visual Studio's C++ build tools (MSVC), found through `vswhere`. Without them the plugin still builds, and the engine section reports its helper missing.
 
 The project uses `Dalamud.NET.SDK`, which finds Dalamud's assemblies in `%AppData%\XIVLauncher\addon\Hooks\dev`, or wherever `DALAMUD_HOME` points.
 
@@ -26,6 +27,7 @@ FFXIVLumina/
   Plugin.cs             entry point, /lumina command
   Core/                 feature framework, render hook, game state readers, profiler
   Native/               D3D11 and game-memory interop (command lists, shader packages, offsets)
+  NativeHelper/         C code for the engine speed-ups, built into lumina_native.dll
   Shaders/              runtime shader compilation and replacement (*.cs) and the HLSL, one folder per feature
   Features/<Feature>/   one folder per feature
   UI/                   the Lumina window
@@ -64,6 +66,15 @@ Technically, that means:
 - every hook and patch is undone on unload.
 
 Slider tooltips and feature summaries are one short sentence about what visibly changes. Code comments explain why the code is the way it is.
+
+## Writing the code
+
+- Write as little code as the change needs. Remove what a measurement shows makes no difference, and debug tools that served a single investigation.
+- Use the existing helpers in `Core` and `Native` instead of writing another copy. When two places repeat the same logic, share it.
+- Code should read clearly without its comments: plain names, short functions, no clever tricks.
+- Make the next case easy to add: one table entry or one class, not a branch added in several places.
+- Leave no dead code, unused settings or commented-out code behind.
+- Speed changes need a before-and-after measurement in game, with the game window in front: a hidden game window sleeps every frame and makes timings meaningless.
 
 ## Testing in game
 

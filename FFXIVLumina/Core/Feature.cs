@@ -116,6 +116,9 @@ internal abstract class Feature : IDisposable
     /// own passes, so the window says that the change to the game's work is not in its number.</summary>
     public virtual bool ChangesGameDraws => false;
 
+    /// <summary>Changes how the game engine itself runs rather than what it draws; listed apart in the window.</summary>
+    public virtual bool ChangesEngine => false;
+
     public bool Enabled { get; private set; }
 
     /// <summary>Switches the feature; returns what to print. A feature that cannot start stays off.</summary>

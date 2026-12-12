@@ -37,6 +37,12 @@ Everything is work in progress. Each feature is switched on and tuned on its own
 | Tone map | Highlights roll off instead of clipping to white. |
 | Upscaling | Lock the game's own upscaler (FSR or DLSS) to a fixed quality mode. |
 
+Apart from the rendering features, under "Core engine":
+
+| Feature | Intent |
+|---|---|
+| [Engine speed-ups](docs/features/engine.md) | Run some of the game's own per-frame CPU work faster, with the same results. |
+
 ## Installing
 
 Lumina is not on a plugin repository yet. Build it from source (see [CONTRIBUTING.md](CONTRIBUTING.md)) and add the built `FFXIVLumina.dll` as a dev plugin in Dalamud's settings.
@@ -53,3 +59,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for building, the code layout and how to 
 
 - The motion blur's design follows the Community Shaders motion blur port of Jimenez's 2014 reconstruction filter.
 - Techniques from published papers are cited in the shaders where they are used.
+- The engine speed-ups build on ideas from [XIVPerf](https://github.com/Baysul/cuddly-train), which speeds up slow CPU paths in the game client. None of its code is used.

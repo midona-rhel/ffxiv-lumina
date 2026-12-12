@@ -20,4 +20,45 @@
 		<None Include="Redist\*" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
+	<!-- NativeHelper: C code that replaces a few hot game functions (Features/Engine). Built with MSVC, found through
+	     vswhere; without it the plugin still builds and the engine feature reports the helper missing. -->
+	<PropertyGroup>
+		<NativeHelperDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), $(BaseIntermediateOutputPath), 'native'))</NativeHelperDir>
+		<NativeHelperDll>$(NativeHelperDir)lumina_native.dll</NativeHelperDll>
+		<VsWhere>$(MSBuildProgramFiles32)\Microsoft Visual Studio\Installer\vswhere.exe</VsWhere>
+	</PropertyGroup>
+
+	<Target Name="FindMsvc" Condition="Exists('$(VsWhere)')">
+		<Exec Command="&quot;$(VsWhere)&quot; -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath" ConsoleToMSBuild="true" StandardOutputImportance="low">
+			<Output TaskParameter="ConsoleOutput" PropertyName="VsInstallDir" />
+		</Exec>
+	</Target>
+
+	<!-- the list of sources, so adding or removing a file rebuilds the helper -->
+	<Target Name="ListNativeHelperSources" BeforeTargets="BuildNativeHelper">
+		<MakeDir Directories="$(NativeHelperDir)" />
+		<WriteLinesToFile File="$(NativeHelperDir)sources.txt" Lines="@(NativeHelperSource);@(NativeHelperHeader)"
+						  Overwrite="true" WriteOnlyWhenDifferent="true" />
+	</Target>
+
+	<Target Name="BuildNativeHelper" DependsOnTargets="FindMsvc" BeforeTargets="AssignTargetPaths"
+			Inputs="@(NativeHelperSource);@(NativeHelperHeader);$(NativeHelperDir)sources.txt;$(MSBuildProjectFile)"
+			Outputs="$(NativeHelperDll)">
+		<Message Importance="high" Condition="'$(VsInstallDir)' == ''" Text="MSVC not found: NativeHelper (lumina_native.dll) is not built." />
+		<MakeDir Condition="'$(VsInstallDir)' != ''" Directories="$(NativeHelperDir)" />
+		<Exec Condition="'$(VsInstallDir)' != ''" WorkingDirectory="$(NativeHelperDir)"
+			  Command="set &quot;PATH=$(MSBuildProgramFiles32)\Microsoft Visual Studio\Installer;%25PATH%25&quot; &amp;&amp; call &quot;$(VsInstallDir)\VC\Auxiliary\Build\vcvars64.bat&quot; &gt;nul &amp;&amp; cl /nologo /O2 /W4 /WX /GS /MT /LD /Brepro @(NativeHelperSource->'&quot;%(FullPath)&quot;', ' ') /Fe:lumina_native.dll /link /Brepro /INCREMENTAL:NO" />
+	</Target>
+
+	<ItemGroup>
+		<NativeHelperSource Include="NativeHelper\*.c" />
+		<NativeHelperHeader Include="NativeHelper\*.h" />
+	</ItemGroup>
+
+	<Target Name="CopyNativeHelper" AfterTargets="BuildNativeHelper" BeforeTargets="AssignTargetPaths">
+		<ItemGroup Condition="Exists('$(NativeHelperDll)')">
+			<None Include="$(NativeHelperDll)" Link="lumina_native.dll" CopyToOutputDirectory="PreserveNewest" />
+		</ItemGroup>
+	</Target>
+
 </Project>
