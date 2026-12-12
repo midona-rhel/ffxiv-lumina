@@ -8,7 +8,7 @@
 
 ## Testing
 
-<!-- List the builds and checks you ran. For visual changes, attach before and after screenshots from the same camera. Report measured cost and any checks still pending. -->
+<!-- List the builds and checks you ran. Report measured cost and any checks still pending. -->
 
 ## How to test
 
