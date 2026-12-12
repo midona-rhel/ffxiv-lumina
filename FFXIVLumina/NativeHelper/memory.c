@@ -3,8 +3,8 @@
 // hold. Cached addresses are kept in tables, never inside the blocks, so a block freed twice is caught. Every block is
 // still the game's own, and switching off returns every cached block.
 //
-// Staging copies are never cached: their frees always go to the game. They are allocated from staging_arena.c, so the
-// game's table stays in place until the last arena block is freed.
+// Staging copies are never cached: their frees always go to the game. They are allocated from staging_arena.c, so our
+// table stays in place until the last arena block is freed.
 //
 // While this is on, the allocator's two locks spin briefly before they sleep.
 #include "lumina_native.h"
@@ -458,29 +458,64 @@ static void switch_off(void)
     }
 }
 
-// The game's table goes back once no arena block is out: their frees must find the arena. Once leaving, the count only
-// falls (no new arena blocks, and no install until off), so a count of 0 stays 0.
+// The table below ours goes back once no arena block is out: their frees must find the arena. Some arena blocks live
+// for minutes, so until then a switched-off patch passes everything on. The lock keeps an install from switching on
+// between the count and the table going back.
+static SRWLOCK state_lock = SRWLOCK_INIT;
+
 static void leave_if_done(void)
 {
-    if (arena_outstanding() == 0 && InterlockedCompareExchange(&state, STATE_OFF, STATE_LEAVING) == STATE_LEAVING)
+    AcquireSRWLockExclusive(&state_lock);
+    if (state == STATE_LEAVING && arena_outstanding() == 0)
+    {
+        state = STATE_OFF;
         InterlockedCompareExchangePointer((void* volatile*)object, game_vtable, &our_vtable[1]);   // unless wrapped
+    }
+    ReleaseSRWLockExclusive(&state_lock);
+}
+
+// A plugin reload of another build loads a new copy of this helper while the earlier one stays loaded, switched off
+// and still in the allocator while its arena blocks are out. A new copy installs on top of it and passes through it.
+// True when the allocator's table is such a copy's: every entry it does not replace is the game's.
+static int earlier_copy(uint8_t* allocator, void** game_table)
+{
+    HMODULE owner = NULL, self = NULL;
+    void** table = *(void***)allocator;
+    DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if (!GetModuleHandleExW(flags, (LPCWSTR)table[SLOT_ALLOCATE], &owner)
+        || !GetModuleHandleExW(flags, (LPCWSTR)earlier_copy, &self) || owner == self)
+        return 0;
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(owner, path, MAX_PATH);
+    const wchar_t* name = path + n;
+    while (name > path && name[-1] != L'\\')
+        name--;
+    if (n == 0 || _wcsnicmp(name, L"lumina_native", 13) != 0 || table[-1] != game_table[-1])
+        return 0;   // another tool's table
+    for (int i = 0; i < SLOTS; i++)
+        if (i != SLOT_CLEANUP && i != SLOT_ALLOCATE && i != SLOT_REALLOCATE && i != SLOT_FREE && i != SLOT_SIZE
+            && table[i] != game_table[i])
+            return 0;
+    return 1;
 }
 
 // allocator: the temp allocator; sibling: another allocator of the same kind, whose table the temp one must share
 // (another tool that replaced it is left alone).
 LP_API int lp_memory_install(uint8_t* allocator, uint8_t* sibling)
 {
-    if (state == STATE_LEAVING)
-        return LP_ERR_BUSY;   // until the last arena block is back
-    if (state == STATE_ON)
+    AcquireSRWLockExclusive(&state_lock);
+    LONG was = state;
+    if (was != STATE_OFF && allocator == object)
     {
-        if (allocator != object)
-            return LP_ERR_STATE;
-        switch_on();   // still in place from a reload of the same build
-        return LP_OK;
+        switch_on();   // still in place: switched off, or from a reload of the same build
+        state = STATE_ON;
     }
+    ReleaseSRWLockExclusive(&state_lock);
+    if (was != STATE_OFF)
+        return allocator == object ? LP_OK : LP_ERR_STATE;
     void** vtable = *(void***)sibling;
-    if (*(void***)allocator != vtable)
+    void** below = *(void***)allocator;   // the game's table, or an earlier copy's
+    if (below != vtable && !earlier_copy(allocator, vtable))
         return LP_ERR_STATE;
     const uint8_t* game = (const uint8_t*)GetModuleHandleW(NULL);
     for (uint32_t i = 0; i < STAGING_FREES; i++)
@@ -503,7 +538,7 @@ LP_API int lp_memory_install(uint8_t* allocator, uint8_t* sibling)
         || (!cache_heap && !(cache_heap = HeapCreate(0, 0, 0))))
         return LP_ERR_MEMORY;
     object = allocator;
-    game_vtable = vtable;
+    game_vtable = below;
     pool = allocator + HYBRID_POOL;
     pool_lock = (CRITICAL_SECTION*)(pool + POOL_LOCK);
     heap_lock = (CRITICAL_SECTION*)(allocator + HYBRID_HEAP + HEAP_LOCK);
@@ -520,7 +555,7 @@ LP_API int lp_memory_install(uint8_t* allocator, uint8_t* sibling)
     our_vtable[1 + SLOT_FREE] = (void*)our_free;
     our_vtable[1 + SLOT_SIZE] = (void*)our_size;
     switch_on();
-    if (InterlockedCompareExchangePointer((void* volatile*)allocator, &our_vtable[1], vtable) != vtable)
+    if (InterlockedCompareExchangePointer((void* volatile*)allocator, &our_vtable[1], below) != below)
     {
         switch_off();
         return LP_ERR_STATE;
@@ -538,7 +573,9 @@ LP_API int lp_memory_uninstall(void)
     switch_off();
     while (staging_in_flight)   // a staging allocation that saw on just before it was cleared
         _mm_pause();
+    AcquireSRWLockExclusive(&state_lock);
     state = STATE_LEAVING;
+    ReleaseSRWLockExclusive(&state_lock);
     leave_if_done();
     return LP_OK;
 }
