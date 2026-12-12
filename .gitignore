@@ -16,3 +16,7 @@ __pycache__/
 
 # Local tool settings
 .claude/
+
+# The map editor's review conversation; only the decisions in lights.json are kept
+MapEditor/LightReview/*.notes.json
+MapEditor/imgui.ini

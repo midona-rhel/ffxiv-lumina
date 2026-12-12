@@ -68,12 +68,13 @@ internal sealed unsafe partial class ViewerApp : IDisposable
     private ID3D11ShaderResourceView? albedoSrv, normalSrv, depthSrv, hdrSrv;
     private ID3D11DepthStencilView? depthDsv;
     private ID3D11VertexShader meshVs = null!, fullVs = null!, lightVs = null!;
+    private ID3D11PixelShader probePs = null!;
     private ID3D11PixelShader meshPs = null!, ambientPs = null!, lightPs = null!, tonemapPs = null!;
     private ID3D11InputLayout meshLayout = null!;
     private ID3D11Buffer frameCb = null!, drawCb = null!, lightBuffer = null!;
     private ID3D11ShaderResourceView lightSrv = null!, attenuationSrv = null!;
     private ID3D11SamplerState sampler = null!;
-    private ID3D11DepthStencilState depthGreater = null!, depthOff = null!;
+    private ID3D11DepthStencilState depthGreater = null!, depthLess = null!, depthOff = null!;
     private ID3D11BlendState additive = null!, opaque = null!;
     private ID3D11RasterizerState noCull = null!;
 
@@ -98,6 +99,7 @@ internal sealed unsafe partial class ViewerApp : IDisposable
     private float frameMs;
     private TaskCompletionSource<byte[]>? capture;
     private bool captureWithPanel;
+    private int captureShrink = 1;
 
     public ViewerApp(GameData gd)
     {
@@ -129,8 +131,6 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         CreateDevice();
         CreatePipeline();
         ImGui.CreateContext();
-        var io = ImGui.GetIO();
-        io.ConfigFlags |= ImGuiConfigFlags.NavEnableKeyboard;
         ImGuiImplD3D11.SetCurrentContext(ImGui.GetCurrentContext());
         ImGuiImplD3D11.Init(new ImGuiDevicePtr((Hexa.NET.ImGui.Backends.D3D11.ID3D11Device*)device.NativePointer),
                             new ImGuiContextPtr11((Hexa.NET.ImGui.Backends.D3D11.ID3D11DeviceContext*)context.NativePointer));
@@ -177,6 +177,8 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         zone = next;
         scene = nextScene;
         lights = BuildLights();
+        BuildSources();
+        BuildGlows();
         selected = solo = -1;
         stack.Clear();
         Win32.SetWindowText(hwnd, $"Lumina map editor: {zone.Name} ({zone.Territory})");
@@ -236,6 +238,8 @@ internal sealed unsafe partial class ViewerApp : IDisposable
                 looking = msg == Win32.WM_RBUTTONDOWN && !io.WantCaptureMouse;
                 lastMouse = new Vector2(Win32.Low(l), Win32.High(l));
                 if (looking)
+                    ReleaseTextInput();
+                if (looking)
                     Win32.SetCapture(h);
                 else
                     Win32.ReleaseCapture();
@@ -244,6 +248,8 @@ internal sealed unsafe partial class ViewerApp : IDisposable
                 io.AddMouseButtonEvent(2, msg == Win32.WM_MBUTTONDOWN);
                 orbiting = msg == Win32.WM_MBUTTONDOWN && !io.WantCaptureMouse && selected >= 0;
                 lastMouse = new Vector2(Win32.Low(l), Win32.High(l));
+                if (orbiting)
+                    ReleaseTextInput();
                 if (orbiting)
                     Win32.SetCapture(h);
                 else
@@ -324,8 +330,9 @@ internal sealed unsafe partial class ViewerApp : IDisposable
     private void ReleaseTargets()
     {
         context.OMSetRenderTargets((ID3D11RenderTargetView)null!, null);
-        foreach (var d in new IDisposable?[] { backBufferSrgb, backBuffer, backTexture, albedoRtv, albedoSrv, albedo, normalRtv, normalSrv, normal, hdrRtv, hdrSrv, hdr, depthDsv, depthSrv, depth })
+        foreach (var d in new IDisposable?[] { offSrgb, off, offTexture, backBufferSrgb, backBuffer, backTexture, albedoRtv, albedoSrv, albedo, normalRtv, normalSrv, normal, hdrRtv, hdrSrv, hdr, depthDsv, depthSrv, depth })
             d?.Dispose();
+        (offSrgb, off, offTexture) = (null, null, null);
     }
 
     private void Resize()
@@ -344,6 +351,7 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         var meshVsCode = Compile("MeshVS", "vs_5_0");
         meshVs = device.CreateVertexShader(meshVsCode.Span);
         meshPs = device.CreatePixelShader(Compile("MeshPS", "ps_5_0").Span);
+        probePs = device.CreatePixelShader(Compile("ProbePS", "ps_5_0").Span);
         fullVs = device.CreateVertexShader(Compile("FullScreenVS", "vs_5_0").Span);
         ambientPs = device.CreatePixelShader(Compile("AmbientPS", "ps_5_0").Span);
         lightVs = device.CreateVertexShader(Compile("LightVS", "vs_5_0").Span);
@@ -366,6 +374,7 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         lightSrv = device.CreateShaderResourceView(lightBuffer);
         sampler = device.CreateSamplerState(new SamplerDescription(Filter.Anisotropic, TextureAddressMode.Wrap, TextureAddressMode.Wrap, TextureAddressMode.Wrap, 0, 8));
         depthGreater = device.CreateDepthStencilState(new DepthStencilDescription(true, DepthWriteMask.All, ComparisonFunction.Greater));
+        depthLess = device.CreateDepthStencilState(new DepthStencilDescription(true, DepthWriteMask.All, ComparisonFunction.Less));
         depthOff = device.CreateDepthStencilState(new DepthStencilDescription(false, DepthWriteMask.Zero));
         opaque = device.CreateBlendState(BlendDescription.Opaque);
         additive = device.CreateBlendState(new BlendDescription(Blend.One, Blend.One));
@@ -391,10 +400,27 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         io.DisplaySize = new Vector2(width, height);
         io.DeltaTime = dt;
         MoveCamera(dt, io);
+        RenderTo(backBufferSrgb, backBuffer, PanelDrawn);
+        if (capture != null)
+        {
+            var done = capture;
+            capture = null;
+            var (rgba, w, h) = ReadBack(backTexture, captureShrink);
+            done.TrySetResult(Png.Encode(rgba, w, h));
+        }
+        swapChain.Present(1, PresentFlags.None);
+    }
 
+    /// <summary>One view of the zone, with markers and optionally the panel, into the given targets (window-sized).</summary>
+    private void RenderTo(ID3D11RenderTargetView srgbTarget, ID3D11RenderTargetView target, bool panel)
+    {
         var forward = Forward();
         var view = Matrix4x4.CreateLookAt(cameraPos, cameraPos + forward, Vector3.UnitY);
         var proj = ReversedPerspective(MathF.PI / 3, (float)width / height);
+        // Centre the view in the part of the window the panel leaves free.
+        var shift = panel ? PanelWidth / width : 0f;
+        proj.M31 += shift * proj.M34;
+        proj.M41 += shift * proj.M44;
         viewProj = view * proj;
         Matrix4x4.Invert(viewProj, out var inv);
         var frame = new FrameConstants
@@ -416,25 +442,7 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         context.OMSetRenderTargets([albedoRtv!, normalRtv!], depthDsv);
         context.OMSetDepthStencilState(depthGreater);
         context.OMSetBlendState(opaque);
-        context.IASetInputLayout(meshLayout);
-        context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
-        context.VSSetShader(meshVs);
-        context.PSSetShader(meshPs);
-        var threshold = float.NaN;
-        foreach (var g in scene.Groups)
-            foreach (var part in g.Parts)
-            {
-                if (part.AlphaThreshold != threshold)
-                {
-                    threshold = part.AlphaThreshold;
-                    var dc = new DrawConstants { AlphaThreshold = threshold };
-                    context.UpdateSubresource(in dc, drawCb);
-                }
-                context.IASetVertexBuffers(0, [part.Vertices, scene.InstanceBuffer!], [(uint)sizeof(ZoneScene.Vertex), (uint)sizeof(ZoneScene.Instance)], [0u, 0u]);
-                context.IASetIndexBuffer(part.Indices, Format.R16_UInt, 0);
-                context.PSSetShaderResource(0, part.Texture);
-                context.DrawIndexedInstanced(part.IndexCount, g.InstanceCount, 0, 0, g.FirstInstance);
-            }
+        DrawScene(meshPs);
 
         context.OMSetRenderTargets(hdrRtv!, null);
         context.OMSetDepthStencilState(depthOff);
@@ -461,7 +469,7 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         }
 
         context.OMSetBlendState(opaque);
-        context.OMSetRenderTargets(backBufferSrgb, null);
+        context.OMSetRenderTargets(srgbTarget, null);
         context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         context.PSSetShaderResource(4, hdrSrv!);
         context.VSSetShader(fullVs);
@@ -469,51 +477,71 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         context.Draw(3, 0);
         context.PSSetShaderResources(1, new ID3D11ShaderResourceView[6]);
 
-        context.OMSetRenderTargets(backBuffer, null);
+        context.OMSetRenderTargets(target, null);
         ImGuiImplD3D11.NewFrame();
         ImGui.NewFrame();
         DrawMarkers();
-        if (showPanel && (capture == null || captureWithPanel))
+        DrawCaption();
+        if (panel)
             DrawPanel();
         ImGui.Render();
         ImGuiImplD3D11.RenderDrawData(ImGui.GetDrawData());
-        if (capture != null)
-        {
-            var done = capture;
-            capture = null;
-            done.TrySetResult(ReadBackBuffer());
-        }
-        swapChain.Present(1, PresentFlags.None);
     }
 
     /// <summary>The next frame as PNG.</summary>
-    public Task<byte[]> Capture(bool withPanel) => Invoke(() =>
+    public Task<byte[]> Capture(bool withPanel, int shrink = 1) => Invoke(() =>
     {
+        if (capture != null)
+            return capture.Task.ContinueWith(_ => Capture(withPanel, shrink), TaskScheduler.Default).Unwrap();
         captureWithPanel = withPanel;
+        captureShrink = Math.Clamp(shrink, 1, 4);
         capture = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         return capture.Task;
     }).Unwrap();
 
-    private byte[] ReadBackBuffer()
+    /// <summary>A texture's pixels, alpha forced opaque, averaged down by <paramref name="shrink"/>.</summary>
+    private (byte[] Rgba, int Width, int Height) ReadBack(ID3D11Texture2D texture, int shrink)
     {
-        var desc = backTexture.Description;
+        var desc = texture.Description;
         desc.Usage = ResourceUsage.Staging;
         desc.BindFlags = BindFlags.None;
         desc.CPUAccessFlags = CpuAccessFlags.Read;
         desc.MiscFlags = ResourceOptionFlags.None;
+        int tw = (int)desc.Width, th = (int)desc.Height;
         using var staging = device.CreateTexture2D(desc);
-        context.CopyResource(staging, backTexture);
+        context.CopyResource(staging, texture);
         var map = context.Map(staging, 0, MapMode.Read);
-        var rgba = new byte[width * height * 4];
-        for (var y = 0; y < height; y++)
-            new ReadOnlySpan<byte>((byte*)map.DataPointer + y * map.RowPitch, width * 4).CopyTo(rgba.AsSpan(y * width * 4));
+        var rgba = new byte[tw * th * 4];
+        for (var y = 0; y < th; y++)
+            new ReadOnlySpan<byte>((byte*)map.DataPointer + y * map.RowPitch, tw * 4).CopyTo(rgba.AsSpan(y * tw * 4));
         context.Unmap(staging, 0);
-        for (var i = 3; i < rgba.Length; i += 4)
-            rgba[i] = 0xFF;
-        return Png.Encode(rgba, width, height);
+        var n = Math.Max(1, shrink);
+        int w = tw / n, h = th / n;
+        var small = n == 1 ? rgba : new byte[w * h * 4];
+        if (n > 1)
+            for (var y = 0; y < h; y++)
+                for (var x = 0; x < w; x++)
+                    for (var c = 0; c < 3; c++)
+                    {
+                        var sum = 0;
+                        for (var dy = 0; dy < n; dy++)
+                            for (var dx = 0; dx < n; dx++)
+                                sum += rgba[((y * n + dy) * tw + x * n + dx) * 4 + c];
+                        small[(y * w + x) * 4 + c] = (byte)(sum / (n * n));
+                    }
+        for (var i = 3; i < small.Length; i += 4)
+            small[i] = 0xFF;
+        return (small, w, h);
     }
 
     private Vector3 Forward() => new(-MathF.Sin(yaw) * MathF.Cos(pitch), MathF.Sin(pitch), -MathF.Cos(yaw) * MathF.Cos(pitch));
+
+    /// <summary>Clicking into the scene ends typing in the panel, so the movement keys work again.</summary>
+    private static void ReleaseTextInput()
+    {
+        ImGuiP.ClearActiveID();
+        ImGuiP.FocusWindow(null, ImGuiFocusRequestFlags.None);
+    }
 
     private void MoveCamera(float dt, ImGuiIOPtr io)
     {
@@ -529,7 +557,8 @@ internal sealed unsafe partial class ViewerApp : IDisposable
                 cameraPos = target - Forward() * distance;
         }
         lastMouse = mouse;
-        if (io.WantCaptureKeyboard || Win32.GetForegroundWindow() != hwnd)
+        // The panel takes keys only while text is typed into it.
+        if (io.WantTextInput || Win32.GetForegroundWindow() != hwnd)
             return;
         static bool Down(int vk) => (Win32.GetKeyState(vk) & 0x8000) != 0;
         var f = Forward();
@@ -546,6 +575,30 @@ internal sealed unsafe partial class ViewerApp : IDisposable
     }
 
     /// <summary>Right-handed perspective with depth 1 at the near plane and 0 at the far plane.</summary>
+    /// <summary>Every mesh of the zone with the current frame constants and targets.</summary>
+    private void DrawScene(ID3D11PixelShader ps)
+    {
+        context.IASetInputLayout(meshLayout);
+        context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        context.VSSetShader(meshVs);
+        context.PSSetShader(ps);
+        var threshold = float.NaN;
+        foreach (var g in scene.Groups)
+            foreach (var part in g.Parts)
+            {
+                if (part.AlphaThreshold != threshold)
+                {
+                    threshold = part.AlphaThreshold;
+                    var dc = new DrawConstants { AlphaThreshold = threshold };
+                    context.UpdateSubresource(in dc, drawCb);
+                }
+                context.IASetVertexBuffers(0, [part.Vertices, scene.InstanceBuffer!], [(uint)sizeof(ZoneScene.Vertex), (uint)sizeof(ZoneScene.Instance)], [0u, 0u]);
+                context.IASetIndexBuffer(part.Indices, Format.R16_UInt, 0);
+                context.PSSetShaderResource(0, part.Texture);
+                context.DrawIndexedInstanced(part.IndexCount, g.InstanceCount, 0, 0, g.FirstInstance);
+            }
+    }
+
     private static Matrix4x4 ReversedPerspective(float fovY, float aspect)
     {
         var y = 1f / MathF.Tan(fovY / 2);
@@ -562,7 +615,7 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         return screen.X >= 0 && screen.Y >= 0 && screen.X < width && screen.Y < height;
     }
 
-    private bool MarkerShown(int i) => Shown(lights[i]) && (solo < 0 || solo == i)
+    private bool MarkerShown(int i) => Shown(lights[i]) && Soloed(i)
                                        && Vector3.Distance(lights[i].Position, cameraPos) <= markerDistance;
 
     /// <summary>Selects the nearest marker under the cursor; every marker there goes into the stack list.</summary>
@@ -594,9 +647,15 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         if (selected < 0 || selected >= lights.Count)
             return;
         var sel = lights[selected];
+        DrawGlowsAndEffects(draw, sel.Position);
         var white = ImGui.ColorConvertFloat4ToU32(new Vector4(1, 1, 1, 0.85f));
         var cyan = ImGui.ColorConvertFloat4ToU32(new Vector4(0.3f, 0.9f, 1f, 0.9f));
         var yellow = ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 0.9f, 0.2f, 0.9f));
+        if (sel.Moved != Vector3.Zero && ToScreen(sel.Instance.Position, out var was) && ToScreen(sel.Position, out var now))
+        {
+            draw.AddLine(was, now, ImGui.ColorConvertFloat4ToU32(new Vector4(0.7f, 0.7f, 0.7f, 0.9f)), 1.5f);
+            draw.AddCircleFilled(was, 4f, ImGui.ColorConvertFloat4ToU32(new Vector4(0.6f, 0.6f, 0.6f, 1f)));
+        }
         if (ToScreen(sel.Position, out var at))
             foreach (var m in sel.Fixture.Meshes.Concat(sel.Fixture.Effects))
                 if (ToScreen(zone.Instances[m].Position, out var ms))
@@ -629,6 +688,16 @@ internal sealed unsafe partial class ViewerApp : IDisposable
             }
     }
 
+    private void DrawWorldBox(ImDrawListPtr draw, Vector3 min, Vector3 max, uint colour)
+    {
+        for (var e = 0; e < BoxEdges.Length; e++)
+        {
+            var (i0, i1) = BoxEdges[e];
+            if (ToScreenUnclamped(Corner((min, max), i0), out var p0) && ToScreenUnclamped(Corner((min, max), i1), out var p1))
+                draw.AddLine(p0, p1, colour, 1.5f);
+        }
+    }
+
     private static readonly (int, int)[] BoxEdges = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
 
     private static Vector3 Corner((Vector3 Min, Vector3 Max) b, int i) =>
@@ -646,14 +715,41 @@ internal sealed unsafe partial class ViewerApp : IDisposable
 
     private void DrawPanel()
     {
-        ImGui.SetNextWindowPos(new Vector2(10, 10), ImGuiCond.FirstUseEver);
-        ImGui.SetNextWindowSize(new Vector2(460, 680), ImGuiCond.FirstUseEver);
-        ImGui.Begin("Zone");
-        ImGui.Text($"{zone.Name} ({zone.Territory})  {frameMs:0.0} ms");
-        ImGui.Text($"{scene.Groups.Count} models, {scene.Triangles / 1e6:0.0} M triangles, {visibleLights} lights drawn");
+        ImGui.SetNextWindowPos(new Vector2(0, 0));
+        ImGui.SetNextWindowSize(new Vector2(PanelWidth, height));
+        ImGui.Begin("Zone", ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoTitleBar);
+        ImGui.Text(zone.Name);
+        ImGui.SameLine();
+        ImGui.TextDisabled($"territory {zone.Territory}   {frameMs:0.0} ms");
+        if (!ImGui.BeginTabBar("tabs"))
+        {
+            ImGui.End();
+            return;
+        }
+        if (ImGui.BeginTabItem("Review"))
+        {
+            DrawReview();
+            ImGui.EndTabItem();
+        }
+        if (ImGui.BeginTabItem("View"))
+        {
+            DrawViewTab();
+            ImGui.EndTabItem();
+        }
+        ImGui.EndTabBar();
+        ImGui.End();
+    }
+
+    private float PanelWidth => MathF.Min(520f, width * 0.4f);
+
+    private bool PanelDrawn => showPanel && (capture == null || captureWithPanel);
+
+    private void DrawViewTab()
+    {
+        ImGui.TextDisabled($"{scene.Groups.Count} models, {scene.Triangles / 1e6:0.0} M triangles, {visibleLights} lights drawn");
         ImGui.Text($"lights: {lights.Count(l => !l.Fixture.Floating)} attached, {lights.Count(l => l.Fixture.Floating)} not in a fixture group, "
                    + $"{lights.Count(l => l.Clip != null)} clipped");
-        ImGui.Text("right mouse: look   middle mouse: orbit the selected light   WASD/QE: move   shift: fast   wheel: speed");
+        ImGui.TextDisabled("right mouse: look   middle mouse: orbit the selected light\nWASD/QE: move   shift: fast   wheel: speed (zoom while orbiting)");
         ImGui.Separator();
         ImGui.SliderFloat("exposure", ref exposure, 0.05f, 8f, "%.2f", ImGuiSliderFlags.Logarithmic);
         ImGui.SliderFloat("sun (viewer)", ref sun, 0f, 3f);
@@ -670,10 +766,13 @@ internal sealed unsafe partial class ViewerApp : IDisposable
         {
             ImGui.TextWrapped(Describe(selected));
             if (ImGui.Button("go to"))
-                Focus(selected, 6f);
+                AutoView(selected);
             ImGui.SameLine();
             if (ImGui.Button(solo == selected ? "show all" : "solo"))
+            {
                 solo = solo == selected ? -1 : selected;
+                soloGroup = null;
+            }
             if (stack.Count > 1)
             {
                 ImGui.Text($"{stack.Count} lights under the cursor:");
@@ -694,18 +793,17 @@ internal sealed unsafe partial class ViewerApp : IDisposable
             {
                 selected = i;
                 stack.Clear();
-                Focus(i, 6f);
+                AutoView(i);
             }
         }
         ImGui.EndChild();
-        ImGui.End();
     }
 
     public void Dispose()
     {
         scene?.Dispose();
         ReleaseTargets();
-        foreach (var d in new IDisposable?[] { meshVs, fullVs, lightVs, meshPs, ambientPs, lightPs, tonemapPs, meshLayout, frameCb, drawCb, lightBuffer,
+        foreach (var d in new IDisposable?[] { probePs, probeDepth, probeStaging, probeDsv, probeCb, meshVs, fullVs, lightVs, meshPs, ambientPs, lightPs, tonemapPs, meshLayout, frameCb, drawCb, lightBuffer,
                                                 lightSrv, attenuationSrv, sampler, depthGreater, depthOff, additive, opaque, noCull, swapChain, context, device })
             d?.Dispose();
     }

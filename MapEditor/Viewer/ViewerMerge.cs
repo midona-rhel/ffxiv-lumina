@@ -1,0 +1,208 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Numerics;
+using System.Text;
+
+namespace FFXIVLumina.MapEditor.Viewer;
+
+/// <summary>
+/// Several lights on one physical source become one: the kept light carries their energy (and may become a point
+/// light), the others are folded into it. A leak check measures how much of a light's output lands on surfaces it
+/// cannot see, which a point light inside a lamp can do through walls its clipping box does not stop.
+/// Sources that need this go to the second, stronger reviewer.
+/// </summary>
+internal sealed partial class ViewerApp
+{
+    private const float OnGlow = 0.15f, MergeReach = 1.5f;
+
+    /// <summary>Drawn lights sitting in or on a glowing part, other than <paramref name="exclude"/>.</summary>
+    private List<int> LightsOn(Glow g, ICollection<int>? exclude)
+    {
+        var index = glows.IndexOf(g);
+        return Enumerable.Range(0, lights.Count)
+            .Where(i => lights[i].MergedInto == null && exclude?.Contains(i) != true && BoxDistance(lights[i].Position, g.Min, g.Max) <= OnGlow
+                        && Reach(lights[i].Position, index).Distance <= OnGlow)
+            .ToList();
+    }
+
+    private LightSource SourceOf(int i) => sources.First(x => x.Types.Contains(TypeKey(lights[i])));
+
+    private string OwnerText(Glow g, ICollection<int>? exclude)
+    {
+        var on = LightsOn(g, exclude);
+        return on.Count == 0 ? "no other light on it"
+            : "ALREADY CARRIES " + string.Join(", ", on.Select(i => $"light {lights[i].Instance.Key} ({ShapeName(lights[i].Shape)}, source {SourceOf(i).Key}, {Entry(SourceOf(i)).Outcome})"));
+    }
+
+    /// <summary>
+    /// A source needs the second reviewer when it holds several lights, when the glowing part it belongs to already
+    /// carries another light, or when the first reviewer handed it on.
+    /// </summary>
+    private bool Hard(int s)
+    {
+        var source = sources[s];
+        if (Entry(source).Escalated == true || source.Copies[0].Count > 1)
+            return true;
+        return Enumerable.Range(0, source.Copies.Count).Any(c => CopyLamp(s, c).Others.Count > 0);
+    }
+
+    /// <summary>One copy against its nearest glowing part: how far its light is from it, and other lights already on it.</summary>
+    private (GlowReach? Lamp, List<int> Others) CopyLamp(int s, int c)
+    {
+        var copy = sources[s].Copies[c];
+        var near = GlowsNear(lights[copy[0]].Position, GlowRadius).FirstOrDefault();
+        return near.Glow.Material == null ? (null, new List<int>()) : (near, LightsOn(near.Glow, copy));
+    }
+
+    /// <summary>
+    /// Copies that differ from the shown one: off their glowing part while it is on, on a different kind of part, or with
+    /// another light already on their lamp. One verdict covers all copies, so these decide it as much as the shown copy.
+    /// </summary>
+    private string CopiesText(int s, int shown)
+    {
+        var source = sources[s];
+        if (source.Copies.Count < 2)
+            return "";
+        static string State(GlowReach? r) => r is not { } x ? "no glowing part within 3 m"
+            : x.Distance <= OnGlow ? $"on {x.Glow.Material}" : $"{x.Distance:0.00} m from {x.Glow.Material}";
+        var states = Enumerable.Range(0, source.Copies.Count).Select(c => CopyLamp(s, c)).ToList();
+        var mine = State(states[shown].Lamp);
+        var odd = Enumerable.Range(0, states.Count).Where(c => c != shown && (State(states[c].Lamp) != mine || states[c].Others.Count > 0)).ToList();
+        var sb = new StringBuilder($"all {source.Copies.Count} copies: {states.Count(x => x.Lamp is { } r && r.Distance <= OnGlow)} on a glowing part, "
+                                   + $"{states.Count(x => x.Others.Count > 0)} whose lamp already carries another light; ");
+        if (odd.Count == 0)
+            return sb.Append("the others match the shown copy.").ToString();
+        sb.AppendLine($"{odd.Count} differ from the shown copy ({mine}):");
+        foreach (var c in odd.Take(10))
+            sb.AppendLine($"  copy {c}: {State(states[c].Lamp)}"
+                          + (states[c].Others.Count > 0 ? "; its lamp ALREADY CARRIES " + string.Join(", ", states[c].Others.Select(i => $"light {lights[i].Instance.Key} (source {SourceOf(i).Key})")) : ""));
+        if (odd.Count > 10)
+            sb.AppendLine($"  ... {odd.Count - 10} more (review_views with copy n shows any of them)");
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// How much of a light's output lands on surfaces it cannot see: per direction it shines, the nearest surface and
+    /// the farthest surface it lights (in range, in its clipping box, facing it). A lit surface well behind the nearest
+    /// one is light through a wall. Measured as drawn, and as a point light. Render thread only.
+    /// </summary>
+    private string LeakText(int i)
+    {
+        var l = lights[i];
+        var (near, viewProjs) = ProbeDepth(l.Position, l);
+        var (far, _) = ProbeDepth(l.Position, l, litOnly: true);
+        var cosCone = l.Shape == 3 ? l.Gpu.Axis.W : -2f;
+        double all = 0, cone = 0, coneWall = 0, coneLeak = 0, pointLeak = 0;
+        var nearestLeak = float.MaxValue;
+        for (var f = 0; f < 6; f++)
+        {
+            Matrix4x4.Invert(viewProjs[f], out var inv);
+            for (var y = 0; y < ProbeSize; y++)
+                for (var x = 0; x < ProbeSize; x++)
+                {
+                    var nx = (x + 0.5f) / ProbeSize * 2 - 1;
+                    var ny = 1 - (y + 0.5f) / ProbeSize * 2;
+                    var weight = 1.0 / Math.Pow(1 + nx * nx + ny * ny, 1.5);
+                    var p = Vector4.Transform(new Vector4(nx, ny, 1f, 1f), inv);
+                    var dir = Vector3.Normalize(new Vector3(p.X, p.Y, p.Z) / p.W - l.Position);
+                    var k = y * ProbeSize + x;
+                    var leak = far[f][k] > near[f][k] + 0.25f;
+                    all += weight;
+                    if (leak)
+                        pointLeak += weight;
+                    if (Vector3.Dot(dir, l.Forward) < cosCone)
+                        continue;
+                    cone += weight;
+                    if (near[f][k] < l.Range)
+                        coneWall += weight;
+                    if (leak)
+                    {
+                        coneLeak += weight;
+                        nearestLeak = MathF.Min(nearestLeak, near[f][k]);
+                    }
+                }
+        }
+        var sb = new StringBuilder($"leak check for {l.Instance.Key} (range {l.Range:0.#} m, clipping box {(l.Clip != null ? "yes" : "none")}, game bg shadows {l.Params.BgShadow}): ");
+        sb.Append($"as drawn ({ShapeName(l.Shape)}): a surface within range in {100 * coneWall / Math.Max(cone, 1e-9):0}% of its output, "
+                  + $"light through a wall onto a surface it cannot see in {100 * coneLeak / Math.Max(cone, 1e-9):0}%");
+        if (coneLeak > 0)
+            sb.Append($" (nearest such wall {nearestLeak:0.0} m away)");
+        if (l.Shape != 2)
+            sb.Append($"; as a point light: through a wall in {100 * pointLeak / all:0}% of its output");
+        return sb.Append('.').ToString();
+    }
+
+    public string ReviewLeak(string key) => LeakText(Find(key));
+
+    /// <summary>
+    /// Folds lights on one physical source into one: <paramref name="keepKey"/> stays and carries the energy of all
+    /// of them (or <paramref name="energy"/> times its own), optionally as a point light; <paramref name="mergeKeys"/>
+    /// are no longer drawn. Lights of one source change in every copy; lights from different sources change only here.
+    /// </summary>
+    public string ReviewMerge(string sourceKey, string keepKey, string[] mergeKeys, string? shape, float? energy)
+    {
+        var s = FindSource(sourceKey);
+        var entry = Entry(sources[s]);
+        if (shape != null && shape != "point" && shape != "keep")
+            throw new ArgumentException("shape is 'point' or omitted (keep the kept light's shape)");
+        // Sources the previous merge marked as merged are no longer merged, whether it is undone or replaced.
+        var folded = Enumerable.Range(0, lights.Count)
+            .Where(i => lights[i].MergedInto != null && entry.Edits != null
+                        && (entry.Edits.ContainsKey(TypeKey(lights[i])) || entry.Edits.ContainsKey(PlacedKey(lights[i].Instance))))
+            .Select(SourceOf).Distinct().Select(Entry).Where(e => e.MergedInto != null).ToList();
+        foreach (var other in folded)
+            review.SetMerged(other, null, "agent", "merge undone");
+        if (mergeKeys.Length == 0)
+        {
+            review.SetEdits(entry, null, "agent", "undid the merge");
+            ReloadLights();
+            return "merge undone.";
+        }
+        var keep = Find(keepKey);
+        var merged = mergeKeys.Select(Find).Distinct().Where(i => i != keep).ToList();
+        foreach (var i in merged)
+            if (Vector3.Distance(lights[i].Position, lights[keep].Position) > MergeReach)
+                throw new ArgumentException($"{lights[i].Instance.Key} is {Vector3.Distance(lights[i].Position, lights[keep].Position):0.00} m from {keepKey}; "
+                                            + $"only lights within {MergeReach} m of each other merge. Move or snap them onto the same glowing part first.");
+
+        // One source repeated across group copies: edit the light records so every copy merges alike.
+        var all = merged.Append(keep).ToList();
+        var sameSource = all.All(i => SourceOf(i) == sources[s]);
+        string KeyOf(int i) => sameSource ? TypeKey(lights[i]) : PlacedKey(lights[i].Instance);
+        static float Lum(ViewLight l) => (l.Params.RenderColour.X + l.Params.RenderColour.Y + l.Params.RenderColour.Z) / 3f;
+        var keptOwn = Lum(lights[keep]);
+        var factor = energy ?? (keptOwn > 1e-4f ? all.Sum(i => Lum(lights[i])) / keptOwn : 1f);
+        // The kept light's earlier energy (a split share) stays; the merge scales on top of the layout value.
+        var set = new Dictionary<string, ReviewStore.Edit>
+        {
+            [KeyOf(keep)] = new() { Energy = MathF.Round(factor, 3), Shape = shape == "point" ? "point" : null },
+        };
+        foreach (var i in merged)
+            set[KeyOf(i)] = new() { Into = lights[keep].Instance.Key.ToString() };
+        var what = $"merged {merged.Count} light(s) into {keepKey}: energy x{factor:0.##}{(shape == "point" ? ", now a point light" : "")}";
+        review.SetEdits(entry, set, "agent", what);
+
+        // A source whose lights were all folded into another source's light is settled by this merge.
+        foreach (var other in merged.Select(SourceOf).Distinct())
+            if (other.Copies.Count == 1 && other.Copies[0].All(merged.Contains))
+                review.SetMerged(Entry(other), keepKey, "agent", $"its light was merged into {keepKey} (source {sources[s].Key})");
+        ReloadLights();
+        return what + ".\n" + LeakText(Find(keepKey)) + "\nCall review_views to check, then review_verdict ok.";
+    }
+
+    public string ReviewEscalate(string key, string why)
+    {
+        if (string.IsNullOrWhiteSpace(why))
+            throw new ArgumentException("say why it needs the second reviewer");
+        review.Escalate(Entry(sources[FindSource(key)]), why);
+        ReleaseClaim(key);
+        return "handed on. " + ReviewStatus();
+    }
+
+    public string ReviewReopen(string key, string why, bool escalate)
+    {
+        review.Reopen(Entry(sources[FindSource(key)]), why, escalate);
+        return "reopened. " + ReviewStatus();
+    }
+}
