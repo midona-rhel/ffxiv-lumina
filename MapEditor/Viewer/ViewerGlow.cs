@@ -10,7 +10,7 @@ using Hexa.NET.ImGui;
 namespace FFXIVLumina.MapEditor.Viewer;
 
 /// <summary>A connected piece of a placed mesh whose material glows: box and triangles in world space.</summary>
-internal readonly record struct Glow(Vector3 Min, Vector3 Max, Vector3[] Triangles, Vector3 Emissive, string Material, PlacedInstance Part);
+internal readonly record struct Glow(Vector3 Min, Vector3 Max, Vector3[] Triangles, Vector3 Emissive, string Material, PlacedInstance Part, bool Lamp);
 
 /// <summary>Where a light sits against a glowing piece: enclosed by it, or how far from its glowing surface, and the nearest point of it.</summary>
 internal readonly record struct GlowReach(Glow Glow, bool Enclosed, float Surface, Vector3 Nearest)
@@ -28,8 +28,11 @@ internal readonly record struct GlowReach(Glow Glow, bool Enclosed, float Surfac
 internal sealed partial class ViewerApp
 {
     private const float GlowRadius = 3f;
-    /// <summary>Pieces this small are lamps: a light snaps into their middle, else onto the nearest point of the surface.</summary>
-    private const float LampSize = 1.5f;
+    /// <summary>
+    /// Pieces this small and this thick are lamps: a light snaps into their middle and counts as on the lamp anywhere in
+    /// its box. A thinner piece is a pane of a window or wall, however small: a light snaps onto its nearest point.
+    /// </summary>
+    private const float LampSize = 1.5f, LampDepth = 0.1f;
     private List<Glow> glows = new();
     private List<PlacedInstance> effects = new();
 
@@ -51,7 +54,7 @@ internal sealed partial class ViewerApp
                     a = Vector3.Min(a, world[k]);
                     b = Vector3.Max(b, world[k]);
                 }
-                glows.Add(new Glow(a, b, world, emissive, material, part));
+                glows.Add(new Glow(a, b, world, emissive, material, part, IsLamp(a, b, world)));
             }
         }
         effects = zone.Instances.Where(i => i.Active && i.Type == InstanceType.Vfx).ToList();
@@ -60,7 +63,29 @@ internal sealed partial class ViewerApp
 
     private static float BoxDistance(Vector3 p, Vector3 min, Vector3 max) => Vector3.Distance(Vector3.Clamp(p, min, max), p);
 
-    private static bool IsLamp(Glow g) => MathF.Max(MathF.Max(g.Max.X - g.Min.X, g.Max.Y - g.Min.Y), g.Max.Z - g.Min.Z) <= LampSize;
+    /// <summary>Small, and thick along its own facing (a pane turned at an angle has a thick box, but is flat).</summary>
+    private static bool IsLamp(Vector3 min, Vector3 max, Vector3[] t)
+    {
+        var size = max - min;
+        if (MathF.Max(MathF.Max(size.X, size.Y), size.Z) > LampSize)
+            return false;
+        var facing = Vector3.Zero;
+        for (var k = 0; k + 2 < t.Length; k += 3)
+        {
+            var n = Vector3.Cross(t[k + 1] - t[k], t[k + 2] - t[k]);
+            facing += Vector3.Dot(n, facing) < 0 ? -n : n;   // the back of a two-sided pane faces the same way
+        }
+        if (facing == Vector3.Zero)
+            return true;
+        facing = Vector3.Normalize(facing);
+        float lo = float.MaxValue, hi = float.MinValue;
+        foreach (var v in t)
+        {
+            lo = MathF.Min(lo, Vector3.Dot(v, facing));
+            hi = MathF.Max(hi, Vector3.Dot(v, facing));
+        }
+        return hi - lo >= LampDepth;
+    }
 
     private readonly Dictionary<(Vector3, int), GlowReach> reachCache = new();
 
@@ -83,9 +108,10 @@ internal sealed partial class ViewerApp
                 nearest = q;
             }
         }
-        // Enclosed: the glowing surface is hit on at least four of the six sides (lantern glass is often open top and bottom).
-        var enclosed = false;
-        if (BoxDistance(p, g.Min, g.Max) == 0f)
+        // Enclosed: inside a lamp's box (only its lit blocks are kept, so its glass has gaps a ray can pass), or the
+        // glowing surface is hit on at least four of the six sides (lantern glass is often open top and bottom).
+        var enclosed = BoxDistance(p, g.Min, g.Max) == 0f && g.Lamp;
+        if (!enclosed && BoxDistance(p, g.Min, g.Max) == 0f)
         {
             var sides = 0;
             foreach (var dir in new[] { Vector3.UnitX, -Vector3.UnitX, Vector3.UnitY, -Vector3.UnitY, Vector3.UnitZ, -Vector3.UnitZ })
@@ -166,7 +192,7 @@ internal sealed partial class ViewerApp
         {
             var g = r.Glow;
             var where = r.Enclosed ? "light INSIDE it (enclosed by its glowing surface)" : $"light {r.Surface:0.00} m from its glowing surface";
-            var target = IsLamp(g) ? $"its centre is {V((g.Min + g.Max) / 2 - p)} from the light" : $"its nearest glowing point is {V(r.Nearest - p)} from the light";
+            var target = g.Lamp ? $"its centre is {V((g.Min + g.Max) / 2 - p)} from the light" : $"its nearest glowing point is {V(r.Nearest - p)} from the light";
             sb.AppendLine($"  {g.Material} on {Path.GetFileName(g.Part.Asset)} ({g.Part.Key}): {where}, {target}, size {V(g.Max - g.Min)}, emissive {V(g.Emissive)}; {OwnerText(g, own)}");
         }
         var fx = EffectsNear(p, GlowRadius).Take(4).ToList();

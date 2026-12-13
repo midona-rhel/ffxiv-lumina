@@ -53,6 +53,7 @@ internal sealed class ZoneScene : IDisposable
 
     // The material constants g_AlphaThreshold and g_EmissiveColor.
     private const uint AlphaThresholdId = 0x29AC0223, EmissiveColorId = 0x38A64362;
+    private const float MinEmissive = 0.02f;
 
     /// <summary>The pieces of each model whose material glows (non-zero emissive colour): box and triangles in model space, with that colour.</summary>
     public Dictionary<string, List<(Vector3 Min, Vector3 Max, Vector3[] Triangles, Vector3 Emissive, string Material)>> GlowParts { get; } = new(StringComparer.Ordinal);
@@ -442,7 +443,8 @@ internal sealed class ZoneScene : IDisposable
             {
                 var at = c.ValueOffset / 4;
                 var e = new Vector3(file.ShaderValues[at], file.ShaderValues[at + 1], file.ShaderValues[at + 2]);
-                return e.X > 0 || e.Y > 0 || e.Z > 0 ? e : null;
+                // Near black is not a light: a leaf canopy has 0.01, the faintest lit glass 0.04.
+                return MathF.Max(MathF.Max(e.X, e.Y), e.Z) >= MinEmissive ? e : null;
             }
         return null;
     }

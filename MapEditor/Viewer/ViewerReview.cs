@@ -413,15 +413,26 @@ internal sealed partial class ViewerApp
             .Where(x => x.Glow.Part.Key.ToString() == partKey && (material == null || x.Glow.Material == material)).ToList();
         if (candidates.Count == 0)
             throw new ArgumentException($"no glowing part {partKey}{(material != null ? $" ({material})" : "")} within {GlowRadius} m of the light; use a part key from the glowing parts list");
-        // A lamp: into its middle. A bigger glowing surface: onto its nearest glowing point.
+        // A lamp: into its middle. A pane or bigger glowing surface: onto its nearest glowing point.
         var reach = candidates[0];
-        var target = IsLamp(reach.Glow) ? (reach.Glow.Min + reach.Glow.Max) / 2 : reach.Nearest;
+        var wanted = reach.Glow.Lamp ? (reach.Glow.Min + reach.Glow.Max) / 2 : reach.Nearest;
+        var target = wanted;
+        // The level lights only its clipping box with this light, so it stays inside it (a window light often sits on the
+        // box's side, lighting the room side only).
+        if (zone.LightClip(first.Instance) is { } box)
+        {
+            var o = wanted - layout;
+            var kept = Vector3.Clamp(new Vector3(Vector3.Dot(o, first.Right), Vector3.Dot(o, first.Up), Vector3.Dot(o, first.Forward)), box.Min, box.Max);
+            target = layout + kept.X * first.Right + kept.Y * first.Up + kept.Z * first.Forward;
+        }
         var g = reach.Glow;
         MoveSource(s, copy, target - layout, false, true, "agent");
         s = FindSource(key);
         first = lights[CopyOf(s, copy)[0]];
+        var capped = Vector3.Distance(target, wanted) > OnGlow
+            ? $"The part is outside the light's clipping box: kept inside it, {Vector3.Distance(target, wanted):0.00} m short.\n" : "";
         return $"{sources[s].Copies.Count} copies moved onto {g.Material} on {Path.GetFileName(g.Part.Asset)}: {first.Moved.Length():0.00} m from the layout position.\n"
-               + "Measured after the move: " + NearestGlowText(first.Position);
+               + capped + "Measured after the move: " + NearestGlowText(first.Position);
     }
 
     private string NearestGlowText(Vector3 p)
