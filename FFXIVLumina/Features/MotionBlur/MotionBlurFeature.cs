@@ -9,7 +9,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.MotionBlur;
 
@@ -80,17 +79,17 @@ internal sealed unsafe class MotionBlurFeature : Feature
         public Vector4 VelocityUnscale;
     }
 
-    /// <summary>The callbacks' user data. Kernel::Texture pointers only: their D3D views are read in the callback,
-    /// since a graphics-setting change re-creates them inside the same Texture.</summary>
+    /// <summary>Owned HDR views, referenced off-screen inputs or a callback-local back buffer.</summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct Arg
     {
         public Pipeline* Pipeline;
         public Targets* Targets;
-        public KernelTexture* A, B, C; // prep: velocity, depth copy, G3; blur: A = UiComposite (RTM+0x4E0)
+        public HeldTexture* A, B, C; // prep: velocity, depth copy, G3; blur: A = UiComposite (RTM+0x4E0)
         public nint ImageSrv;          // blur: non-zero when reading/writing Core HdrPostPipeline's linear HDR target
         public nint ImageRtv;          // blur: RTV of HdrPostPipeline (HDR mode) or UiComposite (SDR fallback)
-        public nint ImageTexture;      // blur: expected ID3D11Texture2D for UiComposite RTV (guards mid-flight resize)
+        public nint ImageTexture;      // recorded identity only for the swap chain
+        public BackBuffer Display;
         public Constants Constants;
     }
 
@@ -101,6 +100,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
     private uint displayFormat;
     private bool displayHasSrv;
     private CachedRtv imageRtv;
+    private BackBuffer backBuffer;
     private double cameraDelta;
     private Vector2 jitter, prevJitter, velocityUnscale;
     private CameraMatrix[]? lastMatrices; // formatted only when the bridge asks
@@ -254,19 +254,23 @@ internal sealed unsafe class MotionBlurFeature : Feature
             return;
 
         var (displayW, displayH) = Host.Geometry.DisplaySize;
-        var displayTex = (nint)display->D3D11Texture2D;
-        var displayDesc = D3D11.GetDesc(displayTex);
-        if (displayW == 0 || displayH == 0 || displayDesc.Width < displayW || displayDesc.Height < displayH || displayDesc.SampleCount != 1)
-        {
-            Fail("display target resizing or multisampled");
-            return;
-        }
         var hdrPost = Host.HdrPost;
         var hdrMode = hdrPost.Active && hdrPost.HdrSrv != 0 && hdrPost.HdrRtv != 0
                       && hdrPost.Width == displayW && hdrPost.Height == displayH;
-        displayFormat = hdrMode ? D3D11.FormatR16G16B16A16Float : displayDesc.Format;
-        displayHasSrv = hdrMode || display->D3D11ShaderResourceView != null;
-        uint copyFormat = displayHasSrv ? 0u : displayDesc.Format;
+        var useBackBuffer = !hdrMode && !display->Referenced;
+        var displayTex = !hdrMode && display->Referenced ? (nint)display->D3D11Texture2D : 0;
+        var displayDesc = displayTex != 0 ? D3D11.GetDesc(displayTex) : default;
+        var ready = hdrMode || (useBackBuffer
+            ? backBuffer.Prepare(Host, display, displayW, displayH)
+            : displayDesc.Width >= displayW && displayDesc.Height >= displayH && displayDesc.SampleCount == 1);
+        if (displayW == 0 || displayH == 0 || !ready)
+        {
+            Fail("display target unavailable or resizing");
+            return;
+        }
+        displayFormat = hdrMode ? D3D11.FormatR16G16B16A16Float : useBackBuffer ? backBuffer.Format : displayDesc.Format;
+        displayHasSrv = hdrMode || (!useBackBuffer && display->D3D11ShaderResourceView != null);
+        uint copyFormat = displayHasSrv ? 0u : displayFormat;
 
         var camera = Host.PerspectiveCamera;
         if (camera == null)
@@ -302,6 +306,8 @@ internal sealed unsafe class MotionBlurFeature : Feature
         {
             targetRtv = hdrPost.HdrRtv;
         }
+        else if (useBackBuffer)
+            targetRtv = 0;
         else
         {
             if (!imageRtv.Ensure(this, displayTex, displayDesc.Format))
@@ -315,7 +321,8 @@ internal sealed unsafe class MotionBlurFeature : Feature
         var blur = new Arg
         {
             Pipeline = pipeline, Targets = targets, A = display,
-            ImageSrv = hdrMode ? hdrPost.HdrSrv : 0, ImageRtv = targetRtv, ImageTexture = displayTex,
+            ImageSrv = hdrMode ? hdrPost.HdrSrv : 0, ImageRtv = targetRtv, ImageTexture = (nint)display->D3D11Texture2D,
+            Display = useBackBuffer ? backBuffer : default,
             Constants = constants,
         };
         var ok = Host.Params.PushBindCompute(context, PrepParamsBindKey)
@@ -420,7 +427,7 @@ internal sealed unsafe class MotionBlurFeature : Feature
 
     // ---- render thread ----
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     [UnmanagedCallersOnly]
     private static void RunPrep(void* argument)
@@ -495,27 +502,29 @@ internal sealed unsafe class MotionBlurFeature : Feature
     {
         var a = (Arg*)argument;
         var ctx = RenderHook.D3DContext();
-        if (ctx == 0 || a->ImageRtv == 0)
-            return;
-        if (a->ImageSrv == 0 && (a->A == null || (nint)a->A->D3D11Texture2D != a->ImageTexture))
+        if (ctx == 0 || (a->ImageSrv == 0 && (a->A == null || (nint)a->A->D3D11Texture2D != a->ImageTexture)))
             return;
         var p = a->Pipeline;
         var t = a->Targets;
         var c = &a->Constants;
-        nint colorRtv = a->ImageRtv;
+        using var display = a->Display.Open();
+        var back = a->ImageSrv == 0 && !a->A->Referenced;
+        var colorRtv = back ? display.Rtv : a->ImageRtv;
+        if (colorRtv == 0)
+            return;
         D3D11State saved;
         D3D11State.Capture(&saved, ctx);
         try
         {
             D3D11.UpdateSubresource(ctx, p->Constants, c);
-            // Stage E leaves UiComposite bound as the render target; unbind it before reading or copying it
+            // Unbind any current output before reading or copying the display texture.
             D3D11State.SetRenderTarget(ctx, 0);
-            nint color = a->ImageSrv != 0 ? a->ImageSrv : Srv(a->A);
+            nint color = a->ImageSrv != 0 ? a->ImageSrv : back ? 0 : Srv(a->A);
             if (color == 0)
             {
-                if (t->ColorCopy == 0 || t->ColorCopySrv == 0)
+                var source = back ? display.Texture : (nint)a->A->D3D11Texture2D;
+                if (t->ColorCopy == 0 || t->ColorCopySrv == 0 || !D3D11.CopyTopLeft(ctx, t->ColorCopy, source, c->Width, c->Height))
                     return;
-                D3D11.CopyTopLeft(ctx, t->ColorCopy, a->ImageTexture, c->Width, c->Height);
                 color = t->ColorCopySrv;
             }
             D3D11State.CsSetConstantBuffer(ctx, p->Constants);

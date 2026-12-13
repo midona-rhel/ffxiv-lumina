@@ -18,7 +18,7 @@ internal readonly record struct FrameGeometry(
             targets == null ? default : *(Vector2*)((byte*)targets + KernelOffsets.RenderTargets.VelocityScalePrev));
     }
 
-    public unsafe (uint Width, uint Height) RenderSizeFor(Texture* texture)
+    public unsafe (uint Width, uint Height) RenderSizeFor(HeldTexture* texture)
     {
         var (width, height) = RenderSize;
         if (width > 0 && height > 0 && width <= texture->AllocatedWidth && height <= texture->AllocatedHeight)

@@ -220,11 +220,11 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
         public Cube* Cube;
         public Readback* Readback;
         public int Count;
-        public fixed long Textures[KernelOffsets.Views.CaptureCount * GTargets];
+        public fixed long Textures[KernelOffsets.Views.CaptureCount * GTargets];   // HeldTexture*
         public ResolveConstants Ca, Cb, Cc;
         public RelightConstants Relight;
         public AmbientArray Ambient;
-        public KernelTexture* Atlas;   // the cascade atlas (null: no shadows, the relight's mask is 1)
+        public HeldTexture* Atlas;   // the cascade atlas (null: no shadows, the relight's mask is 1)
     }
 #pragma warning restore CS0649
 
@@ -240,7 +240,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
     {
         public Pipeline* Pipeline;
         public Cube* Cube;
-        public KernelTexture* Depth, Position;
+        public HeldTexture* Depth, Position;
         public LevelConstants Constants;
     }
 
@@ -837,7 +837,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
         if (!Running || pipeline == null || cube == null || capture == null || capture.Active == 0)
             return;
         var arg = new FrameArg { Pipeline = pipeline, Cube = cube };
-        var g = (KernelTexture**)arg.Textures;
+        var g = (HeldTexture**)arg.Textures;
         var cs = &arg.Ca;
         var relit = stackalloc uint[4];
         var relitCount = 0;
@@ -848,8 +848,8 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
                 continue;   // not drawn this frame: its G-buffer holds another face
             var k = arg.Count++;
             for (var t = 0; t < KernelOffsets.Views.GBufferTargets; t++)
-                g[k * GTargets + t] = (KernelTexture*)s->Gbuffer[t];
-            g[k * GTargets + 5] = s->Depth;
+                g[k * GTargets + t] = GameTextures.Hold((KernelTexture*)s->Gbuffer[t]);
+            g[k * GTargets + 5] = GameTextures.Hold(s->Depth);
             cs[k] = new ResolveConstants
             {
                 Right = new Vector4(s->Right, 0), Up = new Vector4(s->Up, 0), Forward = new Vector4(s->Forward, 0),
@@ -960,7 +960,7 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
 
     /// <summary>This frame's sun cascades into the relight's constants (as Features/Fog/FogVolume.cs reads them): world →
     /// cascade clip per cascade camera, up to the atlas's tile count; the atlas, or null with none found.</summary>
-    private KernelTexture* ReadCascades(RelightConstants* c)
+    private HeldTexture* ReadCascades(RelightConstants* c)
     {
         var rt = FrameTargets.Current;
         var m = Manager.Instance();
@@ -1144,11 +1144,10 @@ internal sealed unsafe partial class EnvProbeService : IDisposable
                 D3D11Views.CsSetUnorderedAccessView(ctx, 1, t->GeometryUav);
                 D3D11Views.CsSetShaderResource(ctx, 6, t->LevelSrv);
                 D3D11State.CsSetShader(ctx, p->Resolve);
-                var textures = (KernelTexture**)a->Textures;
+                var textures = (HeldTexture**)a->Textures;
                 var constants = &a->Ca;
                 for (var k = 0; k < a->Count; k++)
                 {
-                    // the views are read now, from the Kernel textures: a graphics-settings change re-creates them
                     var ok = true;
                     for (uint i = 0; i < GTargets; i++)
                     {
