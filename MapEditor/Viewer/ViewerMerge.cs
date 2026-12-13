@@ -142,7 +142,7 @@ internal sealed partial class ViewerApp
     public string ReviewLeak(string key) => LeakText(Find(key));
 
     /// <summary>
-    /// Folds lights on one physical source into one: <paramref name="keepKey"/> stays and carries the energy of all
+    /// Folds lights into one or two lamps: <paramref name="keepKey"/> names the lamps sharing the total energy
     /// of them (or <paramref name="energy"/> times its own), optionally as a point light; <paramref name="mergeKeys"/>
     /// are no longer drawn. Lights of one source change in every copy; lights from different sources change only here.
     /// </summary>
@@ -166,11 +166,39 @@ internal sealed partial class ViewerApp
             ReloadLights();
             return "merge undone.";
         }
-        // Usually one kept light. Lights between two lamps that each carry a light are shared by both: keep "A,B".
-        // A lamp light already folded into another one (its lamp's spot) is not drawn: the light carrying it is kept instead.
-        var keeps = keepKey.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(Find)
-            .Select(k => lights[k].MergedInto is { } into ? Find(into) : k).Distinct().ToList();
-        var merged = mergeKeys.Select(Find).Distinct().Where(i => !keeps.Contains(i)).ToList();
+        // Preview the replacement without the previous merge. No saved state changes until validation passes.
+        ReviewStore.Edit? OtherEdit(int i) => review.EditOf(TypeKey(lights[i]), PlacedKey(lights[i].Instance), entry);
+        float OtherEnergy(int i) => OtherEdit(i)?.Energy ?? 1f;
+        string? Target(int i) => MergeTarget(OtherEdit(i)?.Into, lights[i].Instance);
+        int WholeLight(string key)
+        {
+            int i = Find(key);
+            if (lights[i].Parts != 1)
+                throw new ArgumentException($"Undo the split of {key} before merging it.");
+            return i;
+        }
+        int Keeper(string key)
+        {
+            int k = WholeLight(key);
+            var visited = new HashSet<int>();
+            while (Target(k) is { } into)
+            {
+                if (!visited.Add(k))
+                    throw new ArgumentException($"Circular merge involving {key}.");
+                k = WholeLight(into);
+            }
+            return k;
+        }
+        var keys = keepKey.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (keys.Length is < 1 or > 2)
+            throw new ArgumentException("Choose one or two lamps to keep.");
+        var keeps = keys.Select(Keeper).Distinct().ToList();
+        var merged = mergeKeys.Select(WholeLight).Distinct().Where(i => !keeps.Contains(i)).ToList();
+        if (merged.Count == 0)
+            throw new ArgumentException("Choose a different light to merge into the kept light.");
+        foreach (var i in merged)
+            if (Target(i) is { } existing)
+                throw new ArgumentException($"{lights[i].Instance.Key} already contributes to {existing}. Undo that merge first.");
         foreach (var i in merged)
         {
             var p = lights[i].Position;
@@ -188,12 +216,11 @@ internal sealed partial class ViewerApp
         var sameSource = all.All(i => SourceOf(i) == sources[s]);
         string KeyOf(int i) => sameSource ? TypeKey(lights[i]) : PlacedKey(lights[i].Instance);
         static float Lum(ViewLight l) => (l.Params.RenderColour.X + l.Params.RenderColour.Y + l.Params.RenderColour.Z) / 3f;
-        // A kept light's energy from other sources' merges, without this source's earlier one.
-        float Others(int k) => lights[k].Energy - ((entry.Edits?.GetValueOrDefault(KeyOf(k))?.Energy ?? 1f) - 1f);
-        // The kept lights' energy plus what the merged lights carry now (earlier merges into them, a split share), shared
-        // equally by the kept lights. Edits of several merges add up (ReviewStore.EditOf), so each stores only its change.
-        var total = keeps.Sum(k => Lum(lights[k]) * Others(k)) + merged.Sum(i => Lum(lights[i]) * lights[i].Energy);
-        float Factor(int k) => energy ?? (Lum(lights[k]) > 1e-4f ? 1 + total / keeps.Count / Lum(lights[k]) - Others(k) : 1f);
+        // Share the total after removing this source's old contribution. Store only this source's change.
+        if (keeps.Any(k => Lum(lights[k]) <= 1e-4f) && energy == null)
+            throw new ArgumentException("A lamp with no base energy cannot receive a share.");
+        var total = all.Sum(i => Lum(lights[i]) * OtherEnergy(i));
+        float Factor(int k) => energy ?? (1 + total / keeps.Count / Lum(lights[k]) - OtherEnergy(k));
         var set = keeps.ToDictionary(KeyOf, k => new ReviewStore.Edit { Energy = MathF.Round(Factor(k), 3), Shape = shape == "point" ? "point" : null });
         int Nearest(int i) => keeps.MinBy(k => Vector3.Distance(lights[i].Position, lights[k].Position));
         foreach (var i in merged)
