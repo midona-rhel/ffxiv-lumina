@@ -166,11 +166,36 @@ internal sealed partial class ViewerApp
             ReloadLights();
             return "merge undone.";
         }
-        // A lamp light already folded into another one (its lamp's spot) is not drawn: the light carrying it is kept instead.
-        var keep = Find(keepKey);
-        if (lights[keep].MergedInto is { } into)
-            keep = Find(into);
-        var merged = mergeKeys.Select(Find).Distinct().Where(i => i != keep).ToList();
+        // Preview the replacement without the previous merge. No saved state changes until validation passes.
+        ReviewStore.Edit? OtherEdit(int i) => review.EditOf(TypeKey(lights[i]), PlacedKey(lights[i].Instance), entry);
+        float OtherEnergy(int i) => OtherEdit(i)?.Energy ?? 1f;
+        string? Target(int i) => MergeTarget(OtherEdit(i)?.Into, lights[i].Instance);
+        int WholeLight(string key)
+        {
+            int i = Find(key);
+            if (lights[i].Parts != 1)
+                throw new ArgumentException($"Undo the split of {key} before merging it.");
+            return i;
+        }
+        int Keeper(string key)
+        {
+            int k = WholeLight(key);
+            var visited = new HashSet<int>();
+            while (Target(k) is { } into)
+            {
+                if (!visited.Add(k))
+                    throw new ArgumentException($"Circular merge involving {key}.");
+                k = WholeLight(into);
+            }
+            return k;
+        }
+        var keep = Keeper(keepKey);
+        var merged = mergeKeys.Select(WholeLight).Distinct().Where(i => i != keep).ToList();
+        if (merged.Count == 0)
+            throw new ArgumentException("Choose a different light to merge into the kept light.");
+        foreach (var i in merged)
+            if (Target(i) is { } existing)
+                throw new ArgumentException($"{lights[i].Instance.Key} already contributes to {existing}. Undo that merge first.");
         foreach (var i in merged)
             if (Vector3.Distance(lights[i].Position, lights[keep].Position) > MergeReach)
                 throw new ArgumentException($"{lights[i].Instance.Key} is {Vector3.Distance(lights[i].Position, lights[keep].Position):0.00} m from {keepKey}; "
@@ -182,9 +207,9 @@ internal sealed partial class ViewerApp
         string KeyOf(int i) => sameSource ? TypeKey(lights[i]) : PlacedKey(lights[i].Instance);
         static float Lum(ViewLight l) => (l.Params.RenderColour.X + l.Params.RenderColour.Y + l.Params.RenderColour.Z) / 3f;
         var keptOwn = Lum(lights[keep]);
-        // What the merged lights carry now (earlier merges into them, a split share) on top of the kept light's own energy.
+        // What the merged lights carry now (earlier merges into them) on top of the kept light's own energy.
         // Edits of several merges add up (ReviewStore.EditOf), so each stores only its change.
-        var factor = energy ?? (keptOwn > 1e-4f ? 1 + merged.Sum(i => Lum(lights[i]) * lights[i].Energy) / keptOwn : 1f);
+        var factor = energy ?? (keptOwn > 1e-4f ? 1 + merged.Sum(i => Lum(lights[i]) * OtherEnergy(i)) / keptOwn : 1f);
         var set = new Dictionary<string, ReviewStore.Edit>
         {
             [KeyOf(keep)] = new() { Energy = MathF.Round(factor, 3), Shape = shape == "point" ? "point" : null },
