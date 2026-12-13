@@ -345,7 +345,7 @@
 {"Key":"sgb:bg/ffxiv/sea_s1/shared/for_bg/sgbg_s1t0_a0_lmp1.sgb#4","Verdict":"ok"},
 {"Key":"sgb:bg/ffxiv/sea_s1/shared/for_bg/sgbg_s1t0_a0_lmp2.sgb#7","Verdict":"ok"},
 {"Key":"sgb:bg/ffxiv/sea_s1/shared/for_bg/sgbg_s1t0_i00_lmp1.sgb#2","Verdict":"ok","Moves":{"sgb:bg/ffxiv/sea_s1/shared/for_bg/sgbg_s1t0_i00_lmp1.sgb#2":[0,-0.337,0]}},
-{"Key":"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#22","Verdict":"ok","Moves":{"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#22":[-0.002,-0.366,-0.028],"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#25":[-0.002,0.028,-0.366]},"Edits":{"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#25":{"Energy":1.207,"Shape":"point"},"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#22":{"Into":"00385D0F.19000000"}}},
+{"Key":"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#22","Verdict":"ok","Moves":{"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#22":[-0.002,-0.366,-0.028],"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#25":[-0.002,0.028,-0.366]},"Edits":{"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#25":{"Energy":1.207,"Shape":"point"},"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#22":{"Into":"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#25"}}},
 {"Key":"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb#28","Verdict":"question","Decision":"ok","Escalated":true},
 {"Key":"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01c.sgb#6","Verdict":"ok","Moves":{"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01c.sgb#6":[0.02,0.666,0.002]}},
 {"Key":"sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_04a.sgb#21","Verdict":"ok"},

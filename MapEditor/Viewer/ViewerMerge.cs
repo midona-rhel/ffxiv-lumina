@@ -16,12 +16,18 @@ internal sealed partial class ViewerApp
 {
     private const float OnGlow = 0.15f, MergeReach = 1.5f;
 
-    /// <summary>Drawn lights sitting in or on a glowing part, other than <paramref name="exclude"/>.</summary>
+    /// <summary>
+    /// Lights sitting in or on a glowing part, other than <paramref name="exclude"/>. A light merged into another still
+    /// counts: the part is lit, its energy just went to the kept light, which may hang off the part (a lamp's spot).
+    /// Unless it went into one of <paramref name="exclude"/>: then it is already part of their light.
+    /// </summary>
     private List<int> LightsOn(Glow g, ICollection<int>? exclude)
     {
         var index = glows.IndexOf(g);
+        var into = exclude?.Select(i => lights[i].Instance.Key.ToString()).ToHashSet();
         return Enumerable.Range(0, lights.Count)
-            .Where(i => lights[i].MergedInto == null && exclude?.Contains(i) != true && BoxDistance(lights[i].Position, g.Min, g.Max) <= OnGlow
+            .Where(i => exclude?.Contains(i) != true && into?.Contains(lights[i].MergedInto ?? "") != true
+                        && BoxDistance(lights[i].Position, g.Min, g.Max) <= OnGlow
                         && Reach(lights[i].Position, index).Distance <= OnGlow)
             .ToList();
     }
@@ -160,8 +166,36 @@ internal sealed partial class ViewerApp
             ReloadLights();
             return "merge undone.";
         }
-        var keep = Find(keepKey);
-        var merged = mergeKeys.Select(Find).Distinct().Where(i => i != keep).ToList();
+        // Preview the replacement without the previous merge. No saved state changes until validation passes.
+        ReviewStore.Edit? OtherEdit(int i) => review.EditOf(TypeKey(lights[i]), PlacedKey(lights[i].Instance), entry);
+        float OtherEnergy(int i) => OtherEdit(i)?.Energy ?? 1f;
+        string? Target(int i) => MergeTarget(OtherEdit(i)?.Into, lights[i].Instance);
+        int WholeLight(string key)
+        {
+            int i = Find(key);
+            if (lights[i].Parts != 1)
+                throw new ArgumentException($"Undo the split of {key} before merging it.");
+            return i;
+        }
+        int Keeper(string key)
+        {
+            int k = WholeLight(key);
+            var visited = new HashSet<int>();
+            while (Target(k) is { } into)
+            {
+                if (!visited.Add(k))
+                    throw new ArgumentException($"Circular merge involving {key}.");
+                k = WholeLight(into);
+            }
+            return k;
+        }
+        var keep = Keeper(keepKey);
+        var merged = mergeKeys.Select(WholeLight).Distinct().Where(i => i != keep).ToList();
+        if (merged.Count == 0)
+            throw new ArgumentException("Choose a different light to merge into the kept light.");
+        foreach (var i in merged)
+            if (Target(i) is { } existing)
+                throw new ArgumentException($"{lights[i].Instance.Key} already contributes to {existing}. Undo that merge first.");
         foreach (var i in merged)
             if (Vector3.Distance(lights[i].Position, lights[keep].Position) > MergeReach)
                 throw new ArgumentException($"{lights[i].Instance.Key} is {Vector3.Distance(lights[i].Position, lights[keep].Position):0.00} m from {keepKey}; "
@@ -173,14 +207,15 @@ internal sealed partial class ViewerApp
         string KeyOf(int i) => sameSource ? TypeKey(lights[i]) : PlacedKey(lights[i].Instance);
         static float Lum(ViewLight l) => (l.Params.RenderColour.X + l.Params.RenderColour.Y + l.Params.RenderColour.Z) / 3f;
         var keptOwn = Lum(lights[keep]);
-        var factor = energy ?? (keptOwn > 1e-4f ? all.Sum(i => Lum(lights[i])) / keptOwn : 1f);
-        // The kept light's earlier energy (a split share) stays; the merge scales on top of the layout value.
+        // What the merged lights carry now (earlier merges into them) on top of the kept light's own energy.
+        // Edits of several merges add up (ReviewStore.EditOf), so each stores only its change.
+        var factor = energy ?? (keptOwn > 1e-4f ? 1 + merged.Sum(i => Lum(lights[i]) * OtherEnergy(i)) / keptOwn : 1f);
         var set = new Dictionary<string, ReviewStore.Edit>
         {
             [KeyOf(keep)] = new() { Energy = MathF.Round(factor, 3), Shape = shape == "point" ? "point" : null },
         };
         foreach (var i in merged)
-            set[KeyOf(i)] = new() { Into = lights[keep].Instance.Key.ToString() };
+            set[KeyOf(i)] = new() { Into = sameSource ? KeyOf(keep) : lights[keep].Instance.Key.ToString() };
         foreach (var other in folded)
             review.SetMerged(other, null, "agent", "merge replaced");
         var what = $"merged {merged.Count} light(s) into {keepKey}: energy x{factor:0.##}{(shape == "point" ? ", now a point light" : "")}";
@@ -191,7 +226,7 @@ internal sealed partial class ViewerApp
             if (other.Copies.Count == 1 && other.Copies[0].All(merged.Contains))
                 review.SetMerged(Entry(other), keepKey, "agent", $"its light was merged into {keepKey} (source {sources[s].Key})");
         ReloadLights();
-        return what + ".\n" + LeakText(Find(keepKey)) + "\nCall review_views to check, then review_verdict ok.";
+        return what + ".\n" + LeakText(keep) + "\nCall review_views to check, then review_verdict ok.";
     }
 
     public string ReviewEscalate(string key, string why)
