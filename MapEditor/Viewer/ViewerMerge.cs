@@ -166,34 +166,42 @@ internal sealed partial class ViewerApp
             ReloadLights();
             return "merge undone.";
         }
+        // Usually one kept light. Lights between two lamps that each carry a light are shared by both: keep "A,B".
         // A lamp light already folded into another one (its lamp's spot) is not drawn: the light carrying it is kept instead.
-        var keep = Find(keepKey);
-        if (lights[keep].MergedInto is { } into)
-            keep = Find(into);
-        var merged = mergeKeys.Select(Find).Distinct().Where(i => i != keep).ToList();
+        var keeps = keepKey.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(Find)
+            .Select(k => lights[k].MergedInto is { } into ? Find(into) : k).Distinct().ToList();
+        var merged = mergeKeys.Select(Find).Distinct().Where(i => !keeps.Contains(i)).ToList();
         foreach (var i in merged)
-            if (Vector3.Distance(lights[i].Position, lights[keep].Position) > MergeReach)
-                throw new ArgumentException($"{lights[i].Instance.Key} is {Vector3.Distance(lights[i].Position, lights[keep].Position):0.00} m from {keepKey}; "
-                                            + $"only lights within {MergeReach} m of each other merge. Move or snap them onto the same glowing part first.");
+        {
+            var p = lights[i].Position;
+            var reach = keeps.Min(k => Vector3.Distance(p, lights[k].Position));
+            foreach (var a in keeps)
+                foreach (var b in keeps.Where(b => b != a))
+                    reach = MathF.Min(reach, SegmentDistance(p, lights[a].Position, lights[b].Position));
+            if (reach > MergeReach)
+                throw new ArgumentException($"{lights[i].Instance.Key} is {reach:0.00} m from {keepKey}; only lights within {MergeReach} m of a kept light, "
+                                            + "or of the line between two, merge. Move or snap them onto the same glowing part first.");
+        }
 
         // One source repeated across group copies: edit the light records so every copy merges alike.
-        var all = merged.Append(keep).ToList();
+        var all = merged.Concat(keeps).ToList();
         var sameSource = all.All(i => SourceOf(i) == sources[s]);
         string KeyOf(int i) => sameSource ? TypeKey(lights[i]) : PlacedKey(lights[i].Instance);
         static float Lum(ViewLight l) => (l.Params.RenderColour.X + l.Params.RenderColour.Y + l.Params.RenderColour.Z) / 3f;
-        var keptOwn = Lum(lights[keep]);
-        // What the merged lights carry now (earlier merges into them, a split share) on top of the kept light's own energy.
-        // Edits of several merges add up (ReviewStore.EditOf), so each stores only its change.
-        var factor = energy ?? (keptOwn > 1e-4f ? 1 + merged.Sum(i => Lum(lights[i]) * lights[i].Energy) / keptOwn : 1f);
-        var set = new Dictionary<string, ReviewStore.Edit>
-        {
-            [KeyOf(keep)] = new() { Energy = MathF.Round(factor, 3), Shape = shape == "point" ? "point" : null },
-        };
+        // A kept light's energy from other sources' merges, without this source's earlier one.
+        float Others(int k) => lights[k].Energy - ((entry.Edits?.GetValueOrDefault(KeyOf(k))?.Energy ?? 1f) - 1f);
+        // The kept lights' energy plus what the merged lights carry now (earlier merges into them, a split share), shared
+        // equally by the kept lights. Edits of several merges add up (ReviewStore.EditOf), so each stores only its change.
+        var total = keeps.Sum(k => Lum(lights[k]) * Others(k)) + merged.Sum(i => Lum(lights[i]) * lights[i].Energy);
+        float Factor(int k) => energy ?? (Lum(lights[k]) > 1e-4f ? 1 + total / keeps.Count / Lum(lights[k]) - Others(k) : 1f);
+        var set = keeps.ToDictionary(KeyOf, k => new ReviewStore.Edit { Energy = MathF.Round(Factor(k), 3), Shape = shape == "point" ? "point" : null });
+        int Nearest(int i) => keeps.MinBy(k => Vector3.Distance(lights[i].Position, lights[k].Position));
         foreach (var i in merged)
-            set[KeyOf(i)] = new() { Into = sameSource ? KeyOf(keep) : lights[keep].Instance.Key.ToString() };
+            set[KeyOf(i)] = new() { Into = sameSource ? KeyOf(Nearest(i)) : lights[Nearest(i)].Instance.Key.ToString() };
         foreach (var other in folded)
             review.SetMerged(other, null, "agent", "merge replaced");
-        var what = $"merged {merged.Count} light(s) into {keepKey}: energy x{factor:0.##}{(shape == "point" ? ", now a point light" : "")}";
+        var what = $"merged {merged.Count} light(s) into {keepKey}: energy {string.Join(", ", keeps.Select(k => $"x{Factor(k):0.##}"))}"
+                   + (shape == "point" ? ", now a point light" : "");
         review.SetEdits(entry, set, "agent", what);
 
         // A source whose lights were all folded into another source's light is settled by this merge.
@@ -201,7 +209,14 @@ internal sealed partial class ViewerApp
             if (other.Copies.Count == 1 && other.Copies[0].All(merged.Contains))
                 review.SetMerged(Entry(other), keepKey, "agent", $"its light was merged into {keepKey} (source {sources[s].Key})");
         ReloadLights();
-        return what + ".\n" + LeakText(keep) + "\nCall review_views to check, then review_verdict ok.";
+        return what + ".\n" + string.Join("\n", keeps.Select(LeakText)) + "\nCall review_views to check, then review_verdict ok.";
+    }
+
+    private static float SegmentDistance(Vector3 p, Vector3 a, Vector3 b)
+    {
+        var ab = b - a;
+        var t = ab.LengthSquared() > 0 ? Math.Clamp(Vector3.Dot(p - a, ab) / ab.LengthSquared(), 0f, 1f) : 0f;
+        return Vector3.Distance(p, a + t * ab);
     }
 
     public string ReviewEscalate(string key, string why)
