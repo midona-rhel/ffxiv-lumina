@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Numerics;
 using Lumina;
@@ -112,14 +113,11 @@ public sealed class ZoneLayout
     public Dictionary<(uint Key, uint Member), (Vector3 Min, Vector3 Max)> LightClips { get; } = new();
     public string LightClipPath { get; private set; } = "";
 
-    /// <summary>A light's clipping box: top-level lights by (own id, 0), lights in a shared group by (top-level key,
-    /// own id). Null when the level has none for it; deeper lights are not matched yet.</summary>
-    public (Vector3 Min, Vector3 Max)? LightClip(PlacedInstance light) => light.Depth switch
-    {
-        0 => LightClips.TryGetValue((light.FileId, 0), out var a) ? a : null,
-        1 => LightClips.TryGetValue((light.Key.InstanceKey, light.FileId), out var b) ? b : null,
-        _ => null,
-    };
+    /// <summary>A light's clipping box, by its layout key. The box file stores the member ids of nested shared groups with
+    /// the outermost in the lowest byte, the reverse of the key, so 00385D0F.09060000 is stored as (00385D0F, 0x609).
+    /// Null when the level has none for it.</summary>
+    public (Vector3 Min, Vector3 Max)? LightClip(PlacedInstance light) =>
+        LightClips.TryGetValue((light.Key.InstanceKey, BinaryPrimitives.ReverseEndianness(light.Key.SubId)), out var box) ? box : null;
 
     private readonly HashSet<ulong> keys = new();
     private readonly Dictionary<string, LayoutFile?> files = new(StringComparer.Ordinal);
