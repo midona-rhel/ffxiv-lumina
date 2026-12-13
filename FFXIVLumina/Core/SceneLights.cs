@@ -41,7 +41,12 @@ internal static unsafe class SceneLights
         public float CosInner { get; init; }     // spot: cos of the inner half angle; point: 1
         public float CosOuter { get; init; }     // spot: cos of the outer half angle; point: -2
         public float Distance { get; init; }     // from the camera to the edge of its range (≤ 0 inside it)
+        public bool NoSource { get; init; }      // lights a place but has no lamp, flame or window of its own
     }
+
+    /// <summary>Lights that the light review found to have no physical source, by their Scene.Light. Filled by the
+    /// Light feature; effects that draw a light as coming from somewhere (fog) leave them out.</summary>
+    public static readonly HashSet<nint> WithoutSource = new();
 
     private static readonly HashSet<int> near = new();
     private static readonly List<int> drop = new();
@@ -182,6 +187,7 @@ internal static unsafe class SceneLights
                 Exponent = Math.Clamp((int)light->FalloffType + 1, 1, 3),
                 InvFalloff = light->FalloffFactor > 1e-4f ? 1f / light->FalloffFactor : 1f,
                 Axis = axis, CosInner = cosInner, CosOuter = cosOuter, Distance = distance,
+                NoSource = WithoutSource.Count > 0 && WithoutSource.Contains((nint)owner),
             };
             if (all != null)
                 all[allCount++] = l;

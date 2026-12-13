@@ -427,6 +427,9 @@ internal sealed unsafe class FogVolume : IDisposable
                 lightFades.Remove(slot);
         foreach (var l in source)
         {
+            // Fog glows around a light; a fill light with no lamp would glow in empty air.
+            if (l.NoSource)
+                continue;
             var rel = l.Position - camPos;
             long started = lightFades.TryGetValue(l.Slot, out var fade) ? fade.Started : now;
             lightFades[l.Slot] = (started, now);
