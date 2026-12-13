@@ -67,6 +67,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         public Block* Block;
         public PackShader* Shader;
         public HeldTexture* Color, Depth, Velocity, Display;
+        public BackBuffer SwapOutput;
         public nint HdrOutput; // when non-zero, FSR writes display-res linear HDR here instead of Display (UiComposite)
         public PackConstants Pack;
         public Native.FidelityFx.DispatchUpscale Dispatch;
@@ -85,6 +86,7 @@ internal sealed unsafe class FsrUpscaler : IDisposable
     private readonly ShaderProgram<PackShader> pack;
     private readonly PipelineBuild build = new();
     private Block* block;
+    private BackBuffer backBuffer;
     private (uint W, uint H, uint Format, uint Flags, bool Fsr3Only)? pending, failed;
 
     private enum State
@@ -288,23 +290,28 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             return;
         }
 
-        var displayDesc = D3D11.GetDesc(D3D(display));
+        var swapOutput = !hdrMode && !display->Referenced;
+        if (swapOutput && !backBuffer.Prepare(host, display, displayW, displayH, copyOnly: true))
+        {
+            state = State.WaitingForRenderer;
+            return;
+        }
+        var displayDesc = !hdrMode && display->Referenced ? D3D11.GetDesc(D3D(display)) : default;
         var velocityDesc = D3D11.GetDesc(D3D(velocity));
         velocityTex = (velocityDesc.Width, velocityDesc.Height);
         var scale = host.Geometry.PreviousVelocityScale;
         velocityScalePrev = (scale.X, scale.Y);
         mvScale = host.Geometry.VelocityInPixels(velocityDesc.Width, velocityDesc.Height);
-        uint outputFormat = hdrMode ? D3D11.FormatR16G16B16A16Float : displayDesc.Format;
-        uint outputW = displayDesc.Width, outputH = displayDesc.Height;
+        uint outputFormat = hdrMode ? D3D11.FormatR16G16B16A16Float : swapOutput ? backBuffer.Format : displayDesc.Format;
         seen.Format = outputFormat;
         if (FsrPass.FfxFormat(outputFormat) == 0)
         {
             state = State.DisplayFormat;
             return;
         }
-        if (outputW < displayW || outputH < displayH)
+        if (!hdrMode && !swapOutput && (displayDesc.Width < displayW || displayDesc.Height < displayH))
         {
-            (seen.DisplayW, seen.DisplayH) = (outputW, outputH);
+            (seen.DisplayW, seen.DisplayH) = (displayDesc.Width, displayDesc.Height);
             state = State.DisplayTooSmall;
             return;
         }
@@ -380,7 +387,8 @@ internal sealed unsafe class FsrUpscaler : IDisposable
             Color = color,
             Depth = depth,
             Velocity = velocity,
-            Display = display,
+            Display = display->Referenced ? display : null,
+            SwapOutput = swapOutput ? backBuffer : default,
             HdrOutput = hdrMode ? hdrPost.HdrTexture : 0,
             Pack = new PackConstants { Width = renderW, Height = renderH, InvScale = hdrMode ? hdrPost.InvScale : 0f },
             Dispatch = new Native.FidelityFx.DispatchUpscale
@@ -667,12 +675,15 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         var b = a->Block;
         var sh = a->Shader;
         var p = b->Pass;
-        nint color = Srv(a->Color), depth = Srv(a->Depth), velocity = Srv(a->Velocity), display = D3D(a->Display);
-        if (ctx == 0 || color == 0 || depth == 0 || velocity == 0 || display == 0 || p->Failed != 0)
+        nint color = Srv(a->Color), depth = Srv(a->Depth), velocity = Srv(a->Velocity);
+        if (ctx == 0 || color == 0 || depth == 0 || velocity == 0 || p->Failed != 0)
             return;
 
         // Abort if the destination target resized or changed format between recording and execution
-        var dst = a->HdrOutput != 0 ? a->HdrOutput : display;
+        using var swap = a->SwapOutput.Open();
+        var dst = a->HdrOutput != 0 ? a->HdrOutput : a->Display != null ? D3D(a->Display) : swap.Texture;
+        if (dst == 0)
+            return;
         var d = D3D11.GetDesc(dst);
         if (d.Format != b->OutputFormat || d.Width < p->DisplayWidth || d.Height < p->DisplayHeight
             || a->Pack.Width > p->RenderWidth || a->Pack.Height > p->RenderHeight)
@@ -705,15 +716,13 @@ internal sealed unsafe class FsrUpscaler : IDisposable
         // Submit the D3D12 upscale, copy the output into HdrPostPipeline (or UiComposite in SDR fallback), and skip native fallback commands
         if (FsrPass.Submit(p, slot))
         {
+            var copied = d.Width == p->DisplayWidth && d.Height == p->DisplayHeight
+                ? D3D11.CopyResource(ctx, dst, p->Output11)
+                : D3D11.CopyTopLeft(ctx, dst, p->Output11, p->DisplayWidth, p->DisplayHeight);
+            if (!copied)
+                return;
             if (a->HdrOutput != 0)
-            {
-                D3D11.CopyResource(ctx, a->HdrOutput, p->Output11);
                 HdrPostPipeline.MarkHdrWrittenOnRenderThread();
-            }
-            else if (d.Width == p->DisplayWidth && d.Height == p->DisplayHeight)
-                D3D11.CopyResource(ctx, display, p->Output11);
-            else
-                D3D11.CopyTopLeft(ctx, display, p->Output11, p->DisplayWidth, p->DisplayHeight);
             if (a->NativeAaCopy != 0)
                 *(RenderCommandType*)a->NativeAaCopy = RenderCommandType.None;
             if (a->NativeInputCopy != 0)

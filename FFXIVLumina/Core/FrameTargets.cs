@@ -5,8 +5,8 @@ using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 namespace FFXIVLumina.Core;
 
 /// <summary>Typed accessors for FFXIV's shared render targets, keeping raw RTM offset reads in Core.</summary>
-/// <remarks>Main thread. Each target comes held for this frame (<see cref="GameTextures"/>): its pointers may go into
-/// a callback argument and stay valid there even if the game remakes the target before the callback runs.</remarks>
+/// <remarks>Record on the main thread. <see cref="GameTextures"/> holds off-screen views through callback retirement.
+/// When UiComposite is the swap-chain buffer, callbacks acquire it with <see cref="BackBuffer.Open"/>.</remarks>
 internal readonly unsafe struct FrameTargets(RenderTargetManager* manager)
 {
     public static FrameTargets Current => new(RenderTargetManager.Instance());

@@ -13,8 +13,8 @@ namespace FFXIVLumina.Core;
 /// <remarks>
 /// The game frees and remakes its render targets when the render size changes (resolution, DLSS, Lumina's own switch),
 /// and a callback recorded on the main thread runs on the render thread a frame later. Lumina holds a reference on
-/// every D3D object here until that callback can no longer run (<see cref="GameTextures"/>), so the objects outlive
-/// the game's. The holder is the same if the callback ran, returned early, faulted or was never run.
+/// each off-screen D3D object through callback retirement. For the swap chain, D3D11Texture2D is only an identity.
+/// Callbacks must acquire the current buffer via <see cref="BackBuffer"/> before using it.
 /// A <c>HeldTexture*</c> is valid in the frame it was taken and in the callbacks recorded then. Don't keep it in a
 /// field for a later frame: hold the texture again in that frame.
 /// </remarks>
@@ -34,7 +34,7 @@ internal unsafe struct HeldTexture
     public uint ActualWidth, ActualHeight, AllocatedWidth, AllocatedHeight;
     public TextureFormat TextureFormat;
 
-    /// <summary>False for the swap chain's back buffer: copied, not held (see <see cref="GameTextures"/>).</summary>
+    /// <summary>False for a swap-chain buffer. Only its identity and dimensions are available to callbacks.</summary>
     public bool Referenced;
 
     /// <summary>True when <paramref name="held"/> was taken from <paramref name="texture"/> (both may be null).</summary>
@@ -58,8 +58,8 @@ internal unsafe struct HeldTexture
 /// <item>At the next frame the frame's copies go to <see cref="GpuRetirement"/>, which releases them on the main
 /// thread once the render thread is done with that frame (four frames and half a second). The release does not
 /// depend on the callback running, so a skipped or faulted callback releases what it held too.</item>
-/// <item>The swap chain's back buffer is copied but never held: DXGI refuses to resize a swap chain while anyone holds
-/// its buffers. With DLSS the game composites into the back buffer (RTM UiComposite), so it is still handed out.</item>
+/// <item>DXGI refuses to resize a swap chain while any buffer or view is held. When the game composites directly
+/// into the back buffer, keep its identity and leave the views empty. Reacquire it inside the callback.</item>
 /// </list>
 /// </remarks>
 internal static unsafe class GameTextures
@@ -92,8 +92,8 @@ internal static unsafe class GameTextures
     }
 
     /// <summary>The texture as it is now, held for this frame's callbacks; null if <paramref name="texture"/> is null,
-    /// or this frame already holds 512 textures, and before the first frame. The swap chain's back buffer comes copied
-    /// without a reference.</summary>
+    /// or this frame already holds 512 textures, and before the first frame. The swap chain's back buffer is
+    /// identified by address without holding a reference.</summary>
     /// <exception cref="InvalidOperationException">Called off the main thread.</exception>
     public static HeldTexture* Hold(KernelTexture* texture)
     {
@@ -102,7 +102,8 @@ internal static unsafe class GameTextures
         if (Environment.CurrentManagedThreadId != ownerThread)
             throw new InvalidOperationException("game textures are held on the main thread, where callbacks are recorded");
         var d3d = texture->D3D11Texture2D;
-        var srv = texture->D3D11ShaderResourceView;
+        var referenced = !IsBackBuffer(texture);
+        var srv = referenced ? texture->D3D11ShaderResourceView : null;
         for (var c = 0; c < chunkCount; c++)
         {
             var count = *(int*)Chunks[c];
@@ -110,15 +111,14 @@ internal static unsafe class GameTextures
             for (var i = 0; i < count; i++)
             {
                 var e = entries + i;
-                if (e->Kernel == (nint)texture && e->D3D11Texture2D == d3d && e->D3D11ShaderResourceView == srv)
+                if (e->Kernel == (nint)texture && e->D3D11Texture2D == d3d && e->D3D11ShaderResourceView == srv && e->Referenced == referenced)
                     return e;
             }
         }
-        var referenced = !IsBackBuffer(texture);
         var held = Allocate();
         if (held == null)
             return null;
-        var rtvs = (nint*)texture->MipRenderTargets;
+        var rtvs = referenced ? (nint*)texture->MipRenderTargets : null;
         *held = new HeldTexture
         {
             D3D11Texture2D = d3d,
