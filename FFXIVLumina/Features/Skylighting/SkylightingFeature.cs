@@ -76,8 +76,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         public Vector4 CaptureCentre, PreviousCaptureCentre;
         public Vector4 ProbeUpdate;
         public Vector4 DebugOptions;
-        public Matrix4x4 RoofViewProjection;
-        public Vector4 RoofDepthOptions;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -86,13 +84,12 @@ internal sealed unsafe class SkylightingFeature : Feature
         public Pipeline* Pipeline;
         public Targets* Targets;
         public HeldTexture* G0, ViewPosition, SceneColour, Capture, Occlusion;
-        public nint Bed, SavedOcclusion, DebugDepthSrv, RoofDepthSrv;
+        public nint Bed, SavedOcclusion, DebugDepthSrv;
         public uint OcclusionWidth, OcclusionHeight;
         public Constants Constants;
     }
 
 
-    private readonly RoofDepthCapture roof = new();
     private ShaderProgram<Pipeline> program = null!;
     private Targets* targets;
     private string state = "";
@@ -167,9 +164,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         bedTiles = capture?.BakedTiles,
         bedTerritory = capture?.Territory,
         bedReady = capture?.Bed.Ready,
-        roofAttached = roof.Attached,
-        roofDraws = roof.DrawCount,
-        roofFlags = roof.Flags,
         lastShot = haveShot ? $"dir {lastShot.Direction} proj {lastShot.Proj} depth {lastShot.DepthTerms}" : null,
         key = $"0x{Key:X8}",
     };
@@ -230,7 +224,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         }
         if (!Enabled || program.Current == null || capture == null)
             return;
-        capture.RenderMainRoof = roof.Enable();
         if (FrameCamera.TryReadPosition(out var cam))
         {
             if (float.IsFinite(cam.X) && float.IsFinite(cam.Y) && float.IsFinite(cam.Z))
@@ -361,7 +354,6 @@ internal sealed unsafe class SkylightingFeature : Feature
         var solidAngle = 2 * MathF.PI * (1 - MathF.Cos(maxZenith));
         var sin = MathF.Sin(maxZenith);
         var bed = capture.Bed;
-        var roofDepth = roof.Record(context, rt, out var roofViewProjection, out var roofReverseZ);
         lastRecordTick = Environment.TickCount64;
         var arg = new Arg
         {
@@ -374,7 +366,6 @@ internal sealed unsafe class SkylightingFeature : Feature
             SceneColour = debugMode is 1 or 2 or 4 && Gpu.HasShaderView(scene) && Rtv(scene) != 0 ? scene : null,
             Capture = shot ? s.Depth : null,
             Bed = bed.Srv,
-            RoofDepthSrv = roofDepth,
             Constants = new Constants
             {
                 InvView0 = new Vector4(view.M11, view.M12, view.M13, 0),
@@ -393,9 +384,6 @@ internal sealed unsafe class SkylightingFeature : Feature
                 PreviousCaptureCentre = new Vector4(previousBurstAt, 0),
                 ProbeUpdate = new Vector4(publish ? 0f : ProbeBlend(lastRecordTick), publish ? 1 : 0, firstSample ? 1 : 0, 0),
                 DebugOptions = new Vector4(debugMode, 0, 0, 0),
-                RoofViewProjection = roofViewProjection,
-                RoofDepthOptions = new Vector4(roofDepth != 0 ? 1 : 0, roofReverseZ ? 1 : 0,
-                    MathF.Max(1e-6f, MathF.Abs(roofViewProjection.M23) * 0.3f), 0),
             },
         };
         SetCapture(ref arg.Constants, s);
@@ -636,16 +624,15 @@ internal sealed unsafe class SkylightingFeature : Feature
         D3D11State.PsSetConstantBuffer(ctx, p->Constants);
         if (ps == p->Debug)
             D3D11Views.PsSetSampler(ctx, 0, p->DepthSampler);
-        var srv = stackalloc nint[6];
+        var srv = stackalloc nint[5];
         srv[0] = Srv(a->G0); srv[1] = Srv(a->ViewPosition); srv[2] = a->Targets->ProbesSrv; srv[3] = a->DebugDepthSrv;
         srv[4] = a->Bed;
-        srv[5] = a->RoofDepthSrv;
-        D3D11State.PsSetShaderResources(ctx, 6, srv);
+        D3D11State.PsSetShaderResources(ctx, 5, srv);
         var viewport = new D3D11.Viewport { Width = width, Height = height, MaxDepth = 1 };
         D3D11State.SetDrawState(ctx, p->Rasterizer, blend, p->DepthOff, viewport);
         D3D11.Draw(ctx, 3, 0);
-        srv[0] = srv[1] = srv[2] = srv[3] = srv[4] = srv[5] = 0;
-        D3D11State.PsSetShaderResources(ctx, 6, srv);
+        srv[0] = srv[1] = srv[2] = srv[3] = srv[4] = 0;
+        D3D11State.PsSetShaderResources(ctx, 5, srv);
     }
 
     // ---- main thread: creating and releasing ----
@@ -737,7 +724,6 @@ internal sealed unsafe class SkylightingFeature : Feature
     public override void Dispose()
     {
         Retire(ref targets, TargetHeader);
-        roof.Dispose();
         TopDownCapture.DisposeShared();
     }
 }

@@ -44,7 +44,6 @@ internal readonly unsafe struct FrameTargets(RenderTargetManager* manager)
     public HeldTexture* StageDOrSceneColor => StageD != null ? StageD : SceneColor;
     public HeldTexture* UiComposite => At(KernelOffsets.RenderTargets.UiComposite);
     public HeldTexture* UpscaleInput => At(KernelOffsets.RenderTargets.UpscaleInput);
-    public HeldTexture* RoofMask => At(KernelOffsets.RenderTargets.RoofMask);
     public HeldTexture* AmbientOcclusion => At(KernelOffsets.RenderTargets.AmbientOcclusion);
     public HeldTexture* GlareSourceA => At(KernelOffsets.RenderTargets.GlareSourceA);
     public HeldTexture* GlareSourceB => At(KernelOffsets.RenderTargets.GlareSourceB);

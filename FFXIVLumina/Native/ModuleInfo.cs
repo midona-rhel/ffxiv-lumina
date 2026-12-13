@@ -56,7 +56,13 @@ internal static unsafe partial class ModuleInfo
     public static bool TryReadPointers(nint address, int count, nint* output) =>
         (address & 7) == 0 && TryRead(address, count * 8, output);
 
-    /// <summary>Copies <paramref name="bytes"/> bytes only if the whole range is committed and readable.</summary>
+    // lp_safe_copy of the native helper once it is loaded: copies and catches a fault, without asking VirtualQuery first
+    private static delegate* unmanaged<void*, nint, nint, int> safeCopy;
+
+    public static void UseSafeCopy(nint export) => safeCopy = (delegate* unmanaged<void*, nint, nint, int>)export;
+
+    /// <summary>Copies <paramref name="bytes"/> bytes only if the whole range is readable (on failure
+    /// <paramref name="output"/> may hold part of it).</summary>
     public static bool TryRead(nint address, int bytes, void* output)
     {
         const uint Commit = 0x1000;
@@ -64,6 +70,8 @@ internal static unsafe partial class ModuleInfo
         const uint Guard = 0x100;
         if (address < 0x10000 || bytes <= 0)
             return false;
+        if (safeCopy != null)
+            return safeCopy(output, address, bytes) != 0;
         var end = address + bytes;
         for (var p = address; p < end;)
         {

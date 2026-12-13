@@ -104,7 +104,6 @@ internal sealed unsafe class TopDownCapture : IDisposable
     public int SkyPending;
     public const int SkySamples = 24;
     private bool initialSkyBatch;
-    public bool RenderMainRoof { set => capture.RenderMainRoof = value; }
     public Vector3 SkyCentre;
     private const float SkyHalfSize = 320; // Covers the taller probe grid and the distance between capture bursts.
     private bool skyTaken;
@@ -192,7 +191,6 @@ internal sealed unsafe class TopDownCapture : IDisposable
 
     public void CancelSky()
     {
-        RenderMainRoof = false;
         SkyPending = 0;
         skyRequestTick = 0;
         // Stop an active sky shot immediately. Ground captures share this camera.

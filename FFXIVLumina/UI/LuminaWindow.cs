@@ -138,8 +138,16 @@ internal sealed partial class LuminaWindow(FeatureManager features, Dalamud.Plug
         {
             if (list.Success)
             {
+                // the features that change the engine itself are added last, under their own heading
+                var engineHeading = false;
                 foreach (var f in features.Features)
                 {
+                    if (f.ChangesEngine && !engineHeading)
+                    {
+                        engineHeading = true;
+                        ImGui.Separator();
+                        ImGui.TextDisabled("Core engine");
+                    }
                     using var id = ImRaii.PushId(f.Id);
                     var on = f.Enabled;
                     if (ImGui.Checkbox("##on", ref on))

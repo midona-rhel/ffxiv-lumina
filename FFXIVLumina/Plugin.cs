@@ -50,6 +50,10 @@ public sealed partial class Plugin : IDalamudPlugin
         try
         {
             config = ConfigStore.Load(PluginInterface.GetPluginConfigDirectory(), Log);
+            // the native helper's safe copy makes the features' guarded reads of game memory cheap (ModuleInfo.TryRead);
+            // without it they ask VirtualQuery first
+            if (!Native.NativeHelper.Load(PluginInterface.AssemblyLocation.DirectoryName!, PluginInterface.GetPluginConfigDirectory()))
+                Log.Warning($"native helper: {Native.NativeHelper.Error}; guarded reads use VirtualQuery");
             features = new FeatureManager(config, SaveConfig,
                 Path.Combine(PluginInterface.AssemblyLocation.DirectoryName!, "Shaders"), Log);
             features.Add(
@@ -68,6 +72,7 @@ public sealed partial class Plugin : IDalamudPlugin
             features.Add(new Features.Wetness.WetnessFeature());
             features.Add(new Features.Hair.HairFeature());
             features.Add(new Features.SkyReflect.SkyReflectFeature());
+            features.Add(new Features.Engine.EngineFeature());
             window = new LuminaWindow(features, Log);
             renderHook = new RenderHook(Interop, Log);
             renderHook.MainViewRecorders += features.Profiler.Record;   // first: opens the frame the features' passes are timed in

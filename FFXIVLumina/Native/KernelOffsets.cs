@@ -59,8 +59,6 @@ internal static class KernelOffsets
 
     // ImmediateContext: 5 × Kernel::Texture* bound as render targets (ClientStructs keeps this array internal)
     public const int IcRenderTargets = 0x28;
-    // ImmediateContext: byte flag, 1 while reverse depth (greater-equal) is active
-    public const int IcReverseDepth = 0x17B2;
 
     public static class RenderTargets
     {
@@ -76,7 +74,6 @@ internal static class KernelOffsets
         public const int UiComposite = 0x4E0, UpscaleInput = 0x690;
         public const int CurrentHeight = 0x700; // 16-bit, kept equal to RenderHeight (+0x702) by the resize callbacks
         public const int VelocityScalePrev = 0x728; // float2: previous frame's (Actual / Allocated) multiplied into RTM+0x650
-        public const int RoofMask = 0x140;       // the roof pass's 256² mask (ClientStructs: Unk140)
         public const int GlareSourceA = 0x658, GlareSourceB = 0x660;
         public const int AmbientOcclusion = 0x5F0;   // the AO target, also the game's AO history (ClientStructs: Unk5F0)
     }
@@ -193,9 +190,6 @@ internal static class KernelOffsets
         // Manager::Render's view walk: `lea r8, [mask table]` at +6 (see MaskTableDisplacement)
         public const string MaskTable =
             "41 BE 01 00 00 00 4C 8D 05 ?? ?? ?? ?? 66 66 0F 1F 84 00 00 00 00 00 8D 5D 18 B8 03 99 14 2F";
-        // Kernel SetDepthStencilState (Features/Skylighting/RoofDepthCapture.cs)
-        public const string SetDepthStencilState =
-            "48 83 EC 28 80 B9 B2 17 00 00 00 74 ?? 45 33 D2 44 8B CA 41 83 E1 14";
         // Dlss UpdateSettings: mov qword ptr [rdi+0C4h], <preset>; mov [rdi+0C0h], ebp
         public const string DlssPreset = "48 C7 87 C4 00 00 00 ?? 00 00 00 89 AF C0 00 00 00";
         // Dlss::CreateFeatureCallback: sets NGX params (flags at arg+0x14) and calls NVSDK_NGX_D3D11_CreateFeature
