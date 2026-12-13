@@ -133,10 +133,12 @@ internal sealed unsafe partial class ViewerApp
                         break;
                     }
                     case 5:
-                        segment = right * scale.X;
+                        // A split line is one short line per physical source, sharing the level line's length.
+                        var length = scale.X / parts;
+                        segment = right * length;
                         gpu.Axis = new Vector4(segment, 0);
-                        gpu.Params.W = scale.X > 0 ? 1f / (scale.X * scale.X) : 0;
-                        bound = range + scale.X / 2;
+                        gpu.Params.W = length > 0 ? 1f / (length * length) : 0;
+                        bound = range + length / 2;
                         break;
                 }
                 list.Add(new ViewLight
