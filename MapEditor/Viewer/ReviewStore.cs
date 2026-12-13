@@ -55,7 +55,7 @@ internal sealed class ReviewStore
         public Dictionary<string, float[]>? Moves { get; set; }
         /// <summary>Lights split into one per physical source: per light record, each part's offset in the light's own units and its energy share.</summary>
         public Dictionary<string, Split>? Splits { get; set; }
-        /// <summary>Light edits from a merge, per light record (type key) or per placed light ("inst:" + territory + ":" + its key).</summary>
+        /// <summary>Light edits from a merge, per light record (type key) or per placed light ("inst:" + level + ":" + its key).</summary>
         public Dictionary<string, Edit>? Edits { get; set; }
         /// <summary>Handed from the first-pass agent to the stronger one: a merge, a split, or a real doubt.</summary>
         public bool? Escalated { get; set; }
@@ -96,7 +96,7 @@ internal sealed class ReviewStore
     private readonly Dictionary<string, Entry> entries;
     private readonly Dictionary<string, Vector3> moves = new();
     private readonly Dictionary<string, Split> splits = new();
-    private readonly Dictionary<string, Edit> edits = new();
+    private readonly Dictionary<string, List<Edit>> edits = new();
 
     public string Path { get; }
     /// <summary>Why the last save failed, or null. Every save writes the whole file, so the next one catches up.</summary>
@@ -107,7 +107,10 @@ internal sealed class ReviewStore
         Path = path;
         this.entries = entries;
         foreach (var e in entries.Values)
+        {
             IndexMoves(e);
+            IndexEdits(e);
+        }
     }
 
     private string NotesPath => System.IO.Path.ChangeExtension(Path, ".notes.json");
@@ -139,20 +142,45 @@ internal sealed class ReviewStore
             moves[k] = new Vector3(m[0], m[1], m[2]);
         foreach (var (k, sp) in e.Splits ?? [])
             splits[k] = sp;
-        foreach (var (k, ed) in e.Edits ?? [])
-            edits[k] = ed;
     }
 
-    /// <summary>A light's edit: the placed light's own first, else its light record's.</summary>
-    public Edit? EditOf(string typeKey, string placedKey) =>
-        edits.TryGetValue(placedKey, out var e) ? e : edits.GetValueOrDefault(typeKey);
+    // Moving or splitting a light must not append its existing energy contribution again.
+    private void IndexEdits(Entry e)
+    {
+        foreach (var (k, ed) in e.Edits ?? [])
+            (edits.TryGetValue(k, out var list) ? list : edits[k] = new()).Add(ed);
+    }
+
+    /// <summary>
+    /// A light's edit, from every source that changed it: the placed light's own and its light record's. Several merges
+    /// into one light add up (each factor is 1 plus the merged lights' share of its layout energy), so a later merge,
+    /// or one into a single copy of a group light, never replaces an earlier one.
+    /// </summary>
+    public Edit? EditOf(string typeKey, string placedKey, Entry? excluding = null)
+    {
+        var all = edits.GetValueOrDefault(placedKey, []).Concat(edits.GetValueOrDefault(typeKey, [])).ToList();
+        if (excluding?.Edits is { } own)
+        {
+            if (own.TryGetValue(placedKey, out var placed))
+                all.Remove(placed);
+            if (own.TryGetValue(typeKey, out var record))
+                all.Remove(record);
+        }
+        return all.Count == 0 ? null : new Edit
+        {
+            Into = all.Select(x => x.Into).FirstOrDefault(x => x != null),
+            Energy = all.Any(x => x.Energy != null) ? 1 + all.Sum(x => (x.Energy ?? 1) - 1) : null,
+            Shape = all.Any(x => x.Shape == "point") ? "point" : null,
+        };
+    }
 
     public void SetEdits(Entry e, Dictionary<string, Edit>? set, string by, string what)
     {
-        foreach (var k in e.Edits?.Keys ?? Enumerable.Empty<string>())
-            edits.Remove(k);
+        foreach (var (k, ed) in e.Edits ?? [])
+            if (edits[k].Remove(ed) && edits[k].Count == 0)
+                edits.Remove(k);
         e.Edits = set is { Count: > 0 } ? set : null;
-        IndexMoves(e);
+        IndexEdits(e);
         AddNote(e, by, what, "action");
     }
 

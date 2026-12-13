@@ -49,11 +49,9 @@ internal sealed unsafe class WaterFeature : Feature
 
     private struct Arg
     {
-        // the Kernel::Texture, not its view: a resize (graphics setting change) re-creates the D3D views inside the same
-        // Kernel::Texture between recording and the render thread running this, so the view is read
-        // when the command runs. 0: unbind
-        public nint SunMask;
-        public nint CloudShadow;   // the cloud-shadow map's Kernel::Texture, as SunMask
+        // held for this frame: a resize can re-create the game's targets before the render thread runs this. null: unbind
+        public HeldTexture* SunMask;
+        public HeldTexture* CloudShadow;
     }
 
     private readonly FeatureManager manager;
@@ -477,7 +475,7 @@ internal sealed unsafe class WaterFeature : Feature
         if (mask == null)
             return;
         var cloud = rt.CloudShadow;
-        RenderHook.PushCallback(context, BindKey, &OnCommand, new Arg { SunMask = (nint)mask, CloudShadow = (nint)cloud });
+        RenderHook.PushCallback(context, BindKey, &OnCommand, new Arg { SunMask = mask, CloudShadow = cloud });
         RenderHook.PushCallback(context, UnbindKey, &OnCommand, new Arg());
     }
 
@@ -499,10 +497,10 @@ internal sealed unsafe class WaterFeature : Feature
         var ctx = RenderHook.D3DContext();
         if (ctx == 0)
             return;
-        var mask = (Texture*)((Arg*)argument)->SunMask;
+        var mask = ((Arg*)argument)->SunMask;
         var view = mask == null ? 0 : (nint)mask->D3D11ShaderResourceView;
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.SunMask, view);
-        var cloud = (Texture*)((Arg*)argument)->CloudShadow;
+        var cloud = ((Arg*)argument)->CloudShadow;
         view = cloud == null ? 0 : (nint)cloud->D3D11ShaderResourceView;
         D3D11Views.PsSetShaderResource(ctx, TextureSlots.CloudShadow, view);
     }

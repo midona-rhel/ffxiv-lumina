@@ -12,7 +12,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Native;
 using FFXIVLumina.Shaders;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
 
 namespace FFXIVLumina.Features.Skylighting;
@@ -30,7 +29,7 @@ internal sealed unsafe class SkylightingFeature : Feature
     private const uint ProbesKey = 0xC30005E1;   // the probe update, its own profiler range
     // Draws the debug views into the scene colour at the end of stage 6.
     // - They must follow the composites that turn this pass's output (G-buffer 3, blue) into the lit image, or get overwritten.
-    // - They run after the Wetness and Clustered lighting views and before Hair's, in pass order.
+    // - They run after the Wetness view and before Hair's, in pass order.
     private const uint DebugKey = 0xC6FFFFF0;
     private const uint DebugParamsBindKey = DebugKey - 1, DebugParamsUnbindKey = DebugKey + 1;
 
@@ -84,7 +83,7 @@ internal sealed unsafe class SkylightingFeature : Feature
     {
         public Pipeline* Pipeline;
         public Targets* Targets;
-        public KernelTexture* G0, ViewPosition, SceneColour, Capture, Occlusion;
+        public HeldTexture* G0, ViewPosition, SceneColour, Capture, Occlusion;
         public nint Bed, SavedOcclusion, DebugDepthSrv;
         public uint OcclusionWidth, OcclusionHeight;
         public Constants Constants;
@@ -336,7 +335,7 @@ internal sealed unsafe class SkylightingFeature : Feature
         var shot = capture.TakeSkyShot(out var s);
         if (shot)
         {
-            lastShot = s;
+            lastShot = s with { Depth = null };   // kept for the status line only
             haveShot = true;
             shots++;
         }
@@ -430,7 +429,7 @@ internal sealed unsafe class SkylightingFeature : Feature
             }
             if (RenderHook.PushCallback(context, DebugKey, &RunDebug, arg, resetState: true) && saveDebugShot)
             {
-                debugShot = s;
+                debugShot = s with { Depth = null };   // its camera, for later frames
                 haveDebugShot = true;
             }
             Host.Params.PushUnbind(context, DebugParamsUnbindKey);
@@ -466,13 +465,9 @@ internal sealed unsafe class SkylightingFeature : Feature
     }
 
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
-    private static nint Rtv(KernelTexture* t)
-    {
-        var rtvs = t == null ? null : (nint*)t->MipRenderTargets;
-        return rtvs == null ? 0 : rtvs[0];
-    }
+    private static nint Rtv(HeldTexture* t) => t == null ? 0 : (nint)t->RenderTargetView;
 
     // ---- render thread ----
 
