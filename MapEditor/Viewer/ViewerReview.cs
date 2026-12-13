@@ -325,6 +325,21 @@ internal sealed partial class ViewerApp
         return s >= 0 ? s : throw new ArgumentException($"no light source {key} in this zone (use the source key review_claim gives)");
     }
 
+    /// <summary>
+    /// A review agent's instructions for this zone. The briefs are part of the editor, so a rule change reaches every agent
+    /// started after it; the helper they drive the editor with is copied next to it.
+    /// </summary>
+    public string ReviewBrief(string role, string name, int port)
+    {
+        using var file = typeof(ViewerApp).Assembly.GetManifestResourceStream($"brief-{role}.txt")
+                         ?? throw new ArgumentException("role is 'first' or 'second'");
+        var tools = AppContext.BaseDirectory.Replace('\\', '/').TrimEnd('/');
+        var shots = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "lumina-review", Level)).FullName.Replace('\\', '/');
+        return new StreamReader(file).ReadToEnd()
+            .Replace("python -I {TOOLS}/mcp.py", $"MCP_PORT={port} python -I {tools}/mcp.py")
+            .Replace("{SHOTS}", shots).Replace("{ZONE}", zone.Name).Replace("{NAME}", name).Replace("{FILE}", name);
+    }
+
     public string ReviewStatus()
     {
         var all = sources.Select(Entry).ToList();
