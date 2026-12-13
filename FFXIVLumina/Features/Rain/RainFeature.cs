@@ -11,7 +11,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVLumina.Core;
 using FFXIVLumina.Features.Skylighting;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.Rain;
 
@@ -114,7 +113,7 @@ internal sealed unsafe class RainFeature : Feature
         public Pipeline* Pipeline;
         public LowRes* Low;
         public HitBuffers* Hits;
-        public KernelTexture* Image, Depth;
+        public HeldTexture* Image, Depth;
         public nint ImageRtv, Bed, Fog, Sky;
         public int Drops, Candidates, ClearHits, Pad;
         public Constants Constants;
@@ -621,7 +620,7 @@ internal sealed unsafe class RainFeature : Feature
     }
 
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
     // ---- render thread ----
 

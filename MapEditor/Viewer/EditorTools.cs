@@ -127,7 +127,9 @@ internal sealed class EditorTools(ViewerApp app)
 
     [McpServerTool(Name = "review_merge"), Description("Second reviewer: fold several lights on ONE physical source into one. keep: the light key that stays; "
                                                         + "merge: the light keys folded into it (no longer drawn; within 1.5 m of it; snap them onto the same glowing "
-                                                        + "part first if needed). The kept light carries the summed energy of all of them unless energy (a factor on its "
+                                                        + "part first if needed). Two lamps that each carry a light, with lights between or on them: keep \"A,B\"; "
+                                                        + "the summed energy of all of them is shared equally by A and B (merged lights within 1.5 m of a kept light "
+                                                        + "or of the line between them). Otherwise the kept light carries the summed energy of all of them unless energy (a factor on its "
                                                         + "own layout energy) is given; shape 'point' turns it into a point light. Lights of one source change in every "
                                                         + "copy, lights of different sources only here. Returns a leak check. merge = [] undoes this source's merge.")]
     public Task<string> ReviewMerge(string source_key, string keep, string[] merge, string? shape = null, float? energy = null) =>

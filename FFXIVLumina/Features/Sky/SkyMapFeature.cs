@@ -29,7 +29,6 @@ internal sealed unsafe class SkyMapFeature : Feature
     private const uint BuildKey = 0xC9040301;
     private const uint ParamsBindKey = BuildKey - 1, ParamsUnbindKey = BuildKey + 1;
     private const uint ViewKey = BuildKey + 3;   // debug view copy: after the build, before the env cube (0x40310)
-    private const int RtmSceneColour = 0x68;
     private const uint FormatRgba16F = 0x2460;   // the engine format of both the scene colour and the map
     private const uint BindKey = 0xC90403EF;
     private const uint UnbindKey = 0xC9FFFFFF;
@@ -68,7 +67,7 @@ internal sealed unsafe class SkyMapFeature : Feature
     private struct ViewArg
     {
         public Pipeline* Pipeline;
-        public Texture* Scene;
+        public HeldTexture* Scene;
     }
 
     private ShaderProgram<Pipeline> program = null!;
@@ -225,10 +224,9 @@ internal sealed unsafe class SkyMapFeature : Feature
     }
 
     /// <summary>The scene colour, or null if it has a different format or is too small for the map.</summary>
-    private static Texture* SceneColour()
+    private HeldTexture* SceneColour()
     {
-        var rtm = (byte*)FFXIVClientStructs.FFXIV.Client.Graphics.Render.RenderTargetManager.Instance();
-        var scene = rtm == null ? null : *(Texture**)(rtm + RtmSceneColour);
+        var scene = Host.Targets.SceneColor;
         return scene != null && (uint)scene->TextureFormat == FormatRgba16F && scene->AllocatedWidth >= Width
                && scene->AllocatedHeight >= Height ? scene : null;
     }

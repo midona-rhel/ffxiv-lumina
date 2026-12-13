@@ -13,7 +13,6 @@ using FFXIVLumina.Core;
 using FFXIVLumina.Features.Rain;
 using FFXIVLumina.Features.Skylighting;
 using FFXIVLumina.Native;
-using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
 
 namespace FFXIVLumina.Features.Wetness;
 
@@ -127,7 +126,7 @@ internal sealed unsafe class WetnessFeature : Feature
         public Pipeline* Pipeline;
         public Targets* Targets;
         public BlobMap* Map;
-        public KernelTexture* G0, G1, G2, G3, G4, ViewPosition, SceneColour;
+        public HeldTexture* G0, G1, G2, G3, G4, ViewPosition, SceneColour;
         public Probe* Probe;
         public nint Hits, Bed;
         public int ClearMap, Splat, StepMap;
@@ -548,15 +547,11 @@ internal sealed unsafe class WetnessFeature : Feature
     private static float Mod(float a, float m) => ((a % m) + m) % m;
 
 
-    private static nint D3D(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11Texture2D;
+    private static nint D3D(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11Texture2D;
 
-    private static nint Srv(KernelTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
+    private static nint Srv(HeldTexture* t) => t == null ? 0 : (nint)t->D3D11ShaderResourceView;
 
-    private static nint Rtv(KernelTexture* t)
-    {
-        var rtvs = t == null ? null : (nint*)t->MipRenderTargets;
-        return rtvs == null ? 0 : rtvs[0];
-    }
+    private static nint Rtv(HeldTexture* t) => t == null ? 0 : (nint)t->RenderTargetView;
 
     // ---- render thread ----
 
