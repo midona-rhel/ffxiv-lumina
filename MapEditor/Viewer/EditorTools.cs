@@ -156,7 +156,7 @@ internal sealed class EditorTools(ViewerApp app)
 
     [McpServerTool(Name = "review_snap"), Description("Move a source's light onto one of the glowing parts listed for it: into a lamp's middle, or "
                                                        + "onto the nearest glowing point of a pane or bigger surface (part_key: the key in parentheses after the part name, "
-                                                       + "material: its material name when a part has several). All copies move; the clipping box stays. "
+                                                       + "material: its material name when a part has several). All copies move, staying inside their clipping box. "
                                                        + "Returns the measured distance after the move. copy: the copy the offsets were measured on (default 0, the one review_claim describes).")]
     public Task<string> ReviewSnap(string source_key, string part_key, string? material = null, int copy = 0) =>
         app.Invoke(() => app.ReviewSnap(source_key, copy, part_key, material));
