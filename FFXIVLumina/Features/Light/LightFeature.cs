@@ -39,7 +39,8 @@ internal sealed unsafe class LightFeature : Feature
         public Quaternion Rotation;
         public AxisAlignedBounds Box;
         public LightShape Shape;
-        public bool WasActive;
+        public nint Scene;
+        public bool RequestedActive;
         public float Energy = 1f;
         public bool Off;
         /// <summary>The light it was folded into (InstanceKey &lt;&lt; 32 | SubId), or 0.</summary>
@@ -66,7 +67,7 @@ internal sealed unsafe class LightFeature : Feature
 
     public override string Id => "light";
     public override string Title => "Light";
-    public override string Summary => "Moves the game's lights onto their lamps, merges and splits them as the light review decided, and keeps light with no lamp out of the fog.";
+    public override string Summary => "Places light on lamps and keeps room fills from glowing in fog.";
 
     protected override string? OnEnable()
     {
@@ -92,7 +93,7 @@ internal sealed unsafe class LightFeature : Feature
 
     public override void Update()
     {
-        if (!Enabled)
+        if (!Enabled || fixError != null)
             return;
         mainThread = Environment.CurrentManagedThreadId;
         var world = LayoutWorld.Instance();
@@ -106,11 +107,25 @@ internal sealed unsafe class LightFeature : Feature
         if (map == null)
             return;
         if (setPropertiesHook == null)
+        {
             foreach (var (_, light) in *map)
             {
-                Hook((LightLayoutInstance*)light.Value);
+                try
+                {
+                    Hook((LightLayoutInstance*)light.Value);
+                }
+                catch (Exception e)
+                {
+                    // Never retain light pointers without destruction tracking. Retry on the next enable.
+                    fixError = $"light hooks failed: {e.Message}";
+                    Restore();
+                    return;
+                }
                 break;
             }
+            if (setPropertiesHook == null)
+                return;   // empty map: wait to scan until the first light arrives
+        }
         if (readyLayout != layout)
         {
             // Lights set up while the zone loads get their clipping boxes only once the layout is ready, so they are
@@ -136,10 +151,10 @@ internal sealed unsafe class LightFeature : Feature
         // shared by every layout instance type; the detour looks only at lights it turned off
         setActiveHook = interop.HookFromAddress<SetActiveDelegate>((nint)table->SetActive, SetActiveDetour);
         destroyPrimaryHook = interop.HookFromAddress<DestroyPrimaryDelegate>((nint)table->DestroyPrimary, DestroyPrimaryDetour);
-        setPropertiesHook.Enable();
+        destroyPrimaryHook.Enable();
         setColorHook.Enable();
         setActiveHook.Enable();
-        destroyPrimaryHook.Enable();
+        setPropertiesHook.Enable();
     }
 
     private void SetPropertiesDetour(LightLayoutInstance* light, nint file)
@@ -167,8 +182,11 @@ internal sealed unsafe class LightFeature : Feature
 
     private void SetActiveDetour(ILayoutInstance* instance, byte active)
     {
-        if (active != 0 && Environment.CurrentManagedThreadId == mainThread && lights.TryGetValue((nint)instance, out var f) && f.Off)
+        if (Environment.CurrentManagedThreadId == mainThread && lights.TryGetValue((nint)instance, out var f) && f.Off)
+        {
+            f.RequestedActive = active != 0;
             active = 0;
+        }
         setActiveHook!.Original(instance, active);
     }
 
@@ -197,8 +215,8 @@ internal sealed unsafe class LightFeature : Feature
         var into = fixes.Into(record, placed);
         var f = new Fixed
         {
-            Key = key, Position = scene->Position, Rotation = scene->Rotation, Scale = scene->Scale, Box = render->MaxRange,
-            Shape = render->LightShape, WasActive = scene->IsVisible, Energy = share * fixes.Energy(record, placed),
+            Key = key, Scene = (nint)scene, Position = scene->Position, Rotation = scene->Rotation, Scale = scene->Scale, Box = render->MaxRange,
+            Shape = render->LightShape, RequestedActive = scene->IsVisible, Energy = share * fixes.Energy(record, placed),
             Off = into != null, Keeper = into != null ? Resolve(key, into) : 0,
         };
         var noSource = fixes.NoSource(record);
@@ -210,7 +228,7 @@ internal sealed unsafe class LightFeature : Feature
         if (noSource)
             SceneLights.WithoutSource.Add((nint)scene);
         if (f.Off)
-            light->SetActive(false);
+            setActiveHook!.Original((ILayoutInstance*)light, 0);   // our own suppression must not overwrite the game's request
         if (fixes.Point(record, placed) && render->LightShape == LightShape.SpotLight)
         {
             // Whether the game reuses a spot's shadow for a point light is unknown, so shadowed spots stay spots.
@@ -304,6 +322,11 @@ internal sealed unsafe class LightFeature : Feature
         {
             var from = ((LightLayoutInstance*)light)->GraphicsObject;
             var part = (SceneLight*)p;
+            if (from == null || from->RenderLight == null || !lights.TryGetValue(light, out var owner) || (nint)from != owner.Scene)
+            {
+                part->IsVisible = false;
+                continue;
+            }
             var src = from->RenderLight;
             var dst = part->RenderLight;
             part->IsVisible = from->IsVisible;
@@ -328,6 +351,8 @@ internal sealed unsafe class LightFeature : Feature
         if (keeper == null || !lights.TryGetValue((nint)keeper, out var k) || !HasBox(k.Box))
             return;
         var scene = keeper->GraphicsObject;
+        if (scene == null || (nint)scene != k.Scene || scene->RenderLight == null)
+            return;
         Fixed? best = null;
         foreach (var f in lights.Values)
             if (f.Keeper == keeperKey && HasBox(f.Box) && Volume(f.Box) > Volume(best?.Box ?? k.Box)
@@ -356,7 +381,7 @@ internal sealed unsafe class LightFeature : Feature
     private Vector3 PlacedAt(Fixed f)
     {
         var light = LightAt(f.Key);
-        return light != null ? light->GraphicsObject->Position : f.Position;
+        return light != null && (nint)light->GraphicsObject == f.Scene ? light->GraphicsObject->Position : f.Position;
     }
 
     /// <summary>Puts every fixed light back as the level placed it and removes the lights splits added.</summary>
@@ -377,7 +402,7 @@ internal sealed unsafe class LightFeature : Feature
             if (!f.Changed)
                 continue;
             var scene = light->GraphicsObject;
-            if (scene == null)
+            if (scene == null || (nint)scene != f.Scene || scene->RenderLight == null)
                 continue;
             var (position, rotation) = (f.Position, f.Rotation);
             light->SetTranslationImpl(&position);
@@ -391,7 +416,7 @@ internal sealed unsafe class LightFeature : Feature
                 light->SetColor(&own);
             }
             if (f.Off)
-                light->SetActive(f.WasActive);
+                light->SetActive(f.RequestedActive);
             scene->UpdateCulling();
         }
         lights.Clear();
@@ -401,8 +426,7 @@ internal sealed unsafe class LightFeature : Feature
 
     private void Forget(LightLayoutInstance* light, Fixed f)
     {
-        if (light->GraphicsObject != null)
-            SceneLights.WithoutSource.Remove((nint)light->GraphicsObject);
+        SceneLights.WithoutSource.Remove(f.Scene);
         if (f.Parts == null)
             return;
         foreach (var p in f.Parts)

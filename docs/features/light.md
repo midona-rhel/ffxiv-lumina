@@ -1,13 +1,14 @@
 # Light
 
-Work in progress.
+Light is off by default. When enabled it applies the map editor's reviewed placements from `lights.json` beside the plugin. Unreviewed lights retain their game settings.
 
-## Intent
+- A lamp can move to its fixture, combine several lights or share light between fixtures. The game still controls colour and activation throughout the day.
+- A moved light keeps its original clipping volume. A merged light can borrow a larger nearby volume. Only a point light can turn to match a differently oriented volume. Shadowed spots stay spots.
+- Room fills without a visible source still illuminate surfaces. Fog ignores them.
+- Disabling Light removes split copies and restores the original lights, including the latest activation requested by the game.
 
-- Fix the game's own placed lights, so the game's lighting and every Lumina effect see the fixed lights.
-- The fixes come from the map editor's light review (`MapEditor/LightReview/lights.json`): a light moves onto its lamp,
-  lights on one lamp merge into one, and a light between lamps splits into one per lamp.
-- A light keeps the clipping box the level gave it, so a fix never lets light through a wall it did not reach before.
-- A light with no lamp, flame or window of its own stays, because it lights the room, but the fog leaves it out.
-- The game keeps driving the lights: time-of-day colour and night lights switching on still apply to the fixed lights.
-- Switching the feature off puts every light back as the level placed it.
+## Verification
+
+Run `dotnet build FFXIVLumina -c Release` followed by `dotnet run --project tools/light-check -c Release -- FFXIVLumina/bin/Release/lights.json MapEditor/LightReview/lights.json` from the repository root. This checks the packaged file with the runtime reader and exercises repeated edits in the editor.
+
+In Limsa Lominsa Lower Decks, check level `s1t2` and lantern `0040271F.04000000` at night. Its light should fold into `00402B99.00000000` while the room stays lit. Compare fog, a day/night transition, a zone change and disabling Light with the same view. Check for off-thread callbacks or errors. Moving or animated groups may reposition their lights again.
