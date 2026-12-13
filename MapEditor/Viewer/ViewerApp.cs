@@ -684,7 +684,7 @@ internal sealed unsafe partial class ViewerApp : IDisposable
             for (var e = 0; e < 12; e++)
             {
                 var (i0, i1) = BoxEdges[e];
-                if (ToScreenUnclamped(sel.LocalToWorld(Corner(box, i0)), out var p0) && ToScreenUnclamped(sel.LocalToWorld(Corner(box, i1)), out var p1))
+                if (ToScreenUnclamped(sel.ClipToWorld(Corner(box, i0)), out var p0) && ToScreenUnclamped(sel.ClipToWorld(Corner(box, i1)), out var p1))
                     draw.AddLine(p0, p1, yellow, 2f);
             }
     }

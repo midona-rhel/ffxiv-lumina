@@ -92,9 +92,9 @@ internal sealed unsafe partial class ViewerApp
         {
             pc.Mode = 1;
             pc.LightPosRange = new Vector4(light.Position, light.Range);
-            pc.LightRight = new Vector4(light.Right, 0);
-            pc.LightUp = new Vector4(light.Up, 0);
-            pc.LightForward = new Vector4(light.Forward, 0);
+            pc.LightRight = new Vector4(ViewLight.ClipAxis(light.Gpu.Right), 0);
+            pc.LightUp = new Vector4(ViewLight.ClipAxis(light.Gpu.Up), 0);
+            pc.LightForward = new Vector4(ViewLight.ClipAxis(light.Gpu.Forward), 0);
             pc.LightClipMin = new Vector4(light.Clip?.Min ?? Vector3.Zero, light.Clip != null ? 1 : 0);
             pc.LightClipMax = new Vector4(light.Clip?.Max ?? Vector3.Zero, 0);
         }
