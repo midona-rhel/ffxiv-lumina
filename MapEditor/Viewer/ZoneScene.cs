@@ -123,6 +123,7 @@ internal sealed class ZoneScene : IDisposable
         }
 
         var textures = new Dictionary<string, ID3D11ShaderResourceView>(StringComparer.Ordinal);
+        var masks = new Dictionary<string, GlowGrid?>(StringComparer.Ordinal);
         var instances = new List<Instance>();
         var n = 0;
         foreach (var (path, worlds) in placements)
@@ -181,7 +182,10 @@ internal sealed class ZoneScene : IDisposable
                         if (!scene.GlowParts.TryGetValue(path, out var list))
                             scene.GlowParts[path] = list = new();
                         // One box per connected piece: a lantern glass each, not one box over every lantern of the mesh.
-                        foreach (var (pmin, pmax, tris) in Pieces(verts, mesh.Indices))
+                        // Only where it glows: the game gives off specular-map alpha × albedo² × g_EmissiveColor
+                        // (bg.shpk), so a wall with painted-in windows glows at its windows.
+                        var (gv, gi) = GlowingTriangles(verts, mesh.Indices, GlowMask(gd, material, masks));
+                        foreach (var (pmin, pmax, tris) in Pieces(gv, gi))
                             list.Add((pmin, pmax, tris, glow, Path.GetFileNameWithoutExtension(material.MaterialPath)));
                     }
                 }
@@ -225,7 +229,7 @@ internal sealed class ZoneScene : IDisposable
     /// The connected pieces of a mesh, each with its box and triangles (model space, three corners each): triangles join
     /// their vertices, vertices at one spot (seams) are one, and pieces whose boxes touch (panes of one lamp) join too.
     /// </summary>
-    private static List<(Vector3 Min, Vector3 Max, Vector3[] Triangles)> Pieces(Vertex[] verts, ushort[] indices)
+    private static List<(Vector3 Min, Vector3 Max, Vector3[] Triangles)> Pieces(Vertex[] verts, int[] indices)
     {
         var parent = new int[verts.Length];
         for (var i = 0; i < parent.Length; i++)
@@ -286,6 +290,147 @@ internal sealed class ZoneScene : IDisposable
                     }
         }
         return list.Select(x => (x.Min, x.Max, x.Tris.ToArray())).ToList();
+    }
+
+    /// <summary>Which blocks of a glowing material's maps give off light (GlowBlock × GlowBlock texels each).</summary>
+    private sealed class GlowGrid(int width, int height, bool[] lit)
+    {
+        public readonly int Width = width, Height = height;
+        public readonly bool[] Lit = lit;
+        private readonly int[] sums = Prefix(width, height, lit);
+
+        // A summed-area table answers whether every block under a triangle has the same state.
+        private static int[] Prefix(int w, int h, bool[] mask)
+        {
+            var result = new int[(w + 1) * (h + 1)];
+            for (int y = 0; y < h; y++)
+            {
+                int row = 0;
+                for (int x = 0; x < w; x++)
+                {
+                    if (mask[y * w + x])
+                        row++;
+                    int i = y * (w + 1) + x + 1;
+                    result[i + w + 1] = result[i] + row;
+                }
+            }
+            return result;
+        }
+
+        // If an interval crosses a wrap, include that entire axis. Mixed boxes still use the original sampling.
+        public bool? Uniform(Vector2 a, Vector2 b, Vector2 c)
+        {
+            if (sums[^1] == 0 || sums[^1] == Lit.Length)
+                return sums[^1] != 0;
+            static (int, int) Interval(float lo, float hi, int n)
+            {
+                float tile = MathF.Floor(lo);
+                if (MathF.Floor(hi) != tile)
+                    return (0, n);
+                return (Math.Clamp((int)((lo - tile) * n), 0, n - 1),
+                        Math.Clamp((int)((hi - tile) * n), 0, n - 1) + 1);
+            }
+            var min = Vector2.Min(a, Vector2.Min(b, c));
+            var max = Vector2.Max(a, Vector2.Max(b, c));
+            var (x0, x1) = Interval(min.X, max.X, Width);
+            var (y0, y1) = Interval(min.Y, max.Y, Height);
+            int i = y0 * (Width + 1), j = y1 * (Width + 1);
+            int n = sums[j + x1] - sums[j + x0] - sums[i + x1] + sums[i + x0];
+            return n == 0 ? false : n == (x1 - x0) * (y1 - y0) ? true : null;
+        }
+    }
+    private const int GlowBlock = 8;
+
+    /// <summary>
+    /// Where a glowing material lights up: specular alpha × albedo², against a tenth of its brightest texel. Null when the
+    /// maps cannot be read: then all of it counts, as before.
+    /// </summary>
+    private static GlowGrid? GlowMask(GameData gd, Lumina.Models.Materials.Material material, Dictionary<string, GlowGrid?> cache)
+    {
+        var spec = material.Textures?.FirstOrDefault(t => t.TextureUsageSimple == LuminaTexture.Usage.Specular)?.TexturePath;
+        var diff = material.Textures?.FirstOrDefault(t => t.TextureUsageSimple == LuminaTexture.Usage.Diffuse)?.TexturePath;
+        if (string.IsNullOrEmpty(spec))
+            return null;
+        var key = spec + "|" + diff;
+        if (cache.TryGetValue(key, out var hit))
+            return hit;
+        GlowGrid? grid = null;
+        try
+        {
+            var s = gd.GetFile<TexFile>(spec);
+            var d = string.IsNullOrEmpty(diff) ? null : gd.GetFile<TexFile>(diff);
+            if (s != null)
+            {
+                int w = s.Header.Width, h = s.Header.Height, dw = d?.Header.Width ?? 1, dh = d?.Header.Height ?? 1;
+                byte[] sp = s.ImageData, dp = d?.ImageData ?? [255, 255, 255, 255];
+                int bw = (w + GlowBlock - 1) / GlowBlock, bh = (h + GlowBlock - 1) / GlowBlock;
+                var peak = new float[bw * bh];
+                var max = 0f;
+                for (var y = 0; y < h; y++)
+                    for (var x = 0; x < w; x++)
+                    {
+                        var at = ((long)y * dh / h * dw + (long)x * dw / w) * 4;
+                        float b = dp[at] / 255f, g = dp[at + 1] / 255f, r = dp[at + 2] / 255f;
+                        var v = sp[(y * w + x) * 4 + 3] / 255f * (r * r + g * g + b * b) / 3f;
+                        int block = y / GlowBlock * bw + x / GlowBlock;
+                        peak[block] = MathF.Max(peak[block], v);
+                        max = MathF.Max(max, v);
+                    }
+                var cut = MathF.Max(0.1f * max, 1e-3f);
+                var lit = new bool[peak.Length];
+                for (int i = 0; i < peak.Length; i++)
+                    lit[i] = peak[i] >= cut;
+                grid = new GlowGrid(bw, bh, lit);
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+        }
+        cache[key] = grid;
+        return grid;
+    }
+
+    /// <summary>
+    /// The parts of a mesh's triangles that glow by the mask. A big triangle (a whole facade) is cut until each piece covers
+    /// about one block of the mask, and only the lit pieces are kept.
+    /// </summary>
+    private static (Vertex[] Vertices, int[] Indices) GlowingTriangles(Vertex[] verts, ushort[] indices, GlowGrid? mask)
+    {
+        if (mask == null)
+            return (verts, indices.Select(i => (int)i).ToArray());
+        var outV = new List<Vertex>();
+        bool Lit(Vector2 uv)
+        {
+            var x = Math.Min((int)((uv.X - MathF.Floor(uv.X)) * mask.Width), mask.Width - 1);
+            var y = Math.Min((int)((uv.Y - MathF.Floor(uv.Y)) * mask.Height), mask.Height - 1);
+            return mask.Lit[y * mask.Width + x];
+        }
+        float Blocks(Vector2 d) => MathF.Max(MathF.Abs(d.X * mask.Width), MathF.Abs(d.Y * mask.Height));
+        static Vertex Mid(Vertex a, Vertex b) => new() { Position = (a.Position + b.Position) / 2, Normal = a.Normal, Uv = (a.Uv + b.Uv) / 2 };
+        void Cut(Vertex a, Vertex b, Vertex c, int depth)
+        {
+            if (depth == 0 || MathF.Max(MathF.Max(Blocks(a.Uv - b.Uv), Blocks(b.Uv - c.Uv)), Blocks(c.Uv - a.Uv)) <= 1)
+            {
+                if (Lit(a.Uv) || Lit(b.Uv) || Lit(c.Uv) || Lit((a.Uv + b.Uv + c.Uv) / 3))
+                    outV.AddRange([a, b, c]);
+                return;
+            }
+            // Keep the entire triangle when all its blocks glow, or skip it when none do.
+            if (mask.Uniform(a.Uv, b.Uv, c.Uv) is { } uniform)
+            {
+                if (uniform)
+                    outV.AddRange([a, b, c]);
+                return;
+            }
+            Vertex ab = Mid(a, b), bc = Mid(b, c), ca = Mid(c, a);
+            Cut(a, ab, ca, depth - 1);
+            Cut(ab, b, bc, depth - 1);
+            Cut(ca, bc, c, depth - 1);
+            Cut(ab, bc, ca, depth - 1);
+        }
+        for (var t = 0; t + 2 < indices.Length; t += 3)
+            Cut(verts[indices[t]], verts[indices[t + 1]], verts[indices[t + 2]], 8);
+        return (outV.ToArray(), Enumerable.Range(0, outV.Count).ToArray());
     }
 
     private static Vector3? Emissive(Lumina.Data.Files.MtrlFile? file)
