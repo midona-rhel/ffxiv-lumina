@@ -41,10 +41,14 @@ internal sealed partial class ViewerApp
 
     private string TypeKey(ViewLight l) => TypeKey(l.Instance);
 
-    /// <summary>One placed light, for edits that apply to it alone. Layout keys repeat across zones, so the territory is part of it.</summary>
-    private string PlacedKey(PlacedInstance l) => $"inst:{zone.Territory}:{l.Key}";
+    /// <summary>One placed light, for edits that apply to it alone. Layout keys repeat across levels, so the level is part of it.
+    /// It is the level, not the territory, because a city's opening and quest variants load the same level and share its fixes.</summary>
+    private string PlacedKey(PlacedInstance l) => $"inst:{Level}:{l.Key}";
 
-    private string TypeKey(PlacedInstance l) => l.Parent >= 0 ? $"sgb:{l.SourceFile}#{l.FileId}" : $"lgb:{zone.Territory}:{l.Key}";
+    /// <summary>The level's name, such as s1t2. Each level's name is unique in the game.</summary>
+    private string Level => System.IO.Path.GetFileNameWithoutExtension(zone.LevelPath);
+
+    private string TypeKey(PlacedInstance l) => l.Parent >= 0 ? $"sgb:{l.SourceFile}#{l.FileId}" : $"lgb:{Level}:{l.Key}";
 
     private void BuildSources()
     {

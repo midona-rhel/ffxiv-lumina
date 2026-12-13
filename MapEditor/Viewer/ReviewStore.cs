@@ -55,7 +55,7 @@ internal sealed class ReviewStore
         public Dictionary<string, float[]>? Moves { get; set; }
         /// <summary>Lights split into one per physical source: per light record, each part's offset in the light's own units and its energy share.</summary>
         public Dictionary<string, Split>? Splits { get; set; }
-        /// <summary>Light edits from a merge, per light record (type key) or per placed light ("inst:" + territory + ":" + its key).</summary>
+        /// <summary>Light edits from a merge, per light record (type key) or per placed light ("inst:" + level + ":" + its key).</summary>
         public Dictionary<string, Edit>? Edits { get; set; }
         /// <summary>Handed from the first-pass agent to the stronger one: a merge, a split, or a real doubt.</summary>
         public bool? Escalated { get; set; }
