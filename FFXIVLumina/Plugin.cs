@@ -63,6 +63,7 @@ public sealed partial class Plugin : IDalamudPlugin
             features.Add(new Features.MotionBlur.MotionBlurFeature());
             features.Add(new Features.Sky.SkyMapFeature());
             features.Add(new Features.Fog.FogFeature());
+            features.Add(new Features.Light.LightFeature());
             features.Add(new Features.Tonemap.TonemapFeature());
             features.Add(new Features.DepthOfField.DepthOfFieldFeature());
             features.Add(new Features.Skylighting.SkylightingFeature());

@@ -25,7 +25,7 @@ internal sealed class ViewLight
     public int Part { get; init; }
     public int Parts { get; init; } = 1;
     /// <summary>The light a merge folded this one into; it is not drawn.</summary>
-    public string? MergedInto { get; init; }
+    public string? MergedInto { get; set; }
     /// <summary>The shape it is drawn as: the layout's, or point after a merge turned it into one.</summary>
     public int Shape { get; init; }
     public required Vector3 Right { get; init; }
@@ -35,12 +35,18 @@ internal sealed class ViewLight
     public Vector3 Segment { get; init; }
     public required float Range { get; init; }
     public float Bound { get; init; }
-    public (Vector3 Min, Vector3 Max)? Clip { get; init; }
+    public (Vector3 Min, Vector3 Max)? Clip { get; set; }
     /// <summary>Point, spot, flat or line: lights the viewer draws. World and specular lights are listed only.</summary>
     public bool Local => Shape is >= 2 and <= 5;
     public ViewerApp.GpuLight Gpu;
 
     public Vector3 LocalToWorld(Vector3 v) => Position + v.X * Right + v.Y * Up + v.Z * Forward;
+
+    /// <summary>A point of its clipping box in the world. The box is in the axes the shader gets, which are another light's
+    /// when this light took the box of a light merged into it.</summary>
+    public Vector3 ClipToWorld(Vector3 v) => Position + v.X * ClipAxis(Gpu.Right) + v.Y * ClipAxis(Gpu.Up) + v.Z * ClipAxis(Gpu.Forward);
+
+    public static Vector3 ClipAxis(Vector4 a) => new(a.X, a.Y, a.Z);
 }
 
 internal sealed unsafe partial class ViewerApp
@@ -137,12 +143,39 @@ internal sealed unsafe partial class ViewerApp
                 {
                     Instance = inst, Fixture = f, Position = position, Moved = moved, Right = right, Up = up, Forward = forward, Scale = scale,
                     Segment = segment, Range = range, Bound = bound, Clip = clip, Gpu = gpu, Energy = energy, Part = part, Parts = parts,
-                    MergedInto = change?.Into, Shape = shape,
+                    MergedInto = MergeTarget(change?.Into, inst), Shape = shape,
                 });
             }
         }
+        // A merged light takes the largest clipping box among the lights folded into it. Otherwise keeping a lamp's
+        // light, with its box of a metre or two, would cut off a fill folded into it and leave the room dark.
+        var donors = list.Where(m => m.MergedInto != null && m.Clip != null).ToLookup(m => m.MergedInto!);
+        foreach (var keep in list.Where(k => k.MergedInto == null && k.Clip != null && k.Shape != 4))
+        {
+            static float Volume((Vector3 Min, Vector3 Max) b) => (b.Max.X - b.Min.X) * (b.Max.Y - b.Min.Y) * (b.Max.Z - b.Min.Z);
+            var largest = donors[keep.Instance.Key.ToString()]
+                .Where(m => Vector3.Distance(m.Position, keep.Position) <= MergeReach)
+                .MaxBy(m => Volume(m.Clip!.Value));
+            if (largest == null || Volume(largest.Clip!.Value) <= Volume(keep.Clip!.Value))
+                continue;
+            // The kept light takes the folded light's box and its axes, so the box stays exactly where the level puts it.
+            // The shader uses these axes only for the box; a flat light, which shapes its light with them, keeps its own.
+            var shift = largest.Position - keep.Position;
+            var offset = new Vector3(Vector3.Dot(shift, largest.Right), Vector3.Dot(shift, largest.Up), Vector3.Dot(shift, largest.Forward));
+            keep.Clip = (largest.Clip!.Value.Min + offset, largest.Clip!.Value.Max + offset);
+            keep.Gpu.Right = new Vector4(largest.Right, keep.Gpu.Right.W);
+            keep.Gpu.Up = new Vector4(largest.Up, keep.Gpu.Up.W);
+            keep.Gpu.Forward = new Vector4(largest.Forward, keep.Gpu.Forward.W);
+            keep.Gpu.ClipMin = new Vector4(keep.Clip.Value.Min, 0);
+            keep.Gpu.ClipMax = new Vector4(keep.Clip.Value.Max, 0);
+        }
         return list;
     }
+
+    /// <summary>A merge within one source names the kept light by its record, so each copy of a group folds into its own copy of it.</summary>
+    private string? MergeTarget(string? into, PlacedInstance inst) =>
+        into?.Contains(':') != true ? into
+            : zone.Instances.FirstOrDefault(k => k.Light != null && k.Parent == inst.Parent && TypeKey(k) == into)?.Key.ToString() ?? into;
 
     private int UploadLights()
     {
