@@ -25,7 +25,7 @@ internal sealed class ViewLight
     public int Part { get; init; }
     public int Parts { get; init; } = 1;
     /// <summary>The light a merge folded this one into; it is not drawn.</summary>
-    public string? MergedInto { get; init; }
+    public string? MergedInto { get; set; }
     /// <summary>The shape it is drawn as: the layout's, or point after a merge turned it into one.</summary>
     public int Shape { get; init; }
     public required Vector3 Right { get; init; }
@@ -137,12 +137,17 @@ internal sealed unsafe partial class ViewerApp
                 {
                     Instance = inst, Fixture = f, Position = position, Moved = moved, Right = right, Up = up, Forward = forward, Scale = scale,
                     Segment = segment, Range = range, Bound = bound, Clip = clip, Gpu = gpu, Energy = energy, Part = part, Parts = parts,
-                    MergedInto = change?.Into, Shape = shape,
+                    MergedInto = MergeTarget(change?.Into, inst), Shape = shape,
                 });
             }
         }
         return list;
     }
+
+    /// <summary>A merge within one source names the kept light by its record, so each copy of a group folds into its own copy of it.</summary>
+    private string? MergeTarget(string? into, PlacedInstance inst) =>
+        into?.Contains(':') != true ? into
+            : zone.Instances.FirstOrDefault(k => k.Light != null && k.Parent == inst.Parent && TypeKey(k) == into)?.Key.ToString() ?? into;
 
     private int UploadLights()
     {

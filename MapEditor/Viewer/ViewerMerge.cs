@@ -16,12 +16,18 @@ internal sealed partial class ViewerApp
 {
     private const float OnGlow = 0.15f, MergeReach = 1.5f;
 
-    /// <summary>Drawn lights sitting in or on a glowing part, other than <paramref name="exclude"/>.</summary>
+    /// <summary>
+    /// Lights sitting in or on a glowing part, other than <paramref name="exclude"/>. A light merged into another still
+    /// counts: the part is lit, its energy just went to the kept light, which may hang off the part (a lamp's spot).
+    /// Unless it went into one of <paramref name="exclude"/>: then it is already part of their light.
+    /// </summary>
     private List<int> LightsOn(Glow g, ICollection<int>? exclude)
     {
         var index = glows.IndexOf(g);
+        var into = exclude?.Select(i => lights[i].Instance.Key.ToString()).ToHashSet();
         return Enumerable.Range(0, lights.Count)
-            .Where(i => lights[i].MergedInto == null && exclude?.Contains(i) != true && BoxDistance(lights[i].Position, g.Min, g.Max) <= OnGlow
+            .Where(i => exclude?.Contains(i) != true && into?.Contains(lights[i].MergedInto ?? "") != true
+                        && BoxDistance(lights[i].Position, g.Min, g.Max) <= OnGlow
                         && Reach(lights[i].Position, index).Distance <= OnGlow)
             .ToList();
     }
@@ -160,7 +166,10 @@ internal sealed partial class ViewerApp
             ReloadLights();
             return "merge undone.";
         }
+        // A lamp light already folded into another one (its lamp's spot) is not drawn: the light carrying it is kept instead.
         var keep = Find(keepKey);
+        if (lights[keep].MergedInto is { } into)
+            keep = Find(into);
         var merged = mergeKeys.Select(Find).Distinct().Where(i => i != keep).ToList();
         foreach (var i in merged)
             if (Vector3.Distance(lights[i].Position, lights[keep].Position) > MergeReach)
@@ -173,14 +182,15 @@ internal sealed partial class ViewerApp
         string KeyOf(int i) => sameSource ? TypeKey(lights[i]) : PlacedKey(lights[i].Instance);
         static float Lum(ViewLight l) => (l.Params.RenderColour.X + l.Params.RenderColour.Y + l.Params.RenderColour.Z) / 3f;
         var keptOwn = Lum(lights[keep]);
-        var factor = energy ?? (keptOwn > 1e-4f ? all.Sum(i => Lum(lights[i])) / keptOwn : 1f);
-        // The kept light's earlier energy (a split share) stays; the merge scales on top of the layout value.
+        // What the merged lights carry now (earlier merges into them, a split share) on top of the kept light's own energy.
+        // Edits of several merges add up (ReviewStore.EditOf), so each stores only its change.
+        var factor = energy ?? (keptOwn > 1e-4f ? 1 + merged.Sum(i => Lum(lights[i]) * lights[i].Energy) / keptOwn : 1f);
         var set = new Dictionary<string, ReviewStore.Edit>
         {
             [KeyOf(keep)] = new() { Energy = MathF.Round(factor, 3), Shape = shape == "point" ? "point" : null },
         };
         foreach (var i in merged)
-            set[KeyOf(i)] = new() { Into = lights[keep].Instance.Key.ToString() };
+            set[KeyOf(i)] = new() { Into = sameSource ? KeyOf(keep) : lights[keep].Instance.Key.ToString() };
         foreach (var other in folded)
             review.SetMerged(other, null, "agent", "merge replaced");
         var what = $"merged {merged.Count} light(s) into {keepKey}: energy x{factor:0.##}{(shape == "point" ? ", now a point light" : "")}";
@@ -191,7 +201,7 @@ internal sealed partial class ViewerApp
             if (other.Copies.Count == 1 && other.Copies[0].All(merged.Contains))
                 review.SetMerged(Entry(other), keepKey, "agent", $"its light was merged into {keepKey} (source {sources[s].Key})");
         ReloadLights();
-        return what + ".\n" + LeakText(Find(keepKey)) + "\nCall review_views to check, then review_verdict ok.";
+        return what + ".\n" + LeakText(keep) + "\nCall review_views to check, then review_verdict ok.";
     }
 
     public string ReviewEscalate(string key, string why)
