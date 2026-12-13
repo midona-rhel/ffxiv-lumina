@@ -26,7 +26,7 @@ internal static unsafe class SceneLights
     public enum Kind : byte { Point = 2, Spot = 3 }
 
     [Flags]
-    public enum Consumer { Fog = 1, ClusteredLighting = 2 }
+    public enum Consumer { Fog = 1 }
 
     public readonly struct Light
     {
@@ -150,7 +150,6 @@ internal static unsafe class SceneLights
             if (light == null)
                 continue;
             var shape = (int)light->LightShape;
-            // Fog, rain, and clustered lighting use this list for point lights and spotlights.
             if (shape != 2 && shape != 3)
                 continue;
             var range = light->Range;
