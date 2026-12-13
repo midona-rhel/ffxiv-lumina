@@ -30,7 +30,7 @@ internal sealed unsafe class SkylightingFeature : Feature
     private const uint ProbesKey = 0xC30005E1;   // the probe update, its own profiler range
     // Draws the debug views into the scene colour at the end of stage 6.
     // - They must follow the composites that turn this pass's output (G-buffer 3, blue) into the lit image, or get overwritten.
-    // - They run after the Wetness and Clustered lighting views and before Hair's, in pass order.
+    // - They run after the Wetness view and before Hair's, in pass order.
     private const uint DebugKey = 0xC6FFFFF0;
     private const uint DebugParamsBindKey = DebugKey - 1, DebugParamsUnbindKey = DebugKey + 1;
 
