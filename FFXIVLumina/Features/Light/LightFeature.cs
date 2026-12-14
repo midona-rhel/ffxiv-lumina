@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Hooking;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
@@ -23,6 +24,10 @@ namespace FFXIVLumina.Features.Light;
 /// </summary>
 internal sealed unsafe class LightFeature : Feature
 {
+    /// <summary>Vanilla: the level's lights as they are. Fog only: lights without a physical source stay out of the
+    /// fog, nothing else changes. Real light: the whole fix list, lights placed on their lamps.</summary>
+    public enum LightMode { Vanilla, FogOnly, RealLight }
+
     private const int LayoutReady = 7;
     // A merge only borrows a clipping box from a light on the same lamp, as the editor does.
     private const float MergeReach = 1.5f;
@@ -65,6 +70,8 @@ internal sealed unsafe class LightFeature : Feature
     private string level = "";
     private int mainThread, offThread, shadowedSpots, boxesKept;
 
+    public LightMode Mode { get; private set; } = LightMode.RealLight;
+
     public override string Id => "light";
     public override string Title => "Light";
     public override string Summary => "Places light on lamps and keeps room fills from glowing in fog.";
@@ -89,11 +96,12 @@ internal sealed unsafe class LightFeature : Feature
     public override void Dispose() => Restore();
 
     public override string Status => !Enabled ? "off"
-        : fixError ?? $"{Count(f => f.Changed)} lights fixed in {(level.Length > 0 ? level : "no level")}, {parts.Count} added by splits";
+        : Mode == LightMode.Vanilla ? "vanilla, no light changed"
+        : fixError ?? $"{Label(Mode)}: {Count(f => f.Changed)} lights fixed in {(level.Length > 0 ? level : "no level")}, {parts.Count} added by splits";
 
     public override void Update()
     {
-        if (!Enabled || fixError != null)
+        if (!Enabled || fixError != null || Mode == LightMode.Vanilla)
             return;
         mainThread = Environment.CurrentManagedThreadId;
         var world = LayoutWorld.Instance();
@@ -211,17 +219,20 @@ internal sealed unsafe class LightFeature : Feature
         if (record == null)
             return;
         var placed = $"inst:{level}:{KeyText(key)}";
-        var (offsets, share) = fixes.Placements(record);
-        var into = fixes.Into(record, placed);
+        // Fog only keeps the source marks and nothing that moves, merges, splits or rescales a light.
+        var real = Mode == LightMode.RealLight;
+        var (offsets, share) = real ? fixes.Placements(record) : ([Vector3.Zero], 1f);
+        var into = real ? fixes.Into(record, placed) : null;
+        var point = real && fixes.Point(record, placed);
         var f = new Fixed
         {
             Key = key, Scene = (nint)scene, Position = scene->Position, Rotation = scene->Rotation, Scale = scene->Scale, Box = render->MaxRange,
-            Shape = render->LightShape, RequestedActive = scene->IsVisible, Energy = share * fixes.Energy(record, placed),
+            Shape = render->LightShape, RequestedActive = scene->IsVisible, Energy = real ? share * fixes.Energy(record, placed) : 1f,
             Off = into != null, Keeper = into != null ? Resolve(key, into) : 0,
         };
         var noSource = fixes.NoSource(record);
         // Every light is kept, also unchanged ones: a merge looks up the light it was folded into.
-        f.Changed = noSource || f.Energy != 1f || f.Off || offsets[0] != Vector3.Zero || offsets.Length > 1 || fixes.Point(record, placed);
+        f.Changed = noSource || f.Energy != 1f || f.Off || offsets[0] != Vector3.Zero || offsets.Length > 1 || point;
         lights[(nint)light] = f;
         if (!f.Changed)
             return;
@@ -229,7 +240,7 @@ internal sealed unsafe class LightFeature : Feature
             SceneLights.WithoutSource.Add((nint)scene);
         if (f.Off)
             setActiveHook!.Original((ILayoutInstance*)light, 0);   // our own suppression must not overwrite the game's request
-        if (fixes.Point(record, placed) && render->LightShape == LightShape.SpotLight)
+        if (point && render->LightShape == LightShape.SpotLight)
         {
             // Whether the game reuses a spot's shadow for a point light is unknown, so shadowed spots stay spots.
             if ((render->LightFlags & (LightFlags.ObjectShadows | LightFlags.CharacterShadows)) == 0)
@@ -500,8 +511,49 @@ internal sealed unsafe class LightFeature : Feature
 
     private static float Volume(AxisAlignedBounds b) => (b.Max.X - b.Min.X) * (b.Max.Y - b.Min.Y) * (b.Max.Z - b.Min.Z);
 
+    private const string ModeSetting = "mode";
+
+    private static string Label(LightMode m) => m switch
+    {
+        LightMode.Vanilla => "Vanilla",
+        LightMode.FogOnly => "Fog only",
+        _ => "Real light",
+    };
+
+    public override IReadOnlyDictionary<string, string>? Settings => new Dictionary<string, string> { [ModeSetting] = Mode.ToString() };
+
+    public override string? SetSetting(string name, string value)
+    {
+        if (name != ModeSetting)
+            return $"{Id} has no setting {name}";
+        if (!Enum.TryParse<LightMode>(value, true, out var mode) || !Enum.IsDefined(mode))
+            return $"mode: {string.Join(", ", Enum.GetNames<LightMode>())}";
+        if (mode == Mode)
+            return null;
+        Mode = mode;
+        // Every light goes back as the level placed it; the next frame applies the new mode to all of them.
+        Restore();
+        return null;
+    }
+
+    public override void DrawSettings(Action<string, string> set)
+    {
+        ImGui.SetNextItemWidth(220);
+        if (ImGui.BeginCombo("Mode", Label(Mode)))
+        {
+            foreach (var v in Enum.GetValues<LightMode>())
+                if (ImGui.Selectable(Label(v), v == Mode))
+                    set(ModeSetting, v.ToString());
+            ImGui.EndCombo();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Vanilla: the game's lights untouched. Fog only: lights with no lamp stay out of the fog. "
+                             + "Real light: lights placed on their lamps.");
+    }
+
     public override object? DebugState => new
     {
+        Mode = Mode.ToString(),
         Level = level,
         Lights = lights.Count,
         Changed = Count(f => f.Changed),
