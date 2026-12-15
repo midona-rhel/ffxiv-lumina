@@ -213,6 +213,17 @@ internal sealed partial class ViewerApp
 
         // One source repeated across group copies: edit the light records so every copy merges alike.
         var all = merged.Concat(keeps).ToList();
+        // The kept light carries the sum of their colours. That sum is each light's brightness at 1 m, so it only stands
+        // for them at every distance when they fall off alike: a lantern's spot folded into its 2 m glass light made
+        // the glass light 19 times brighter all round and cut the spot's reach.
+        var kind = lights[keeps[0]].Params;
+        foreach (var i in all)
+        {
+            var p = lights[i].Params;
+            if (p.Shape != kind.Shape || p.FalloffType != kind.FalloffType || p.FalloffFactor != kind.FalloffFactor
+                || (p.Shape == 3 && p.ConeDegrees != kind.ConeDegrees))
+                throw new ArgumentException($"{lights[i].Instance.Key} differs from {keepKey} in shape, falloff or cone; only lights of one kind merge. Leave them apart.");
+        }
         var sameSource = all.All(i => SourceOf(i) == sources[s]);
         string KeyOf(int i) => sameSource ? TypeKey(lights[i]) : PlacedKey(lights[i].Instance);
         static float Lum(ViewLight l) => (l.Params.RenderColour.X + l.Params.RenderColour.Y + l.Params.RenderColour.Z) / 3f;

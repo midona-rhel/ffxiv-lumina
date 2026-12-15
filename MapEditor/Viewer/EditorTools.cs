@@ -126,7 +126,7 @@ internal sealed class EditorTools(ViewerApp app)
         app.Invoke(() => app.ReviewVerdict(source_key, verdict, note));
 
     [McpServerTool(Name = "review_merge"), Description("Second reviewer: fold several lights on ONE physical source into one. keep: the light key that stays; "
-                                                        + "merge: the light keys folded into it (no longer drawn; within 1.5 m of it; snap them onto the same glowing "
+                                                        + "merge: the light keys folded into it (no longer drawn; within 1.5 m of it; of the same shape, falloff and cone; snap them onto the same glowing "
                                                         + "part first if needed). Two lamps that each carry a light, with lights between or on them: keep \"A,B\"; "
                                                         + "the summed energy of all of them is shared equally by A and B (merged lights within 1.5 m of a kept light "
                                                         + "or of the line between them). Otherwise the kept light carries the summed energy of all of them unless energy (a factor on its "
