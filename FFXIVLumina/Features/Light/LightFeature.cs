@@ -250,6 +250,10 @@ internal sealed unsafe class LightFeature : Feature
         }
         f.Moved = offsets[0] != Vector3.Zero;
         Place(light, f, offsets[0]);
+        // A split line (shape 5) is one short line per physical source, sharing the level line's length (its x scale).
+        var scale = (int)f.Shape == 5 && offsets.Length > 1 ? f.Scale with { X = f.Scale.X / offsets.Length } : f.Scale;
+        if (scale != f.Scale)
+            light->SetScaleImpl(&scale);
         if (f.Energy != 1f)
         {
             Vector4 own;
@@ -258,7 +262,7 @@ internal sealed unsafe class LightFeature : Feature
         }
         scene->UpdateCulling();
         for (var i = 1; i < offsets.Length; i++)
-            AddPart(light, f, offsets[i]);
+            AddPart(light, f, offsets[i], scale);
         if (f.Keeper != 0)
             FitMergedBox(f.Keeper);
         FitMergedBox(key);
@@ -280,7 +284,7 @@ internal sealed unsafe class LightFeature : Feature
     /// A split adds a light the level does not have. It copies the level light's settings and follows its colour and
     /// on/off state every frame (<see cref="FollowParts"/>).
     /// </summary>
-    private void AddPart(LightLayoutInstance* light, Fixed f, Vector3 offset)
+    private void AddPart(LightLayoutInstance* light, Fixed f, Vector3 offset, Vector3 scale)
     {
         var source = light->GraphicsObject;
         SceneLight* part;
@@ -292,7 +296,7 @@ internal sealed unsafe class LightFeature : Feature
         var metres = offset * f.Scale;
         part->Position = f.Position + Vector3.Transform(metres, f.Rotation);
         part->Rotation = f.Rotation;
-        part->Scale = f.Scale;
+        part->Scale = scale;
         part->IsTransformChanged = true;
         CopySettings(part->RenderLight, source->RenderLight);
         part->RenderLight->MaxRange = HasBox(f.Box) ? Shifted(f.Box, -metres) : RenderLight.UnlimitedMaxRange;
@@ -415,9 +419,10 @@ internal sealed unsafe class LightFeature : Feature
             var scene = light->GraphicsObject;
             if (scene == null || (nint)scene != f.Scene || scene->RenderLight == null)
                 continue;
-            var (position, rotation) = (f.Position, f.Rotation);
+            var (position, rotation, scale) = (f.Position, f.Rotation, f.Scale);
             light->SetTranslationImpl(&position);
             light->SetRotationImpl(&rotation);
+            light->SetScaleImpl(&scale);
             scene->RenderLight->MaxRange = f.Box;
             scene->RenderLight->LightShape = f.Shape;
             if (f.Energy != 1f)
