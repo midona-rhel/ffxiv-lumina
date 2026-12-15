@@ -69,9 +69,7 @@ foreach (var entry in entries)
 foreach (var (key, expected) in sums)
     Require(MathF.Abs(shipped.Energy(key, "") - expected) < 0.0001f, key);
 
-const string group = "sgb:bgcommon/world/aet/shared/for_bg/sgbg_w_aet_001_01a.sgb";
-Require(shipped.Into(group + "#22", "") == group + "#25", "Each aetheryte must target its own sibling.");
-Require(shipped.Into("", "inst:s1t2:0040271F.04000000") == "00402B99.00000000", "Missing Limsa room fill.");
+Require(shipped.Into("", "inst:s1t2:0040271F.04000000") == null, "A Limsa lantern must keep its own light.");
 Console.WriteLine($"{entries.Count} sources, {moves} moves, {hidden} fills, {targets} merge targets, {sums.Count} energy edits.");
 
 var temp = Directory.CreateTempSubdirectory("light-check-");

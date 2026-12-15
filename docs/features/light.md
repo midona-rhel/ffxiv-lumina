@@ -12,4 +12,4 @@ Light is off by default. When enabled it applies the map editor's reviewed place
 
 Run `dotnet build FFXIVLumina -c Release` followed by `dotnet run --project tools/light-check -c Release -- FFXIVLumina/bin/Release/lights.json MapEditor/LightReview/lights.json` from the repository root. This checks the packaged file with the runtime reader and exercises repeated edits in the editor.
 
-In Limsa Lominsa Lower Decks, check level `s1t2` and lantern `0040271F.04000000` at night. Its light should fold into `00402B99.00000000` while the room stays lit. Compare fog, a day/night transition, a zone change and disabling Light with the same view. Check for off-thread callbacks or errors. Moving or animated groups may reposition their lights again.
+In Limsa Lominsa Lower Decks, check level `s1t2` and lantern `0040271F.04000000` at night. It should keep its own light, and the room fill `00402B99.00000000` beside it should still light the room. Compare fog, a day/night transition, a zone change and disabling Light with the same view. Check for off-thread callbacks or errors. Moving or animated groups may reposition their lights again.
