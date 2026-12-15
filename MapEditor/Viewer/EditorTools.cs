@@ -16,8 +16,11 @@ namespace FFXIVLumina.MapEditor.Viewer;
 [McpServerToolType]
 internal sealed class EditorTools(ViewerApp app)
 {
+    private static int port;
+
     public static WebApplication Start(ViewerApp app, int port)
     {
+        EditorTools.port = port;
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
@@ -86,6 +89,10 @@ internal sealed class EditorTools(ViewerApp app)
     [McpServerTool(Name = "review_status"), Description("Review progress in the open zone: light sources, whose turn each is, how many are ok, moved, hidden.")]
     public Task<string> ReviewStatus() => app.Invoke(app.ReviewStatus);
 
+    [McpServerTool(Name = "review_brief"), Description("The instructions for a review agent in this zone, filled in: role 'first' (simple sources) or "
+                                                        + "'second' (merges, splits, doubts), and the agent's name. Start each agent with this text.")]
+    public Task<string> ReviewBrief(string role, string name) => app.Invoke(() => app.ReviewBrief(role, name, port));
+
     [McpServerTool(Name = "review_claim"), Description("Claim the next light source waiting for an agent (each agent gets a different one; a claim lasts "
                                                         + "10 minutes or until your verdict). Returns its data, nearby meshes/effects, other lights nearby with "
                                                         + "their sources, the thread, and ONE image of four views of it, its lights drawn alone: 1 best view, "
@@ -148,7 +155,7 @@ internal sealed class EditorTools(ViewerApp app)
         app.Invoke(() => app.ReviewReopen(source_key, why, escalate));
 
     [McpServerTool(Name = "review_snap"), Description("Move a source's light onto one of the glowing parts listed for it: into a lamp's middle, or "
-                                                       + "onto the nearest glowing point of a bigger surface (part_key: the instance key in brackets, "
+                                                       + "onto the nearest glowing point of a pane or bigger surface (part_key: the key in parentheses after the part name, "
                                                        + "material: its material name when a part has several). All copies move; the clipping box stays. "
                                                        + "Returns the measured distance after the move. copy: the copy the offsets were measured on (default 0, the one review_claim describes).")]
     public Task<string> ReviewSnap(string source_key, string part_key, string? material = null, int copy = 0) =>

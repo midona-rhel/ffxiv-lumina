@@ -25,6 +25,8 @@
 
 	<ItemGroup>
 		<None Update="Viewer\Viewer.hlsl" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="Review\mcp.py" Link="mcp.py" CopyToOutputDirectory="PreserveNewest" />
+		<EmbeddedResource Include="Review\brief-*.txt" LogicalName="%(Filename).txt" />
 	</ItemGroup>
 
 </Project>
