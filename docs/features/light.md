@@ -2,7 +2,7 @@
 
 Light is off by default. When enabled it applies the map editor's reviewed placements from `lights.json` beside the plugin. Unreviewed lights retain their game settings.
 
-- A lamp can move to its fixture, combine several lights or share light between fixtures. The game still controls colour and activation throughout the day.
+- A lamp can move to its fixture, combine several lights of the same kind or share light between fixtures. The game still controls colour and activation throughout the day.
 - A moved light keeps its original clipping volume. A merged light can borrow a larger nearby volume. Only a point light can turn to match a differently oriented volume. Shadowed spots stay spots.
 - Room fills without a visible source still illuminate surfaces. Fog ignores them.
 - The Mode setting picks how much changes: Vanilla leaves every light as the game has it, Fog only keeps room fills out of fog and changes nothing else, Real light applies the whole fix list.

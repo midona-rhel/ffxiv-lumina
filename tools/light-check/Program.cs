@@ -70,6 +70,8 @@ foreach (var (key, expected) in sums)
     Require(MathF.Abs(shipped.Energy(key, "") - expected) < 0.0001f, key);
 
 Require(shipped.Into("", "inst:s1t2:0040271F.04000000") == null, "A Limsa lantern must keep its own light.");
+foreach (var spot in new[] { "sgb:bg/ffxiv/wil_w1/shared/for_bg/sgbg_w1t0_a0_lamp3.sgb#3", "sgb:bg/ffxiv/wil_w1/shared/for_bg/sgbg_w1t0_a0_lamp7.sgb#6" })
+    Require(shipped.Into(spot, "") == null, $"{spot} must stay apart from the lantern's glass light.");
 Console.WriteLine($"{entries.Count} sources, {moves} moves, {hidden} fills, {targets} merge targets, {sums.Count} energy edits.");
 
 var temp = Directory.CreateTempSubdirectory("light-check-");
