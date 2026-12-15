@@ -54,7 +54,7 @@ internal abstract class Feature : IDisposable
     /// <param name="variantDefines">Extra defines for each variant, if one file is built in several ways.</param>
     /// <param name="offset">Where the object pointers start in <typeparamref name="T"/>, in bytes. Put plain data, such
     /// as sizes, before it.</param>
-    protected ShaderProgram<T> AddShaders<T>(string file, ShaderProgram<T>.Builder build, bool autoBuild = true,
+    protected internal ShaderProgram<T> AddShaders<T>(string file, ShaderProgram<T>.Builder build, bool autoBuild = true,
                                              Func<int, IEnumerable<(string Name, string Value)>>? variantDefines = null,
                                              int offset = 0)
         where T : unmanaged
@@ -66,7 +66,7 @@ internal abstract class Feature : IDisposable
 
     /// <summary>Frees a block of D3D objects once the render thread is done with it, and sets the field to null.</summary>
     /// <param name="offset">Where the object pointers start in the block, in bytes. Anything before it is plain data.</param>
-    protected unsafe void Retire<T>(ref T* block, int offset = 0) where T : unmanaged
+    protected internal unsafe void Retire<T>(ref T* block, int offset = 0) where T : unmanaged
     {
         RetireBlock((nint)block, GpuRetirement.Objects<T>(offset), offset);
         block = null;

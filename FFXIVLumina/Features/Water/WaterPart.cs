@@ -8,8 +8,11 @@ namespace FFXIVLumina.Features.Water;
 /// as a <see cref="Core.Feature"/>, without an id, tunables or settings of its own: <see cref="WaterFeature"/> starts
 /// them with the surface, retries one that could not start, and calls them in a fixed order.
 /// </summary>
-internal abstract class WaterPart : IDisposable
+internal abstract class WaterPart(Core.Feature owner) : IDisposable
 {
+    /// <summary>The Water feature. Parts register their shaders and retire their GPU objects through it.</summary>
+    protected Core.Feature Owner => owner;
+
     public abstract string Name { get; }
 
     public bool Enabled { get; private set; }
@@ -41,7 +44,7 @@ internal abstract class WaterPart : IDisposable
 
     public virtual object? DebugState => null;
 
-    /// <summary>Every frame on the main thread, on or off (parts release what they retired here).</summary>
+    /// <summary>Every frame on the main thread, on or off.</summary>
     public virtual void Update() { }
 
     /// <summary>While on, as the main view is recorded.</summary>

@@ -59,7 +59,6 @@ internal sealed unsafe class ZoneBakeService : IDisposable
         public string? Path, Error;
     }
 
-    private readonly FeatureManager manager;
     private readonly IDataManager data;
     private readonly ITextureProvider textures;
     private readonly IPluginLog log;
@@ -75,6 +74,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
     // main thread
     private uint territory;                       // the territory being baked or shown (0 none)
     private nint bedTexture, bedSrv;
+    private readonly Feature owner;   // frees the bed map once the render thread is done with it
     private ZoneMap? map;
     private Outcome? report;
     private string state = "idle";
@@ -82,9 +82,9 @@ internal sealed unsafe class ZoneBakeService : IDisposable
     private Task<Picture?>? painting;
     private Picture? shown;
 
-    public ZoneBakeService(FeatureManager manager, IDataManager data, ITextureProvider textures, IPluginLog log, string configFolder)
+    public ZoneBakeService(Feature owner, IDataManager data, ITextureProvider textures, IPluginLog log, string configFolder)
     {
-        this.manager = manager;
+        this.owner = owner;
         this.data = data;
         this.textures = textures;
         this.log = log;
@@ -178,7 +178,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
         nint device;
         try
         {
-            device = Device3D();
+            device = Gpu.Device();
             gameVersion ??= string.Join(";", data.GameData.Repositories.OrderBy(r => r.Key, StringComparer.Ordinal)
                                                 .Select(r => $"{r.Key}={r.Value.Version}"));
         }
@@ -237,8 +237,8 @@ internal sealed unsafe class ZoneBakeService : IDisposable
 
     private void RetireBed()
     {
-        manager.Retirement.AddObject(bedTexture, manager.Frame);
-        manager.Retirement.AddObject(bedSrv, manager.Frame);
+        owner.RetireObject(bedSrv);
+        owner.RetireObject(bedTexture);
         bedTexture = bedSrv = 0;
     }
 
@@ -269,16 +269,6 @@ internal sealed unsafe class ZoneBakeService : IDisposable
         map ??= p.Map;
         p.Map = null;
     }
-
-    private static nint Device3D()
-    {
-        var device = Device.Instance();
-        if (device == null || device->D3D11Forwarder == null)
-            throw new InvalidOperationException("no D3D11 device");
-        return (nint)device->D3D11Forwarder;
-    }
-
-    // ---- workers ----
 
     private string CachePath(uint id) => System.IO.Path.Combine(cacheFolder, $"{id}.bin");
 
@@ -420,8 +410,7 @@ internal sealed unsafe class ZoneBakeService : IDisposable
             D3DCompiler.Release(texture);
     }
 
-    /// <summary>After the waves' last recorded callbacks have run: stops the bake (waits for its thread up to 5 s, as
-    /// the waves wait for their compile) and releases everything.</summary>
+    /// <summary>Stops the bake and frees everything. Waits up to 5 seconds for the bake thread.</summary>
     public void Dispose()
     {
         cancel?.Cancel();

@@ -41,6 +41,7 @@ internal sealed unsafe class TessellationReplacer : IDisposable
     private readonly FeatureManager manager;
     private readonly IDataManager data;
     private readonly IPluginLog log;
+    private readonly Feature owner;   // frees our shaders once the render thread is done with them
     private nint hsKernel, dsKernel, hsOriginal, dsOriginal, hsMine, dsMine;
     private string? compiledSource;   // the key (source + defines) of the shaders in the slots
     private uint? hsExpected, dsExpected;
@@ -51,8 +52,9 @@ internal sealed unsafe class TessellationReplacer : IDisposable
     private string? compilingKey;
     private Built? ready;             // compiled, not in the slots yet
 
-    public TessellationReplacer(FeatureManager manager, IDataManager data, IPluginLog log)
+    public TessellationReplacer(Feature owner, FeatureManager manager, IDataManager data, IPluginLog log)
     {
+        this.owner = owner;
         this.manager = manager;
         this.data = data;
         this.log = log;
@@ -186,8 +188,8 @@ internal sealed unsafe class TessellationReplacer : IDisposable
         foreach (var old in new[] { hsMine, dsMine })
             if (old != 0)
             {
-                manager.Retirement.AddObject(old, manager.Frame);   // the slot's reference
-                manager.Retirement.AddObject(old, manager.Frame);   // ours
+                owner.RetireObject(old);   // the slot's reference
+                owner.RetireObject(old);   // ours
             }
         hsMine = newHs;
         dsMine = newDs;
@@ -200,11 +202,11 @@ internal sealed unsafe class TessellationReplacer : IDisposable
         if (*slot == mine)
         {
             Interlocked.Exchange(ref *slot, original);   // the original's reference goes back to the game
-            manager.Retirement.AddObject(mine, manager.Frame);          // the slot's reference
+            owner.RetireObject(mine);          // the slot's reference
         }
         else
-            manager.Retirement.AddObject(original, manager.Frame);      // recreated: the game released the slot's reference
-        manager.Retirement.AddObject(mine, manager.Frame);              // ours
+            owner.RetireObject(original);      // recreated: the game released the slot's reference
+        owner.RetireObject(mine);              // ours
     }
 
     /// <summary>Are these still the Kernel shaders of the loaded WaterHS.shcd and WaterDS.shcd?</summary>
@@ -227,10 +229,10 @@ internal sealed unsafe class TessellationReplacer : IDisposable
     {
         if (hsMine == 0)
             return;
-        manager.Retirement.AddObject(hsMine, manager.Frame);
-        manager.Retirement.AddObject(dsMine, manager.Frame);
-        manager.Retirement.AddObject(hsOriginal, manager.Frame);
-        manager.Retirement.AddObject(dsOriginal, manager.Frame);
+        owner.RetireObject(hsMine);
+        owner.RetireObject(dsMine);
+        owner.RetireObject(hsOriginal);
+        owner.RetireObject(dsOriginal);
         hsMine = dsMine = hsOriginal = dsOriginal = hsKernel = dsKernel = 0;
         compiledSource = null;
         State = "WaterHS/WaterDS were reloaded by the game; replacing again";
@@ -355,13 +357,13 @@ internal sealed unsafe class TessellationReplacer : IDisposable
         }
         if (compiling is { IsCompletedSuccessfully: true } last && last.Result.Error == null)
         {
-            manager.Retirement.AddObject(last.Result.Hs, manager.Frame);
-            manager.Retirement.AddObject(last.Result.Ds, manager.Frame);
+            owner.RetireObject(last.Result.Hs);
+            owner.RetireObject(last.Result.Ds);
         }
         if (ready is { } unused)
         {
-            manager.Retirement.AddObject(unused.Hs, manager.Frame);
-            manager.Retirement.AddObject(unused.Ds, manager.Frame);
+            owner.RetireObject(unused.Hs);
+            owner.RetireObject(unused.Ds);
         }
         compiling = null;
         ready = null;
