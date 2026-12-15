@@ -81,7 +81,7 @@ cbuffer MotionBlurFrame : register(b0)
     float4 g_ClipToPrev3;
     float4 g_InvProjZ;     // columns 2 and 3 of inverse(Projection): view z and w of float4(ndc, depth, 1)
     float4 g_InvProjW;
-    float4 g_Jitter;       // xy: (jitter − previous jitter) in UV, as g_CameraParameter[58].zw
+    float4 g_Jitter;       // xy: (jitter − previous jitter) in UV, as g_CameraParameter[58].zw; zw: this frame's jitter in UV
     uint4 g_Size;             // xy: display size; z: mode (0 both, 1 camera, 2 objects); w: 1 when tColor is already linear HDR
     uint4 g_Tiles;            // xy: tile count; z: capacity of each tile list
     uint4 g_RenderSize;       // xy: active render size (RTM+0x428)
@@ -128,23 +128,48 @@ float2 CameraMotion(float2 uv, float depth)
     return prevUv - uv + g_Jitter.xy;
 }
 
-// Maps a display pixel to its corresponding render-resolution texel and UV center.
+// Maps a display pixel to the render texel its content was drawn into, and that texel's centre UV (jittered, as the
+// depth was rendered). The upscaled image is un-jittered: a point at UV u was rendered at u + jitter.
 uint2 RenderPixel(uint2 px, out float2 renderUv)
 {
-    float2 uv = (float2(px) + 0.5) / float2(g_Size.xy);
-    uint2 rpx = min(uint2(uv * float2(g_RenderSize.xy)), g_RenderSize.xy - 1);
+    float2 uv = (float2(px) + 0.5) / float2(g_Size.xy) + g_Jitter.zw;
+    uint2 rpx = uint2(clamp(int2(floor(uv * float2(g_RenderSize.xy))), 0, int2(g_RenderSize.xy) - 1));
     renderUv = (float2(rpx) + 0.5) / float2(g_RenderSize.xy);
     return rpx;
 }
 
-// The blur radius vector (display px) of the chosen mode; moving = the moving-object weight, depth = the device depth
-// (both left 0 in "both" mode unless full is set: its vector is the velocity alone).
-float2 BlurVector(uint2 px, bool full, out float moving, out float depth)
+// The render texel nearest the camera in a cross around RenderPixel (reverse Z: the largest depth).
+// - The image is anti-aliased by the upscaler, the depth and velocity are not: an edge pixel's colour is part
+//   foreground, while its own render texel may be background.
+// - Taking the nearest depth, as temporal AA does for its motion vectors, makes those pixels move with the foreground.
+uint2 NearestRenderPixel(uint2 px, out float2 renderUv)
+{
+    uint2 rpx = RenderPixel(px, renderUv);
+    int2 maxPx = int2(g_RenderSize.xy) - 1;
+    static const int2 cross[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    uint2 best = rpx;
+    float bestDepth = tDepth.Load(int3(rpx, 0));
+    [unroll]
+    for (int i = 0; i < 4; i++)
+    {
+        uint2 q = uint2(clamp(int2(rpx) + cross[i], 0, maxPx));
+        float d = tDepth.Load(int3(q, 0));
+        if (d > bestDepth)
+        {
+            bestDepth = d;
+            best = q;
+        }
+    }
+    renderUv = (float2(best) + 0.5) / float2(g_RenderSize.xy);
+    return best;
+}
+
+// The blur radius vector (display px) of the chosen mode at render texel rpx (centre ruv); moving = the moving-object
+// weight, depth = the device depth (both left 0 in "both" mode unless full is set: its vector is the velocity alone).
+float2 BlurVectorAt(uint2 rpx, float2 ruv, bool full, out float moving, out float depth)
 {
     float2 displaySize = float2(g_Size.xy);
     float2 renderSize = float2(g_RenderSize.xy);
-    float2 ruv;
-    uint2 rpx = RenderPixel(px, ruv);
     float2 raw = tVelocity.Load(int3(rpx, 0));
     float2 total = any(!(abs(raw) < 4.0)) ? 0 : raw * g_VelocityUnscale.xy;
     if (any(!(abs(total) < 4.0)))
@@ -169,13 +194,22 @@ float2 BlurVector(uint2 px, bool full, out float moving, out float depth)
     return l > TILE ? v * (TILE / l) : v;
 }
 
-// The packed data of one display pixel: blur vector (display px), linear depth, moving-object weight.
+// The blur radius vector of display pixel px, from its own render texel (the tile max: only its length matters).
+float2 BlurVector(uint2 px, bool full, out float moving, out float depth)
+{
+    float2 ruv;
+    uint2 rpx = RenderPixel(px, ruv);
+    return BlurVectorAt(rpx, ruv, full, moving, depth);
+}
+
+// The packed data of one display pixel: blur vector (display px), linear depth, moving-object weight, all from the
+// nearest render texel around it.
 float4 PackPixel(uint2 px)
 {
     float moving, depth;
-    float2 v = BlurVector(px, true, moving, depth);
     float2 ruv;
-    RenderPixel(px, ruv);
+    uint2 rpx = NearestRenderPixel(px, ruv);
+    float2 v = BlurVectorAt(rpx, ruv, true, moving, depth);
     float4 p = float4(ruv.x * 2 - 1, 1 - ruv.y * 2, depth, 1);
     float w = dot(p, g_InvProjW);
     float linDepth = abs(w) > 1e-9 ? min(abs(dot(p, g_InvProjZ) / w), MAX_DEPTH) : MAX_DEPTH;
@@ -478,8 +512,9 @@ void CSBlur(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float centerSpread = length(center.xy);
     float2 dirC = centerSpread >= 0.5 ? center.xy / centerSpread : dirN;
     float depthScale = 1.0 / (center.z * SOFT_Z_RELATIVE + 0.05);
-    // Interleaved gradient noise (Jimenez 2014), [-0.5, 0.5] in sample units: breaks up 2x2 scanline combing.
-    float dither = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715)))) - 0.5;
+    // Interleaved gradient noise (Jimenez 2014), [-0.25, 0.25] in sample units: breaks up 2x2 scanline combing.
+    // Nothing temporal runs after this pass, so the dither stays at the strength of the earlier 2x2 pattern.
+    float dither = (frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715)))) - 0.5) * 0.5;
     float2 colorSize;
     tColor.GetDimensions(colorSize.x, colorSize.y);   // allocated size; the image covers its top-left render size
 
